@@ -88,10 +88,10 @@ def create_broadcast(client, title, stop_at, *, visibility='private', descriptio
     return f"{address}/{key}", broadcast["id"]
 
 
-def forward_chat(room, room_id, broadcast_id, stop, account):
+def forward_chat(room, room_id, broadcast_id, stop, account, *, visibility="private"):
     try:
         from chat_forward import run_forwarder
-        run_forwarder(room, broadcast_id, visibility="private", stop=stop, room_id=room_id,
+        run_forwarder(room, broadcast_id, visibility=visibility, stop=stop, room_id=room_id,
                       client=youtube_client(account), wait_for_live=True)
     except Exception as error:
         print(f"DAILY_CHAT_FAILED {type(error).__name__}", flush=True)

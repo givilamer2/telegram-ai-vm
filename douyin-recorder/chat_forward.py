@@ -108,7 +108,7 @@ def forward(room, broadcast_id, *, visibility='unlisted', stop=None, client=None
     previous = None
     posts = 0
     try:
-        while reader_thread.is_alive() and not stop.is_set() and posts < 100:
+        while reader_thread.is_alive() and not stop.is_set():
             now = monotonic()
             if now >= next_chat_check:
                 if active_chat(client, broadcast_id, visibility) != chat_id:
