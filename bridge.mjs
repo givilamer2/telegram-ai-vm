@@ -26,7 +26,7 @@ const stateDirectory = process.env.TELEGRAM_BRIDGE_STATE_DIR || directory;
 const config = JSON.parse(await readFile(join(stateDirectory, 'config.json'), 'utf8'));
 const credentials = JSON.parse(await readFile(join(stateDirectory, 'credentials.json'), 'utf8'));
 const providerModels = configuredModels(config);
-const telegram = new Telegram(credentials.token);
+const telegram = new Telegram(credentials.token, process.env.TELEGRAM_BRIDGE_API_BASE || undefined);
 const activity = new TelegramActivity(telegram);
 const statePath = join(stateDirectory, 'state.json');
 let state;
@@ -305,7 +305,7 @@ function attach(client) {
     } else if (event.type === 'assistant.message' && !event.agentId) {
       const { content, phase } = event.data;
       const text = content?.trim();
-      if (text && !event.data.toolRequests?.length && !event.data.serverTools
+      if (text && !event.data.toolRequests?.length
           && !['thinking', 'analysis', 'commentary'].includes(phase)) {
         if (quietCheck) quietCheck.reply = text;
         const previousReply = currentJob?.finalReply;
@@ -702,6 +702,7 @@ async function startNextPrompt() {
     job.inQueue = false;
     finishTask('Could not connect');
     busy = false;
+    console.error('Could not connect to the model provider:', error.message);
     const message = /Sign in to GitHub Copilot/.test(error.message)
       ? `${error.message} Your prompts are still queued; send one again after signing in.`
       : 'Could not connect to the configured model provider. Your prompts are still queued. Check its authentication/network access, then send another prompt to retry.';

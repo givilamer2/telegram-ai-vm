@@ -6,6 +6,12 @@ const require = createRequire(new URL('./runtime/package.json', import.meta.url)
 const { CopilotClient, RuntimeConnection } = require('@microsoft/copilot-sdk');
 
 const PERMISSION_MODES = { auto: 'assisted', ask: 'manual', full: 'allow-all' };
+const SDK_PERMISSION_MODES = new Set(['assisted', 'manual', 'allow-all']);
+
+function permissionMode(value) {
+  if (SDK_PERMISSION_MODES.has(value)) return value;
+  return PERMISSION_MODES[value] || 'assisted';
+}
 
 function providersFor(config, env) {
   const providers = Array.isArray(config.providers) ? [...config.providers] : [];
@@ -79,8 +85,7 @@ function providerOptions(config, models, env) {
   };
 }
 
-export function createSessionOptions(params, cwd, handlers, env = process.env) {
-  const tier = params.fusionTier || 'standard';
+export function createSessionOptions(params, cwd, handlers, env = process.env) {  const tier = params.fusionTier || 'standard';
   const models = params.configuredModels || [];
   const defaultProvider = models.find(model => model.id === params.model)?.provider;
   return {
@@ -93,7 +98,7 @@ export function createSessionOptions(params, cwd, handlers, env = process.env) {
     workingDirectory: params.cwd || cwd,
     ...(params.name && { name: params.name }),
     permissions: {
-      mode: PERMISSION_MODES[params.permissions?.mode] || 'assisted',
+      mode: permissionMode(params.permissions?.mode),
       onRequest: handlers.onPermissionRequest,
     },
     interaction: {

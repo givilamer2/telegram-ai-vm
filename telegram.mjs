@@ -125,13 +125,13 @@ export class TelegramActivity {
 }
 
 export class Telegram {
-  constructor(token) { this.token = token; }
+  constructor(token, apiBase = 'https://api.telegram.org') { this.token = token; this.apiBase = apiBase; }
 
   async call(method, body = {}, signal) {
     let response;
     try {
       const timeout = AbortSignal.timeout(45_000);
-      response = await fetch(`https://api.telegram.org/bot${this.token}/${method}`, {
+      response = await fetch(`${this.apiBase}/bot${this.token}/${method}`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
