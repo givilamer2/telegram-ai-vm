@@ -7,79 +7,90 @@ export class Questions {
 
   get active() { return Boolean(this.pending); }
 
-  async ask(client, { id, params }) {
-    const questions = params.questions;
-    if (this.pending || !questions?.length || questions.some(question => question.isSecret)) {
-      client.reply(id, { answers: {} });
-      return;
+  async ask(request) {
+    if (this.pending || !request.question?.trim()) return { answer: '', wasFreeform: false };
+    if (/\b(password|passphrase|api[ -]?key|access token|credential|secret)\b/i.test(request.question)) {
+      await this.send('I cannot collect passwords, API keys, or other credentials in Telegram.');
+      return { answer: '', wasFreeform: false };
     }
-    const pending = { client, id, questions, index: 0, answers: Object.create(null) };
+    const pending = {
+      request,
+      choices: request.choices ?? [],
+      allowFreeform: request.allowFreeform !== false,
+    };
     this.pending = pending;
+    const result = new Promise(resolve => { pending.resolve = resolve; });
     pending.timer = setTimeout(() => {
       if (this.pending !== pending) return;
-      this.finish(pending);
+      this.finish(pending, { answer: '', wasFreeform: false });
       void this.send('The question expired. Send a message if you still want to answer.').catch(() => {});
     }, 600_000);
     await this.show(pending);
+    return result;
   }
 
-  async show(pending) {
-    const question = pending.questions[pending.index];
-    const options = question.options ?? [];
+  async show(pending, reply = false) {
     const key = randomBytes(8).toString('hex');
-    const allowText = question.isOther || !options.length;
-    pending.current = { question, options, key, allowText };
-    const details = options.filter(option => option.description).map(option => `**${option.label}**\n${option.description}`);
-    const text = [`🔹 ${question.question}`, ...details, allowText && 'Reply to this message to type an answer.'].filter(Boolean).join('\n\n');
-    const extra = options.length ? { reply_markup: { inline_keyboard: options.map((option, index) => [
-      { text: option.label, ...(/\(Recommended\)\s*$/i.test(option.label) && { style: 'primary' }), callback_data: `question:${key}:${index}` },
-    ]) } } : { reply_markup: { force_reply: true } };
+    pending.key = key;
+    const rows = pending.choices.map((choice, index) => [
+      { text: choice, callback_data: `question:${key}:${index}` },
+    ]);
+    if (pending.allowFreeform && pending.choices.length) {
+      rows.push([{ text: 'Type another answer', callback_data: `question:${key}:other` }]);
+    }
+    const text = `${pending.request.question}${pending.allowFreeform ? '\n\nReply to this message to type an answer.' : ''}`;
     try {
-      const [messageId] = await this.send(text, extra) ?? [];
-      if (this.pending === pending && pending.current?.key === key) pending.current.messageId = messageId;
+      const [messageId] = await this.send(text, {
+        ...(rows.length && { reply_markup: { inline_keyboard: rows } }),
+        ...((reply || (!rows.length && pending.allowFreeform)) && { reply_markup: { force_reply: true } }),
+      }) ?? [];
+      if (this.pending === pending && pending.key === key) pending.messageId = messageId;
     } catch {
-      if (this.pending === pending) this.finish(pending);
+      if (this.pending === pending) this.finish(pending, { answer: '', wasFreeform: false });
+      console.error('Could not show the model question in Telegram.');
     }
   }
 
   async button(data) {
     if (!data?.startsWith('question:')) return false;
-    const [, key, index] = data.split(':');
-    const current = this.pending?.current;
-    if (current?.key !== key || !/^\d+$/.test(index ?? '') || !current.options[Number(index)]) {
+    const [, key, value] = data.split(':');
+    const pending = this.pending;
+    if (pending?.key !== key) {
       await this.send('That choice is no longer active.');
       return true;
     }
-    const label = current.options[Number(index)].label;
-    await this.answer(label);
-    await this.send(`**Selected** · ${label}`);
+    if (value === 'other' && pending.allowFreeform) {
+      await this.show(pending, true);
+    } else if (/^\d+$/.test(value ?? '') && pending.choices[Number(value)] !== undefined) {
+      const answer = pending.choices[Number(value)];
+      this.finish(pending, { answer, wasFreeform: false });
+      await this.send(`**Selected** · ${answer}`);
+    } else {
+      await this.send('That choice is no longer active.');
+    }
     return true;
   }
 
   matchesReply(message) {
-    const current = this.pending?.current;
-    return Boolean(message?.text?.trim() && current?.allowText && current.messageId
-      && message.reply_to_message?.message_id === current.messageId);
+    return Boolean(message?.text?.trim() && this.pending?.allowFreeform && this.pending.messageId
+      && message.reply_to_message?.message_id === this.pending.messageId);
   }
 
   async answer(value) {
     const pending = this.pending;
-    if (!pending?.current) return;
-    const { question } = pending.current;
-    pending.answers[question.id] = { answers: [value] };
-    pending.index++;
-    if (pending.index === pending.questions.length) this.finish(pending);
-    else await this.show(pending);
+    if (!pending) return;
+    this.finish(pending, { answer: value, wasFreeform: true });
   }
 
-  finish(pending) {
-    this.clear();
-    try { pending.client.reply(pending.id, { answers: { ...pending.answers } }); }
-    catch { console.error('Could not return the Telegram answer to Codex.'); }
+  finish(pending, result) {
+    if (this.pending !== pending) return;
+    clearTimeout(pending.timer);
+    this.pending = undefined;
+    pending.resolve?.(result);
   }
 
   clear() {
-    clearTimeout(this.pending?.timer);
-    this.pending = undefined;
+    const pending = this.pending;
+    if (pending) this.finish(pending, { answer: '', wasFreeform: false });
   }
 }

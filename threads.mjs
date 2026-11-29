@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
 
 export const MODES = {
-  auto: { label: 'Auto-Review', sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review', effectiveSandbox: 'workspaceWrite' },
-  ask: { label: 'Ask me', sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'user', effectiveSandbox: 'workspaceWrite' },
-  full: { label: 'Full access', sandbox: 'danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'user', effectiveSandbox: 'dangerFullAccess' },
+  auto: { label: 'Auto-Review', mode: 'assisted' },
+  ask: { label: 'Ask me', mode: 'manual' },
+  full: { label: 'Full access', mode: 'allow-all' },
 };
 export function permissionFor(state, threadId = state.threadId) {
   return (threadId ? state.threadPermissions?.[threadId] : state.pendingPermission) || state.defaultPermission || 'auto';
@@ -17,12 +17,13 @@ export function applyPermissionDefault(state, config) {
   if (state.threadId) state.threadPermissions = { ...state.threadPermissions, [state.threadId]: state.defaultPermission };
 }
 export function modeParams(mode) {
-  const { sandbox, approvalPolicy, approvalsReviewer } = MODES[mode] || MODES.auto;
-  return { sandbox, approvalPolicy, approvalsReviewer };
+  return { permissions: { mode: mode in MODES ? MODES[mode].mode : MODES.auto.mode } };
 }
 export function verifyMode(result, mode) {
   const selected = MODES[mode] || MODES.auto;
-  if (result.approvalPolicy !== selected.approvalPolicy || result.approvalsReviewer !== selected.approvalsReviewer || result.sandbox?.type !== selected.effectiveSandbox) throw new Error('Requested permissions were not applied.');
+  if (!result.permissionModeResult?.success || result.permissionModeResult.mode !== selected.mode) {
+    throw new Error('Requested permissions were not applied.');
+  }
 }
 export class Threads {
   actions = new Map();
@@ -46,10 +47,10 @@ export class Threads {
   }
   async permissions() {
     const id = this.state.threadId || null;
-    await this.send(`Permissions for ${id ? 'this thread' : 'the new conversation'}: ${MODES[this.mode()].label}.\nAuto-Review uses workspace access and automatically reviews approval requests. Ask me sends approval buttons. Full access runs without sandbox restrictions or approvals, with your Windows account's permissions.`, { reply_markup: { inline_keyboard: Object.entries(MODES).map(([value, mode]) => [this.button(`${value === this.mode() ? '✓ ' : ''}${mode.label}`, { mode: value, threadId: id })]) } });
+    await this.send(`Permissions for ${id ? 'this thread' : 'the new conversation'}: ${MODES[this.mode()].label}.\nAuto-Review uses workspace access and automatically reviews approval requests. Ask me sends approval buttons. Full access runs without sandbox restrictions or approvals, with the bridge service account's OS permissions.`, { reply_markup: { inline_keyboard: Object.entries(MODES).map(([value, mode]) => [this.button(`${value === this.mode() ? '✓ ' : ''}${mode.label}`, { mode: value, threadId: id })]) } });
   }
   async callback(data) {
-    if (data === 'threads:list') { try { await this.list(); } catch { await this.send('Could not list threads. Check the Codex connection.'); } return true; }
+    if (data === 'threads:list') { try { await this.list(); } catch { await this.send('Could not list threads. Check the Copilot connection.'); } return true; }
     if (data === 'threads:permissions') { await this.permissions(); return true; }
     if (!data?.startsWith('thread:')) return false;
     const key = data.slice(7), action = this.actions.get(key);
@@ -62,7 +63,7 @@ export class Threads {
       else if (action.mode && action.threadId === this.state.threadId && MODES[action.mode]) await this.setMode(action.mode);
       else await this.send('The selected thread changed. Open its permissions again.');
     } catch (error) {
-      if (/no rollout found/i.test(error.message)) await this.send('This thread has no saved conversation to resume. Use /new and then /permission to choose permissions before sending a task.');
+      if (/not found|no saved conversation/i.test(error.message)) await this.send('This conversation is no longer available. Use /new and then /permission to choose permissions before sending a task.');
       else await this.send('Could not apply the permission change. The previous thread and permissions remain selected. Check your account or local permission restrictions.');
     }
     return true;

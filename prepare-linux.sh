@@ -10,22 +10,29 @@ app=/opt/codex-telegram
 state=/var/lib/codex-telegram
 user=codex-telegram
 
+if [ ! -x /usr/bin/node ] || ! /usr/bin/node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit((major === 20 && minor >= 19) || (major >= 22 && (major > 22 || minor >= 12)) ? 0 : 1)'; then
+  echo 'The Copilot SDK requires Node.js 20.19+ or 22.12+.' >&2
+  exit 1
+fi
+
 if ! id "$user" >/dev/null 2>&1; then
   useradd --system --user-group --home-dir "$state" --shell /usr/sbin/nologin "$user"
 fi
 install -d -o "$user" -g "$user" -m 0700 "$state" "$state/workspace"
 apt-get -qq update
-apt-get -qq -y install --no-install-recommends bubblewrap git npm python3-venv
-npm install --prefix "$app/runtime" --no-audit --no-fund @openai/codex@0.171.0
+apt-get -qq -y install --no-install-recommends bubblewrap gh git npm python3-venv
+(cd "$app/runtime" && npm ci --omit=dev --no-audit --no-fund)
 chmod 0755 "$app"
 chmod -R a+rX,go-w "$app/runtime"
+if [ ! -e "$state/providers.env" ]; then
+  install -o "$user" -g "$user" -m 0600 /dev/null "$state/providers.env"
+fi
 
 if [ ! -e "$state/config.json" ]; then
   install -o "$user" -g "$user" -m 0600 /dev/null "$state/config.json"
   cat > "$state/config.json" <<'JSON'
 {
   "workspace": "/var/lib/codex-telegram/workspace",
-  "codexPath": "/opt/codex-telegram/runtime/node_modules/.bin/codex",
   "defaultPermission": "full",
   "timeZone": "Europe/Berlin"
 }
@@ -34,7 +41,7 @@ fi
 
 cat > /etc/systemd/system/codex-telegram.service <<'UNIT'
 [Unit]
-Description=Codex Telegram bridge
+Description=Copilot Telegram bridge
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/var/lib/codex-telegram/credentials.json
@@ -45,6 +52,7 @@ User=codex-telegram
 Group=codex-telegram
 Environment=HOME=/var/lib/codex-telegram
 Environment=TELEGRAM_BRIDGE_STATE_DIR=/var/lib/codex-telegram
+EnvironmentFile=-/var/lib/codex-telegram/providers.env
 WorkingDirectory=/var/lib/codex-telegram/workspace
 ExecStart=/usr/bin/node /opt/codex-telegram/bridge.mjs
 Restart=on-failure

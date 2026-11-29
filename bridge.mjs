@@ -1,12 +1,12 @@
 import { readFile, writeFile, rename, open, unlink } from 'node:fs/promises';
 import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { join, dirname } from 'node:path';
-import { Codex, resolveCodexExecutable } from './codex.mjs';
+import { Copilot, configuredModels } from './copilot.mjs';
 import { Telegram, TelegramActivity, isOwner, replyContext, withReplyContext } from './telegram.mjs';
-import { estimateModelCost } from './budget.mjs';
-import { Settings } from './settings.mjs';
-import { Usage } from './usage.mjs';
+import { Settings, SETTINGS_COMMANDS } from './settings.mjs';
+import { formatReport, Usage } from './usage.mjs';
 import { applyPermissionDefault, Threads, MODES, modeParams, permissionFor, verifyMode } from './threads.mjs';
 import { dispatchSchedules, formatSchedules, importSchedules, noAlert } from './schedule.mjs';
 import { audioPrompt, transcribeAudio } from './audio.mjs';
@@ -17,11 +17,13 @@ import { checkpointSteering, formatTaskHeading, formatTaskStatus, recordTaskActi
 import { formatQueue, queueItem, updateQueueText } from './queue.mjs';
 import { estimateTaskTiming, recordTaskDuration, trackTaskWait } from './task-timing.mjs';
 
+const require = createRequire(new URL('./runtime/package.json', import.meta.url));
+const { createAttributedPermissionResult, createAttributedResult } = require('@microsoft/copilot-sdk');
 const directory = dirname(fileURLToPath(import.meta.url));
 const stateDirectory = process.env.TELEGRAM_BRIDGE_STATE_DIR || directory;
 const config = JSON.parse(await readFile(join(stateDirectory, 'config.json'), 'utf8'));
-const codexExecutable = await resolveCodexExecutable(config);
 const credentials = JSON.parse(await readFile(join(stateDirectory, 'credentials.json'), 'utf8'));
+const providerModels = configuredModels(config);
 const telegram = new Telegram(credentials.token);
 const activity = new TelegramActivity(telegram);
 const statePath = join(stateDirectory, 'state.json');
@@ -33,6 +35,16 @@ catch (error) {
 }
 state.pendingPrompts ??= [];
 state.schedules ??= [];
+if (state.backend !== 'copilot-sdk') {
+  state.backend = 'copilot-sdk';
+  state.threadId = null;
+  state.unstartedThreadId = null;
+  state.threadPermissions = {};
+  state.settings = { model: 'fusion', fusionTier: 'standard' };
+  delete state.lastUsage;
+  delete state.resetAttempt;
+  delete state.quotaCalibrations;
+}
 applyPermissionDefault(state, config);
 let saving = Promise.resolve();
 function save() {
@@ -74,7 +86,7 @@ if (process.env.TELEGRAM_BRIDGE_HANDOFF_FILE) {
   process.exit(0);
 }
 
-let codex;
+let runtime;
 let busy = false;
 let activeTurn;
 let taskModel;
@@ -118,7 +130,7 @@ function jobSnapshot() {
   trackTaskWait(currentJob, approvals.size > 0 || questions.active, now);
   return { ...currentJob, phase, quota: usage.liveQuota(),
     timing: estimateTaskTiming(state.taskTimingHistory, currentJob, now),
-    taskQuota: usage.currentTaskQuota(currentJob.mixedModels ? undefined : currentJob.model, currentJob.serviceTier),
+    taskQuota: usage.currentTaskQuota(),
     taskTokens: usage.currentTokens()?.totalTokens,
   };
 }
@@ -139,6 +151,13 @@ function publishActivity(atReceipt = false) {
 function endTaskProgress() {
   taskProgress?.controller.abort();
   taskProgress = undefined;
+}
+
+async function closeClient(client) {
+  if (!client) return;
+  client.removeAllListeners();
+  try { await client.close(); }
+  catch (error) { console.error('Could not clean up the Copilot connection:', error.message); }
 }
 
 function finishTask(phase) {
@@ -173,160 +192,162 @@ const statusPanel = new TaskStatusPanel({
   send, edit: message => telegram.call('editMessageText', { chat_id: state.owner, ...message }),
   remove: messageId => telegram.call('deleteMessage', { chat_id: state.owner, message_id: messageId }),
 });
-const settings = new Settings({ state, save, send, isBusy: () => busy, getClient: async () => { await connect(); return codex; } });
-const usage = new Usage({ state, save, send, isBusy: () => busy, getClient: async () => { await connect(); return codex; }, timeZone: config.timeZone || 'Europe/Berlin' });
-const threads = new Threads({ state, send, getClient: async () => { await connect(); return codex; }, isBusy: () => busy || state.pendingPrompts.length > 0, select: switchThread, setMode: changePermission, workspace: config.workspace });
+const settings = new Settings({ state, save, send, isBusy: () => busy, models: providerModels });
+const usage = new Usage({ state, save, send, isBusy: () => busy, getClient: async () => { await connect(); return runtime; }, timeZone: config.timeZone || 'Europe/Berlin' });
+const threads = new Threads({ state, send, getClient: async () => { await connect(); return runtime; }, isBusy: () => busy || state.pendingPrompts.length > 0, select: switchThread, setMode: changePermission, workspace: config.workspace });
 await save();
 
-function attach(client) {
-  client.on('disconnected', () => {
-    if (client !== codex) return;
-    if (!stopping) void send('Codex disconnected. Please restart the bridge on your PC.');
-    usage.cancelMeasurement();
-    if (busy) finishTask('Disconnected');
-    for (const approval of approvals.values()) clearTimeout(approval.timer);
-    approvals.clear();
-    questions.clear();
-    busy = false; activeTurn = undefined; quietCheck = undefined; codex = null;
+function clearApprovals() {
+  for (const approval of approvals.values()) {
+    clearTimeout(approval.timer);
+    approval.reject();
+  }
+  approvals.clear();
+}
+
+function humanPermissionDecision(result) {
+  return createAttributedPermissionResult(result, {
+    source: 'human_response', responseCapability: 'interactive',
+    surface: 'sdk', outcome: 'prompted_user',
   });
+}
+
+async function requestPermission(request, invocation) {
+  if (stopping || quietCheck || invocation.sessionId !== state.threadId || !state.owner) return { kind: 'reject' };
+  const key = randomBytes(8).toString('hex');
+  const detail = JSON.stringify(request, null, 2);
+  if (detail.length > 3400) {
+    void send('An approval was too large to review in Telegram and was denied.');
+    return { kind: 'reject' };
+  }
+  return new Promise(resolve => {
+    const approval = {
+      timer: undefined,
+      resolve: result => resolve(humanPermissionDecision(result)),
+      reject: () => resolve({ kind: 'reject' }),
+    };
+    const timer = setTimeout(() => {
+      approvals.delete(key);
+      approval.reject();
+      void send('Approval expired after 5 minutes.');
+    }, 300_000);
+    approval.timer = timer;
+    approvals.set(key, approval);
+    recordTaskActivity(currentJob, 'Waiting for approval');
+    void send(`Copilot requests approval:\n${detail}`, {
+      reply_markup: { inline_keyboard: [[
+        { text: 'Allow once', style: 'primary', callback_data: `allow:${key}` },
+        { text: 'Deny', callback_data: `deny:${key}` },
+      ]] },
+    }).catch(() => {
+      clearTimeout(timer);
+      approvals.delete(key);
+      approval.reject();
+    });
+  });
+}
+
+async function requestUserInput(request) {
+  if (quietCheck || stopping) return { answer: '', wasFreeform: false };
+  recordTaskActivity(currentJob, 'Waiting for your answer');
+  const answer = await questions.ask(request);
+  if (!answer.answer) return answer;
+  return createAttributedResult(answer, {
+    source: 'human_response', responseCapability: 'interactive',
+    surface: 'sdk', outcome: 'prompted_user',
+  });
+}
+
+function attach(client) {
   client.on('notification', message => {
-    if (client !== codex) return;
-    const params = message.params || {};
-    if (params.threadId && params.threadId !== state.threadId) return;
-    usage.event(message);
-    if (message.method === 'turn/started') {
-      activeTurn = params.turn?.id;
+    if (client !== runtime) return;
+    const { threadId, event } = message.params || {};
+    if ((threadId && threadId !== state.threadId) || !event) return;
+    usage.event(event);
+    if (event.type === 'assistant.turn_start') {
       if (currentJob) {
         currentJob.phase = 'Running';
-        recordTaskActivity(currentJob, 'Codex started');
+        recordTaskActivity(currentJob, `${currentJob.model || 'Model'} started`);
       }
-    }
-    if (message.method === 'model/rerouted') {
-      if (currentJob) {
-        if (currentJob.model !== params.toModel && usage.currentTokens()?.totalTokens > 0) currentJob.mixedModels = true;
-        currentJob.model = params.toModel;
-      }
-      if (!quietCheck) void send(`Codex routed this task from ${params.fromModel} to ${params.toModel}.`);
-    }
-    const item = params.item;
-    if (currentJob && item && Object.hasOwn(runningActions, item.type)) {
-      const [started, ended] = runningActions[item.type];
-      if (message.method === 'item/started') {
-        currentJob.usedTools = true;
-        recordTaskActivity(currentJob, started);
-      }
-      if (message.method === 'item/completed') {
-        recordTaskActivity(currentJob, ended);
-      }
-    }
-    if (message.method === 'item/completed' && params.item?.type === 'agentMessage') {
-      const { text, phase } = params.item;
-      if (quietCheck) quietCheck.reply = text;
-      else if (phase === 'commentary') {
-        const progress = text.trim();
-        if (currentJob && progress && !/^(?:got it|received|understood)[.!]*$/i.test(progress)) {
-          recordTaskActivity(currentJob, progress);
-        }
-      } else {
-        if (phase === 'final_answer') endTaskProgress();
-        const previousReply = currentJob ? currentJob.finalReply : text;
+    } else if (event.type === 'assistant.intent' && currentJob && event.data.intent) {
+      recordTaskActivity(currentJob, event.data.intent);
+    } else if (event.type === 'tool.execution_start' && currentJob) {
+      currentJob.usedTools = true;
+      recordTaskActivity(currentJob, `Using ${event.data.toolName || 'a tool'}`);
+    } else if (event.type === 'tool.execution_complete' && currentJob) {
+      recordTaskActivity(currentJob, `${event.data.toolName || 'Tool'} finished`);
+    } else if (event.type === 'assistant.message' && !event.agentId) {
+      const { content, phase } = event.data;
+      const text = content?.trim();
+      if (text && !event.data.toolRequests?.length && !event.data.serverTools
+          && !['thinking', 'analysis', 'commentary'].includes(phase)) {
+        if (quietCheck) quietCheck.reply = text;
+        const previousReply = currentJob?.finalReply;
         if (currentJob) currentJob.finalReply = text;
-        if (previousReply) void send(previousReply).catch(() => console.error('Could not deliver a Codex message.'));
+        if (previousReply !== text) {
+          endTaskProgress();
+          void send(text).catch(() => console.error('Could not deliver a Copilot message.'));
+        }
+      } else if (text && currentJob && phase === 'commentary') {
+        recordTaskActivity(currentJob, text);
       }
-    }
-    if (message.method === 'turn/completed') {
+    } else if (event.type === 'session.error') {
+      if (currentJob) currentJob.failed = true;
+      console.error('The Copilot session reported an error.');
+    } else if (event.type === 'session.idle' && busy && client.activeTurnId) {
+      const aborted = event.data.aborted;
+      const status = currentJob?.failed ? 'failed' : aborted ? 'interrupted' : 'completed';
       const check = quietCheck;
       quietCheck = undefined;
-      activeTurn = undefined;
-      const completion = finishTask(finishedPhases[params.turn?.status] || 'Finished');
-      for (const approval of approvals.values()) clearTimeout(approval.timer);
-      approvals.clear();
+          activeTurn = undefined;
+          client.activeTurnId = undefined;
+      const completion = finishTask(finishedPhases[status] || 'Finished');
+      clearApprovals();
       questions.clear();
-      const notice = params.turn?.status === 'failed'
-        ? 'Codex could not finish this request. Check the local Codex app for account or service errors.'
-        : params.turn?.status === 'interrupted' ? 'Stopped the current task.' : '';
+      const notice = status === 'failed'
+        ? 'Copilot could not finish this request. Check the provider authentication and service status.'
+        : status === 'interrupted' ? 'Stopped the current task.' : '';
       const alert = check?.reply?.trim();
-      if (params.turn?.status === 'completed' && alert && alert !== noAlert) {
+      if (status === 'completed' && alert && alert !== noAlert) {
         void send(alert).catch(() => console.error('Could not deliver a scheduled alert.'));
       }
       void serialize(async () => {
         if (!check) recordTaskDuration(state, completion);
-        let delivery;
-        const deliverFinal = taskQuota => {
-          const heading = completion && formatTaskHeading({
-            ...completion, taskQuota: taskQuota === undefined ? completion.taskQuota : taskQuota,
-          });
-          const text = [completion?.finalReply?.trimEnd(), notice, !check && heading].filter(Boolean).join('\n\n');
-          const reply = completion?.replyToMessageId ? replyTo({ message_id: completion.replyToMessageId }) : undefined;
-          return delivery ??= text ? send(text, reply) : Promise.resolve();
-        };
-        try {
-          await usage.finish(params, {
-            notify: !check, model: completion?.model ?? taskModel,
-            tier: completion?.serviceTier, mixedModels: completion?.mixedModels,
-            estimatedCost: estimateModelCost(taskModel, usage.currentTokens()),
-            onQuota: deliverFinal,
-          });
+        const report = await usage.finish({ status, model: completion?.model ?? taskModel }, { notify: false })
+          .catch(() => { console.error('Could not save prompt usage.'); });
+        const heading = completion && formatTaskHeading(completion);
+        const text = [completion?.finalReply?.trimEnd(), notice, !check && heading].filter(Boolean).join('\n\n');
+        const reply = completion?.replyToMessageId ? replyTo({ message_id: completion.replyToMessageId }) : undefined;
+        if (text) await send(text, reply).catch(() => console.error('Could not deliver the final task reply.'));
+        if (!check && report && state.usageReports) {
+          await send(formatReport(report)).catch(() => console.error('Could not deliver the prompt usage summary.'));
         }
-        catch { console.error('Could not deliver the prompt usage summary.'); }
-        await deliverFinal().catch(() => console.error('Could not deliver the final task reply.'));
         busy = false;
         activeReplyTo = undefined;
         await startNextPrompt();
       }).catch(() => console.error('Could not advance the prompt queue.'));
     }
   });
-  client.on('request', message => {
-    if (client !== codex) { client.reject(message.id); return; }
-    if (message.method === 'item/tool/requestUserInput') {
-      if (quietCheck || message.params.threadId !== state.threadId) client.reply(message.id, { answers: {} });
-      else {
-        recordTaskActivity(currentJob, 'Waiting for your answer');
-        void questions.ask(client, message).catch(() => console.error('Could not show a Codex question.'));
-      }
-      return;
-    }
-    const supported = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'];
-    if (!supported.includes(message.method)) {
-      client.reject(message.id);
-      void send('Codex requested an interaction this bridge cannot display. Please continue that task in Codex on your PC.');
-      return;
-    }
-    const key = randomBytes(8).toString('hex');
-    const detail = JSON.stringify(message.params, null, 2);
-    if (detail.length > 3400) {
-      client.reply(message.id, { decision: 'decline' });
-      void send('An approval was too large to review in Telegram and was declined. Please review this task on your PC.');
-      return;
-    }
-    const timer = setTimeout(() => {
-      approvals.delete(key);
-      client.reply(message.id, { decision: 'decline' });
-      void send('Approval expired after 5 minutes.');
-    }, 300_000);
-    approvals.set(key, { id: message.id, client, timer });
-    recordTaskActivity(currentJob, 'Waiting for approval');
-    void send(`Codex requests approval:\n${detail}`, {
-      reply_markup: { inline_keyboard: [[
-        { text: 'Allow once', style: 'primary', callback_data: `allow:${key}` },
-        { text: 'Deny', callback_data: `deny:${key}` },
-      ]] },
-    }).catch(() => { clearTimeout(timer); approvals.delete(key); client.reply(message.id, { decision: 'decline' }); });
-  });
 }
 
 async function connect(target = state.threadId, mode = permissionFor(state, target)) {
-  if (codex && target === state.threadId && mode === permissionFor(state, target)) return;
-  const client = new Codex(codexExecutable, config.workspace);
+  await settings.initialize();
+  if (runtime && target === state.threadId && mode === permissionFor(state, target)) return;
+  const modelSettings = settings.turnParams();
+  const client = new Copilot(config.workspace, stateDirectory, {
+    onPermissionRequest: requestPermission,
+    onUserInputRequest: requestUserInput,
+  });
   attach(client);
   try {
-    await client.initialize();
+    await client.initialize(modelSettings.model);
     const params = {
-      cwd: config.workspace, ...modeParams(mode),
+      cwd: config.workspace, ...modeParams(mode), ...modelSettings,
+      configuredModels: providerModels, config,
       developerInstructions: [
         'You are accessed through a private Telegram bridge. Keep replies concise. Work only on the configured project unless the user explicitly requests another location. Never read or disclose the bridge credentials or other authentication files. Do not send messages to other people without an explicit instruction. This is a separate conversation from VS Code; do not claim to share its live history.',
         'Work on one task at a time. New user requests wait in the persistent queue and run in order after the current task. Use commentary for concrete progress or blockers, then send a concise final reply. Make reasonable reversible decisions, ask only when genuinely blocked, and verify the result.',
-        'Complete tasks directly without delegating to subagents.',
+        'Use the configured model provider for inference. Complete tasks directly without delegating to subagents.',
         'When a decision needs the user and there are clear choices, use the native request_user_input tool so the Telegram bridge can show tap-to-answer buttons. Keep option labels short. Never request credentials in Telegram.',
         'Use Telegram Markdown to make replies scannable. Use short headings for multi-part answers, bold for key facts, italics for emphasis, block quotes for quotations, and fenced blocks for code. Use spoilers when the reader should choose to reveal something. Use color emoji only for meaningful states or actions.',
         `When the user asks for a Telegram reminder, scheduled task, or recurring check, use the local bridge scheduler at "${join(directory, 'schedule.mjs')}". Run it with node and arguments: kind (reminder, prompt, or check), ISO date and time with UTC offset, message or prompt, optional repeat interval in minutes. Use check for a conditional alert and include the notification condition in its prompt. The job notifies only the paired Telegram chat. Use the scheduler only when asked to schedule something and report the schedule ID.`,
@@ -344,10 +365,14 @@ async function connect(target = state.threadId, mode = permissionFor(state, targ
     if (!target) state.unstartedThreadId = state.threadId;
     state.threadPermissions = { ...oldPermissions, [state.threadId]: mode };
     try { await save(); } catch (error) { state.threadId = oldId; state.threadPermissions = oldPermissions; state.unstartedThreadId = oldUnstarted; throw error; }
-    const previous = codex;
-    codex = client;
-    if (previous) { previous.removeAllListeners(); previous.close(); }
-  } catch (error) { client.close(); throw error; }
+    const previous = runtime;
+    runtime = client;
+    if (previous) await closeClient(previous);
+  } catch (error) {
+    try { await client.close(); }
+    catch (cleanupError) { console.error('Could not clean up the failed Copilot connection:', cleanupError.message); }
+    throw error;
+  }
 }
 
 async function switchThread(id) {
@@ -369,11 +394,11 @@ async function changePermission(mode) {
 }
 
 async function stopCurrentTask() {
-  if (!busy || !codex || !activeTurn) {
+  if (!busy || !runtime || !activeTurn) {
     await send('No active task to stop.');
     return;
   }
-  await codex.call('turn/interrupt', { threadId: state.threadId, turnId: activeTurn });
+  await runtime.call('turn/interrupt', { threadId: state.threadId, turnId: activeTurn });
 }
 
 function pendingStart() { return Number(Boolean(currentJob?.inQueue)); }
@@ -453,14 +478,14 @@ async function steerCurrentTask(update, text) {
   const { message, steerTarget } = update;
   const reply = replyTo(message);
   if (!text) { await send('Use `/steer` followed by your instruction.', reply); return; }
-  if (!steerTarget) { await send('There was no active Codex turn to steer. Use `/status` to check what’s running.', reply); return; }
-  if (steerTarget.threadId !== state.threadId || steerTarget.turnId !== activeTurn || !codex) {
+  if (!steerTarget) { await send('There was no active model turn to steer. Use `/status` to check what’s running.', reply); return; }
+  if (steerTarget.threadId !== state.threadId || steerTarget.turnId !== activeTurn || !runtime) {
     await send('The task you tried to steer is no longer active. Use `/status` to check what’s running.', reply);
     return;
   }
   let feedback;
   try {
-    const accepted = await steerTurn(codex, steerTarget, withReplyContext(text, replyContext(message)),
+    const accepted = await steerTurn(runtime, steerTarget, withReplyContext(text, replyContext(message)),
       `telegram:${message.chat.id}:${message.message_id}`);
     feedback = accepted ? '🟢 **Steering sent** · Active task' : '🟡 **Steering unconfirmed** · Check `/status`.';
   } catch {
@@ -504,7 +529,7 @@ async function handle(update) {
     const approval = approvals.get(key);
     if (!approval || !['allow', 'deny'].includes(decision)) return;
     clearTimeout(approval.timer); approvals.delete(key);
-    approval.client.reply(approval.id, { decision: decision === 'allow' ? 'accept' : 'decline' });
+    approval.resolve({ kind: decision === 'allow' ? 'approve-once' : 'reject' });
     await send(decision === 'allow' ? 'Approved once.' : 'Declined.');
     return;
   }
@@ -519,7 +544,7 @@ async function handle(update) {
     if (message.from?.is_bot || String(message.chat.id) !== String(message.from?.id)) return;
     state.owner = String(message.from.id); state.pairingCode = '';
     await save();
-    await send('Connected. Only this Telegram account can use the bot. Send a task, or use `/status`, `/steer <message>`, `/stop`, `/model`, `/limits`, `/permission` or `/new`.');
+    await send('Connected. Only this Telegram account can use the bot. Send a task, or use `/status`, `/steer <message>`, `/stop`, `/model`, `/usage`, `/limits`, `/permission` or `/new`.');
     return;
   }
   if (!isOwner(message, state.owner)) return;
@@ -549,14 +574,14 @@ async function handle(update) {
     await send('Cancelled future runs of that schedule.');
     return;
   }
-  if (text === '/permission') { try { await threads.permissions(); } catch { await send('Could not load thread permissions. Check the Codex connection.'); } return; }
-  if (text === '/model') { await settings.command(text); return; }
-  if (text === '/limits') { await usage.command(text); return; }
-  if (text.startsWith('/') && text !== '/new') { await send('Commands include `/status`, `/steer <message>`, `/stop`, `/model`, `/limits`, `/permission`, `/new`, `/schedules` and `/unschedule`.'); return; }
+  if (text === '/permission') { try { await threads.permissions(); } catch { await send('Could not load thread permissions. Check the model runtime.'); } return; }
+  if (SETTINGS_COMMANDS.has(text.trim().split(/\s+/)[0])) { await settings.command(text); return; }
+  if (['/limits', '/quota', '/usage', '/stats'].includes(text.trim().split(/\s+/)[0])) { await usage.command(text); return; }
+  if (text.startsWith('/') && text !== '/new') { await send('Commands include `/status`, `/steer <message>`, `/stop`, `/model`, `/usage`, `/limits`, `/permission`, `/new`, `/schedules` and `/unschedule`.'); return; }
   if (text === '/new') {
     if (busy || state.pendingPrompts.length) { await send('Wait for the current and queued prompts before starting a new conversation.'); return; }
-    const previous = codex; codex = null;
-    if (previous) { previous.removeAllListeners(); previous.close(); }
+    const previous = runtime; runtime = null;
+    await closeClient(previous);
     state.threadId = null; state.unstartedThreadId = null; delete state.pendingPermission; await save();
     await send('Started a fresh conversation. Send your next task.'); return;
   }
@@ -619,7 +644,7 @@ async function startNextPrompt() {
     return;
   }
   busy = true;
-  job.phase = 'Connecting to Codex';
+  job.phase = 'Connecting to model';
   recordTaskActivity(job, job.phase);
   activeReplyTo = typeof pending === 'object' ? pending.replyToMessageId : undefined;
   taskModel = undefined;
@@ -638,14 +663,17 @@ async function startNextPrompt() {
       await connect(null, mode);
       console.log('Opened a Telegram thread because the previous thread already has an active writer.');
     }
-    await usage.begin(state.threadId, startedMs);
+    await usage.begin(state.threadId, startedMs, settings.turnParams().model);
     if (state.unstartedThreadId === state.threadId) { state.unstartedThreadId = null; await save(); }
-  } catch {
+  } catch (error) {
     usage.cancelMeasurement();
     job.inQueue = false;
     finishTask('Could not connect');
     busy = false;
-    await send('Could not connect to Codex. Your prompts are still queued. Send another prompt to retry after reconnecting.');
+    const message = /Sign in to GitHub Copilot/.test(error.message)
+      ? `${error.message} Your prompts are still queued; send one again after signing in.`
+      : 'Could not connect to the configured model provider. Your prompts are still queued. Check its authentication/network access, then send another prompt to retry.';
+    await send(message);
     activeReplyTo = undefined;
     return;
   }
@@ -666,20 +694,26 @@ async function startNextPrompt() {
     const modelSettings = settings.turnParams();
     taskModel = modelSettings.model;
     job.model = modelSettings.model;
+    job.modelName = modelSettings.model === 'fusion'
+      ? 'Copilot Fusion · Standard'
+      : providerModels.find(model => model.id === modelSettings.model)?.name;
     job.effort = modelSettings.effort;
-    job.serviceTier = modelSettings.serviceTierForTurn;
-    job.phase = 'Starting Codex';
-    const result = await codex.call('turn/start', { threadId: state.threadId, input: [{ type: 'text', text }], ...modelSettings });
+    job.fusionTier = modelSettings.fusionTier;
+    job.phase = 'Starting model';
+    const result = await runtime.call('turn/start', { threadId: state.threadId, input: [{ type: 'text', text }], ...modelSettings });
     if (currentJob === job && busy) {
       activeTurn = result.turn.id;
       job.phase = 'Running';
     }
-  } catch {
+  } catch (error) {
     usage.cancelMeasurement();
     quietCheck = undefined;
     finishTask('Could not start');
     busy = false; activeTurn = undefined;
-    await send('Could not start the prompt. Send it again to retry. Other pending prompts are still queued.');
+    const message = /Sign in to GitHub Copilot/.test(error.message)
+      ? `${error.message} Send the task again after signing in.`
+      : 'Could not start the prompt. Send it again to retry. Other pending prompts are still queued.';
+    await send(message);
     activeReplyTo = undefined;
   }
 }
@@ -766,7 +800,8 @@ async function shutdown() {
   questions.clear();
   audioWork?.abort();
   for (const approval of approvals.values()) clearTimeout(approval.timer);
-  codex?.close();
+  clearApprovals();
+  await closeClient(runtime);
   await save();
   await unlink(lockPath).catch(() => {});
   process.exit(0);
@@ -788,8 +823,8 @@ try {
     { command: 'status', description: 'Show live task status and elapsed time' },
     { command: 'steer', description: 'Send a correction to the current task' },
     { command: 'stop', description: 'Stop the current task' },
-    { command: 'model', description: 'Choose model and reasoning effort' },
-    { command: 'limits', description: 'View limits and review a reset' },
+    { command: 'model', description: 'Choose the model provider' },
+    { command: 'limits', description: 'View Copilot account quotas' },
     { command: 'permission', description: 'Set current thread permissions' },
     { command: 'new', description: 'Start a new conversation' },
     { command: 'schedules', description: 'List scheduled reminders and tasks' },
@@ -810,7 +845,6 @@ try {
   if (!state.owner) console.log(`Pair your account: https://t.me/${me.username}?start=${state.pairingCode}`);
   activityTimer = setInterval(() => {
     publishActivity();
-    if (activeTurn && statusPanel.isShowing(currentJob)) void usage.refreshLiveRates();
     void drainInbox();
   }, 4_000);
   let checkingSchedules = false;

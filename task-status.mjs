@@ -53,7 +53,7 @@ export function taskSummary(prompt) {
   const text = typeof prompt === 'string' ? prompt : prompt?.text;
   const summary = text?.replace(/^Current Telegram message:\n/, '')
     .split('\n\nTelegram reply context', 1)[0].replace(/\s+/g, ' ').trim();
-  const characters = Array.from(summary || 'Codex task');
+  const characters = Array.from(summary || 'Model task');
   return characters.length <= 120 ? characters.join('') : `${characters.slice(0, 119).join('')}…`;
 }
 
@@ -62,7 +62,7 @@ export function formatTaskHeading(job, now = Date.now()) {
   const elapsed = duration(elapsedMs);
   const color = phaseColors[job.phase] ?? '🔵';
   const frame = animationFrames[Math.floor(elapsedMs / statusInterval) % animationFrames.length];
-  const quota = job.taskQuota ?? 'Task quota unavailable';
+  const quota = job.taskQuota ?? 'Model usage unavailable';
   return `${color} **${job.phase}** · \`${elapsed}\` · ${frame} ${quota}`;
 }
 
@@ -77,7 +77,7 @@ function formatTaskTiming(timing) {
 
 export function formatTaskStatus(job, queued, now = Date.now()) {
   if (!job) return `⚪ **Idle**\n**Queue** · ${queued} pending`;
-  const model = [job.model, job.effort && `${job.effort} reasoning`].filter(Boolean).join(' · ');
+  const model = [job.modelName || job.model, job.effort && `${job.effort} reasoning`].filter(Boolean).join(' · ');
   const latest = job.activity?.at(-1)?.text ?? job.phase;
   const frame = animationFrames[Math.floor(Math.max(0, now - job.startedAt) / statusInterval) % animationFrames.length];
   return [
@@ -86,7 +86,7 @@ export function formatTaskStatus(job, queued, now = Date.now()) {
     ...(model ? [`**Model** · ${model}`] : []),
     `**Queue** · ${queued} pending`,
     ...(job.taskTokens != null ? [`**Task tokens** · ${job.taskTokens.toLocaleString('en-US')}`] : []),
-    ...(job.quota?.length ? ['', '**Codex quota**', ...job.quota] : []),
+    ...(job.quota?.length ? ['', '**Provider usage**', ...job.quota] : []),
     ...(job.timing ? ['', formatTaskTiming(job.timing)] : []),
     ...(job.finishedAt == null ? ['', `**Current action** · ${frame} ${latest}`] : []),
   ].join('\n');

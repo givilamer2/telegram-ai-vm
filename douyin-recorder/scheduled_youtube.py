@@ -24,7 +24,7 @@ from linux_record import PROFILE, resolve_live_source
 
 BERLIN = ZoneInfo("Europe/Berlin")
 WINDOW_START = local_time(13, 45)
-WINDOW_END = local_time(16, 30)
+WINDOW_END = local_time(18, 0)
 LIVE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
 
 

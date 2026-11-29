@@ -21,7 +21,7 @@ export function formatSchedules(schedules, timeZone = 'Europe/Berlin') {
     timeZone, weekday: 'short', day: 'numeric', month: 'short', year: 'numeric',
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   });
-  const labels = { reminder: 'Reminder', prompt: 'Codex task', check: 'Conditional alert' };
+  const labels = { reminder: 'Reminder', prompt: 'Model task', check: 'Conditional alert' };
   const intervals = [['day', 1_440], ['hour', 60], ['minute', 1]];
   const entries = schedules.toSorted((a, b) => a.nextAt - b.nextAt).map(job => {
     const minutes = job.intervalMs / minimumInterval;
@@ -46,7 +46,7 @@ export function createSchedule(kind, when, text, intervalMinutes = 0) {
   if (!/T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(when) || !Number.isFinite(nextAt)) {
     throw new Error('Use an ISO date and time with Z or an explicit UTC offset.');
   }
-  if (!text?.trim()) throw new Error('Enter reminder text or a Codex prompt.');
+  if (!text?.trim()) throw new Error('Enter reminder text or a model prompt.');
   if (!Number.isSafeInteger(intervalMs) || (intervalMs !== 0 && intervalMs < minimumInterval)) {
     throw new Error('Use a repeat interval of at least one minute, or zero for a one-time schedule.');
   }
@@ -94,7 +94,7 @@ export async function dispatchSchedules(state, save, send, now = Date.now()) {
       state.pendingPrompts.push({ text, quiet, scheduleId: job.id });
     }
     // Keep failed reminder deliveries eligible for retry. Prompt delivery and
-    // schedule advancement commit together, before Codex can start the prompt.
+    // schedule advancement commit together, before the model can start the prompt.
     try {
       if (job.kind === 'reminder') await send(job.text);
       await save();

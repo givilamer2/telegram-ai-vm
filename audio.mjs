@@ -18,7 +18,7 @@ export function audioPrompt(message) {
 }
 
 export async function transcribeAudio(telegram, prompt, signal) {
-  const temp = await mkdtemp(join(tmpdir(), 'codex-telegram-audio-'));
+  const temp = await mkdtemp(join(tmpdir(), 'telegram-ai-bridge-audio-'));
   try {
     const input = join(temp, 'audio');
     await telegram.download(prompt.audio.fileId, input, prompt.audio.size, signal);
