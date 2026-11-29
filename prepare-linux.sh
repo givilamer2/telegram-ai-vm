@@ -10,38 +10,20 @@ app=/opt/codex-telegram
 state=/var/lib/codex-telegram
 user=codex-telegram
 
-if [ ! -x /usr/bin/node ] || ! /usr/bin/node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit((major === 20 && minor >= 19) || (major >= 22 && (major > 22 || minor >= 12)) ? 0 : 1)'; then
-  echo 'The Copilot SDK requires Node.js 20.19+ or 22.12+.' >&2
+if [ ! -x /usr/bin/node ] || ! /usr/bin/node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)'; then
+  echo 'The Telegram bridge requires Node.js 20 or newer at /usr/bin/node.' >&2
   exit 1
 fi
 
 if ! id "$user" >/dev/null 2>&1; then
   useradd --system --user-group --home-dir "$state" --shell /usr/sbin/nologin "$user"
 fi
-install -d -o "$user" -g "$user" -m 0700 "$state" "$state/workspace"
-apt-get -qq update
-apt-get -qq -y install --no-install-recommends bubblewrap gh git npm python3-venv
-(cd "$app/runtime" && npm ci --omit=dev --no-audit --no-fund)
+install -d -o "$user" -g "$user" -m 0700 "$state"
 chmod 0755 "$app"
-chmod -R a+rX,go-w "$app/runtime"
-if [ ! -e "$state/providers.env" ]; then
-  install -o "$user" -g "$user" -m 0600 /dev/null "$state/providers.env"
-fi
-
-if [ ! -e "$state/config.json" ]; then
-  install -o "$user" -g "$user" -m 0600 /dev/null "$state/config.json"
-  cat > "$state/config.json" <<'JSON'
-{
-  "workspace": "/var/lib/codex-telegram/workspace",
-  "defaultPermission": "full",
-  "timeZone": "Europe/Berlin"
-}
-JSON
-fi
 
 cat > /etc/systemd/system/codex-telegram.service <<'UNIT'
 [Unit]
-Description=Copilot Telegram bridge
+Description=GitHub Copilot Telegram link bridge
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/var/lib/codex-telegram/credentials.json
@@ -52,8 +34,7 @@ User=codex-telegram
 Group=codex-telegram
 Environment=HOME=/var/lib/codex-telegram
 Environment=TELEGRAM_BRIDGE_STATE_DIR=/var/lib/codex-telegram
-EnvironmentFile=-/var/lib/codex-telegram/providers.env
-WorkingDirectory=/var/lib/codex-telegram/workspace
+WorkingDirectory=/var/lib/codex-telegram
 ExecStart=/usr/bin/node /opt/codex-telegram/bridge.mjs
 Restart=on-failure
 RestartSec=5s

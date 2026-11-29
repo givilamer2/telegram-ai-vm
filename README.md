@@ -1,53 +1,40 @@
-# Telegram AI bridge
+# Telegram to GitHub Copilot
 
-The bridge keeps its Telegram bot, pairing, queue, schedules, and UI while using the GitHub Copilot SDK for coding-agent sessions. It supports GitHub Copilot Fusion Standard and configured OpenAI-compatible providers.
+This bridge keeps a private, paired Telegram bot and turns each text message into an official GitHub Copilot app link with the prompt prefilled. The bot does not run an AI model, call the cloud-agent API, or execute work on the VM. Open the link, choose a repository and Cloud if prompted, review the draft, and submit it in GitHub. Nothing is sent to Copilot before you submit.
 
-## Models and credentials
+The link contains the prompt text. Do not send secrets, credentials, or other sensitive information through this bridge. GitHub's [deep-link documentation](https://docs.github.com/en/copilot/how-tos/github-copilot-app/open-with-deep-links) describes the session-link format and confirms that prompts are only drafts until submitted. The separate [agent-tasks REST API](https://docs.github.com/en/rest/agent-tasks/agent-tasks) currently documents task creation as available to Copilot Business and Enterprise subscribers, so this bridge uses the user-facing app instead; GitHub lists Copilot cloud agent as available on paid plans in its [getting-started guide](https://docs.github.com/en/copilot/how-tos/copilot-on-github/use-copilot-agents/overview).
 
-- **Copilot Fusion Standard** is the default. On Linux, authenticate the service account with GitHub CLI:
+Only plain text is forwarded. Files, voice messages, local task execution, model selection, schedules, queues, task status, and usage reporting are not part of this bridge. Existing local queues and schedules are not migrated. The Douyin recorder remains separate; its recording end time is 18:00.
 
-  ```sh
-  sudo -u codex-telegram env HOME=/var/lib/codex-telegram gh auth login
-  ```
+## Linux setup
 
-  Complete GitHub's device-code flow and confirm the account has Copilot access. For an NTNU-only setup, select an NTNU model with `/model` before sending coding tasks; it does not require GitHub Copilot sign-in.
-- **NTNU** is offered automatically when `NTNU_API_KEY` is present in the bridge process environment. It uses `https://llm.hpc.ntnu.no/v1` and offers the currently documented tool-calling models Mistral Medium 3.5, Kimi K2.6, and GLM 5.3 NVFP4; choose one with `/model`. NTNU's service is only reachable from its network or VPN. NTNU documents Cisco AnyConnect for Linux; OpenConnect is explicitly unsupported and may break after VPN updates. Keep the key out of Telegram, `config.json`, and source control.
-- Linux reads provider secrets from `/var/lib/codex-telegram/providers.env`, which the installer creates with owner-only permissions. Add `NTNU_API_KEY=...` there, ensure the VM has the required NTNU network/VPN route, then restart the service. Custom provider definitions belong in `config.json`; put only environment-variable *names* such as `apiKeyEnv` in that file. A model must declare `toolCalls: true` to appear in the coding-agent picker.
+Node.js 20 or newer must be available at `/usr/bin/node`.
 
-Example custom provider:
+1. Run the installer to create the service account and install the systemd unit:
 
-```json
-{
-  "providers": [{
-    "name": "ntnu",
-    "type": "openai",
-    "baseUrl": "https://llm.hpc.ntnu.no/v1",
-    "apiKeyEnv": "NTNU_API_KEY",
-    "models": [{
-      "id": "mistralai/Mistral-Medium-3.5-128B",
-      "name": "NTNU Mistral Medium 3.5 128B",
-      "toolCalls": true
-    }]
-  }]
-}
-```
+   ```sh
+   sudo bash /opt/codex-telegram/prepare-linux.sh
+   ```
 
-Fusion uses GitHub authentication; external models use their configured provider key. The SDK's BYOK provider surface is experimental, so validate an endpoint/model pair before relying on it for unattended work. Copilot quota reporting is available only for Fusion; other providers may report token counts but billing is provider-specific.
+2. Create the Telegram credentials file with owner-only permissions:
 
-The SDK requires Node.js `^20.19.0 || >=22.12.0` at `/usr/bin/node`; install a supported system-wide version before running the installer. After deployment, run `prepare-linux.sh` as root. The existing Linux service/state paths are retained for compatibility. Migration clears the old Codex thread ID because it cannot be resumed by Copilot; it preserves Telegram credentials, pairing/owner, queued prompts, and schedules. The separate Douyin recorder's recording end time is 18:00.
+   ```sh
+   sudo install -o codex-telegram -g codex-telegram -m 0600 /dev/null /var/lib/codex-telegram/credentials.json
+   sudoedit /var/lib/codex-telegram/credentials.json
+   ```
 
-## Runtime and hosting choices
+   Set its contents to `{"token":"YOUR_TELEGRAM_BOT_TOKEN"}`.
 
-| Harness | Strongest fit | Why it was not substituted here |
-|---|---|---|
-| Pi | Embeddable TypeScript coding agent with broad provider support and an SDK/RPC surface; best alternative to evaluate if multi-provider coding becomes the priority. | Does not preserve the current Fusion integration and would require adapting the existing Telegram bridge/UI. |
-| ZeroClaw | Rust-based, lightweight multi-channel agent runtime. | More of a standalone runtime replacement than a small transport swap; extra migration risk for the existing bot UX. |
-| PicoClaw | Go-based runtime prioritizing a very small resource footprint. | Lightweight, but not the safest choice when the priority is a full-featured coding harness plus the existing bridge. |
+3. Start the bot:
 
-The Copilot SDK was retained because it exposes Fusion while allowing the bridge's Telegram UX and persistent state to remain in place.
+   ```sh
+   sudo systemctl enable --now codex-telegram
+   ```
 
-Cloudflare Tunnel is free, but this polling bridge does not need an inbound tunnel; a tunnel also does not remove a GCP VM's external IPv4 charge. Workers Free has a 10 ms CPU limit per invocation and is not a persistent Linux shell/workspace for this bridge. Cloudflare Containers require the Workers Paid plan, which starts at $5/month. Google's listed in-use external IPv4 price is $0.005/hour (about $3.65/month at 730 hours). A no-public-IPv4 GCP setup may save that fee, but test Telegram and NTNU/VPN connectivity over IPv6 before removing IPv4.
+4. Find the private pairing URL in the service log and open it with your Telegram account:
 
-Check the exact Compute Engine machine type before right-sizing. For example, `m2-ultramem-208` has 208 vCPUs and 5,888 GB of RAM; that is far beyond what this remote-inference bridge needs by itself. Measure actual memory/CPU use first, especially if other workloads share the VM.
+   ```sh
+   sudo journalctl -u codex-telegram -n 50 --no-pager
+   ```
 
-References: [NTNU IDUN LLM API and network access](https://www.hpc.ntnu.no/idun/documentation/ai-coding-assistant-and-large-language-models-llms-on-idun/), [NTNU VPN on Linux](https://i.ntnu.no/wiki/-/wiki/English/VPN%20on%20Linux), [Copilot SDK BYOK](https://docs.github.com/copilot/how-tos/copilot-sdk/auth/byok), [Pi](https://github.com/earendil-works/pi), [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw), [PicoClaw](https://github.com/sipeed/picoclaw), [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), [Cloudflare Workers pricing and limits](https://developers.cloudflare.com/workers/platform/pricing/), [Google Cloud network pricing](https://cloud.google.com/vpc/network-pricing), and [Compute Engine memory-optimized machine series](https://cloud.google.com/compute/docs/memory-optimized-machines).
+The bridge uses Telegram long polling, so it needs outbound connectivity but no inbound tunnel or public web endpoint. No GitHub token is stored on the VM; GitHub authentication and task submission happen in the user's browser/app.

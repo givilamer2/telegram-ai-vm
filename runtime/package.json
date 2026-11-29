@@ -1,8 +1,0 @@
-{
-  "dependencies": {
-    "@microsoft/copilot-sdk": "^2.0.4"
-  },
-  "engines": {
-    "node": "^20.19.0 || >=22.12.0"
-  }
-}

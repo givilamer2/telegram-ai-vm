@@ -1,1 +1,6 @@
-runtime/node_modules/
+credentials.json
+config.json
+state.json
+state.json.tmp
+bridge.lock
+telegram-inbox.json
