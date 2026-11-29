@@ -4,10 +4,22 @@ import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
+const execute = promisify(execFile);
 const owner = '424242';
 const token = 'test-token';
+
+async function copilotAuthenticated() {
+  if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || process.env.COPILOT_GITHUB_TOKEN) return true;
+  try {
+    const { stdout } = await execute('gh', ['auth', 'token'], { windowsHide: true, timeout: 15_000 });
+    return Boolean(stdout.trim());
+  } catch {
+    return false;
+  }
+}
 
 function update(id, text) {
   return {
@@ -23,6 +35,10 @@ function update(id, text) {
 }
 
 test('a paired Telegram message reaches the Copilot bridge and produces a reply', { timeout: 180_000 }, async t => {
+  if (!await copilotAuthenticated()) {
+    t.skip('GitHub Copilot authentication is not available in this environment.');
+    return;
+  }
   const state = await mkdtemp(join(tmpdir(), 'telegram-bridge-e2e-'));
   t.after(() => rm(state, { recursive: true, force: true }));
   await writeFile(join(state, 'credentials.json'), JSON.stringify({ token }));
