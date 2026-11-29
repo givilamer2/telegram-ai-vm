@@ -8,7 +8,7 @@ Only plain text is forwarded. Files, voice messages, local task execution, model
 
 ## Linux setup
 
-Node.js 20 or newer must be available at `/usr/bin/node`.
+Node.js 18 or newer must be available at `/usr/bin/node`.
 
 1. Run the installer to create the service account and install the systemd unit:
 

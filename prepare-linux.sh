@@ -10,8 +10,8 @@ app=/opt/codex-telegram
 state=/var/lib/codex-telegram
 user=codex-telegram
 
-if [ ! -x /usr/bin/node ] || ! /usr/bin/node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)'; then
-  echo 'The Telegram bridge requires Node.js 20 or newer at /usr/bin/node.' >&2
+if [ ! -x /usr/bin/node ] || ! /usr/bin/node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
+  echo 'The Telegram bridge requires Node.js 18 or newer at /usr/bin/node.' >&2
   exit 1
 fi
 
