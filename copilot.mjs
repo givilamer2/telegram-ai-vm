@@ -166,9 +166,11 @@ export class Copilot extends EventEmitter {
       };
     }
     if (method === 'thread/list') {
-      const sessions = await this.client.listSessions({ workingDirectory: params.cwd || this.cwd });
+      const cwd = params.cwd || this.cwd;
+      const sessions = await this.client.listSessions();
       return {
         data: sessions
+          .filter(session => !session.context?.workingDirectory || session.context.workingDirectory === cwd)
           .sort((a, b) => b.modifiedTime - a.modifiedTime)
           .map(session => ({
             id: session.sessionId,
