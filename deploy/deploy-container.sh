@@ -54,7 +54,7 @@ if ! systemctl restart codex-telegram.service; then
   rollback
 fi
 
-for _ in $(seq 1 30); do
+for _ in $(seq 1 60); do
   if systemctl is-active --quiet codex-telegram.service &&
       docker inspect --format '{{.State.Running}}' codex-telegram 2>/dev/null | grep -qx true &&
       docker logs codex-telegram 2>&1 | grep -q 'Telegram bridge online:'; then

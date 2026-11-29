@@ -4,6 +4,7 @@
 .dockerignore
 Dockerfile
 README.md
+HANDOVER.md
 prepare-linux.sh
 test
 douyin-recorder
@@ -13,6 +14,5 @@ state.json
 state.json.tmp
 bridge.lock
 telegram-inbox.json
-runtime
 node_modules
 *.log

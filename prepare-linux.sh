@@ -13,27 +13,33 @@ user=codex-telegram
 if ! id "$user" >/dev/null 2>&1; then
   useradd --system --user-group --home-dir "$state" --shell /usr/sbin/nologin "$user"
 fi
-install -d -o "$user" -g "$user" -m 0700 "$state"
+install -d -o "$user" -g "$user" -m 0700 "$state" "$state/workspace"
 chmod 0755 "$app"
 apt-get -qq update
-apt-get -qq -y install --no-install-recommends docker.io
+apt-get -qq -y install --no-install-recommends docker.io gh git
 systemctl enable --now docker
 install -d -o root -g root -m 0755 /usr/local/sbin /etc/codex-telegram
 install -o root -g root -m 0755 "$app/deploy/deploy-container.sh" /usr/local/sbin/deploy-codex-telegram
 
-if [ -e /etc/systemd/system/codex-telegram.service.d/90-webhook.conf ]; then
-  backup="$state/deploy-backups/github-cloud-bridge/90-webhook.conf"
-  install -d -o root -g root -m 0700 "$(dirname "$backup")"
-  if [ ! -e "$backup" ]; then
-    cp /etc/systemd/system/codex-telegram.service.d/90-webhook.conf "$backup"
-    chmod 0600 "$backup"
-  fi
-  rm /etc/systemd/system/codex-telegram.service.d/90-webhook.conf
+if [ ! -e "$state/providers.env" ]; then
+  install -o "$user" -g "$user" -m 0600 /dev/null "$state/providers.env"
+fi
+
+if [ ! -e "$state/config.json" ]; then
+  install -o "$user" -g "$user" -m 0600 /dev/null "$state/config.json"
+  cat > "$state/config.json" <<'JSON'
+{
+  "workspace": "/var/lib/codex-telegram/workspace",
+  "projectRoot": "/var/lib/codex-telegram/workspace",
+  "defaultPermission": "full",
+  "timeZone": "Europe/Berlin"
+}
+JSON
 fi
 
 cat > /etc/systemd/system/codex-telegram.service <<'UNIT'
 [Unit]
-Description=GitHub Copilot Telegram link bridge
+Description=GitHub Copilot Telegram bridge
 After=docker.service network-online.target
 Requires=docker.service
 Wants=network-online.target
@@ -43,13 +49,13 @@ ConditionPathExists=/etc/codex-telegram/image.env
 Type=simple
 EnvironmentFile=/etc/codex-telegram/image.env
 ExecStartPre=/usr/bin/docker image inspect ${IMAGE}
-ExecStart=/usr/bin/docker run --rm --init --name codex-telegram --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --user USER_ID:GROUP_ID --memory=450m --pids-limit=128 --cap-drop=ALL --security-opt=no-new-privileges --log-opt max-size=10m --log-opt max-file=3 --mount type=bind,src=/var/lib/codex-telegram,dst=/var/lib/codex-telegram --env TELEGRAM_BRIDGE_STATE_DIR=/var/lib/codex-telegram --env TELEGRAM_BRIDGE_LOCK_PATH=/tmp/bridge.lock --env TELEGRAM_BRIDGE_EXPECTED_BOT=GivilCodex_20261118Bot ${IMAGE}
+ExecStart=/usr/bin/docker run --rm --init --name codex-telegram --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --user USER_ID:GROUP_ID --memory=700m --pids-limit=256 --cap-drop=ALL --security-opt=no-new-privileges --log-opt max-size=10m --log-opt max-file=3 --mount type=bind,src=/var/lib/codex-telegram,dst=/var/lib/codex-telegram --env TELEGRAM_BRIDGE_STATE_DIR=/var/lib/codex-telegram --env TELEGRAM_BRIDGE_LOCK_PATH=/tmp/bridge.lock --env TELEGRAM_BRIDGE_EXPECTED_BOT=GivilCodex_20261118Bot ${IMAGE}
 ExecStop=/usr/bin/docker stop --time=10 codex-telegram
 ExecStopPost=-/usr/bin/docker rm -f codex-telegram
 Restart=always
 RestartSec=10s
 UMask=0077
-MemoryMax=825M
+MemoryMax=900M
 OOMPolicy=kill
 CPUWeight=50
 IOWeight=50
