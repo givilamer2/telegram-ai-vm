@@ -8,7 +8,7 @@ import { isOwner, Telegram } from './telegram.mjs';
 const directory = dirname(fileURLToPath(import.meta.url));
 const stateDirectory = process.env.TELEGRAM_BRIDGE_STATE_DIR || directory;
 const statePath = join(stateDirectory, 'state.json');
-const lockPath = join(stateDirectory, 'bridge.lock');
+const lockPath = process.env.TELEGRAM_BRIDGE_LOCK_PATH || join(stateDirectory, 'bridge.lock');
 const credentials = JSON.parse(await readFile(join(stateDirectory, 'credentials.json'), 'utf8'));
 if (typeof credentials.token !== 'string' || !credentials.token) {
   throw new Error('credentials.json must contain the Telegram bot token.');

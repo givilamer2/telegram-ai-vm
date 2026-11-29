@@ -8,9 +8,9 @@ Only plain text is forwarded. Files, voice messages, local task execution, model
 
 ## Linux setup
 
-Node.js 18 or newer must be available at `/usr/bin/node`.
+The VM needs Docker Engine. The workflow builds the image in GitHub Actions and transfers it through IAP; the image and source bundle are not published to a container registry.
 
-1. Run the installer to create the service account and install the systemd unit:
+1. Run the installer to create the service account, install Docker, and prepare the systemd unit:
 
    ```sh
    sudo bash /opt/codex-telegram/prepare-linux.sh
@@ -25,11 +25,7 @@ Node.js 18 or newer must be available at `/usr/bin/node`.
 
    Set its contents to `{"token":"YOUR_TELEGRAM_BOT_TOKEN"}`.
 
-3. Start the bot:
-
-   ```sh
-   sudo systemctl enable --now codex-telegram
-   ```
+3. Configure the GitHub Actions variables and Workload Identity Federation as described below, then push to `github-cloud-bridge`. The first workflow deployment loads and starts the image and enables the service for reboot. No GitHub token or SSH key is stored on the VM or in Actions.
 
 4. Find the private pairing URL in the service log and open it with your Telegram account:
 
@@ -37,4 +33,20 @@ Node.js 18 or newer must be available at `/usr/bin/node`.
    sudo journalctl -u codex-telegram -n 50 --no-pager
    ```
 
-The bridge uses Telegram long polling, so it needs outbound connectivity but no inbound tunnel or public web endpoint. No GitHub token is stored on the VM; GitHub authentication and task submission happen in the user's browser/app.
+The bridge uses Telegram long polling, so it needs outbound connectivity but no inbound web endpoint. GitHub task submission happens in the user's browser/app.
+
+## GitHub Actions deployment
+
+The workflow tests the link builder on pull requests, builds a small Docker image, and deploys pushes to `github-cloud-bridge`. Deployment uses GitHub OIDC through Google Workload Identity Federation and IAP; it does not use a long-lived service-account key, SSH key, or container-registry credential. Give the workflow identity only the Compute Viewer, IAP tunnel, and OS Admin Login access needed for this VM, and restrict the identity provider condition to this repository and branch.
+
+Set these GitHub Actions **repository variables**:
+
+| Variable | Value |
+| --- | --- |
+| `GCP_PROJECT_ID` | `robust-helix-466315-c6` |
+| `GCP_ZONE` | `us-central1-a` |
+| `GCP_VM` | `douyin-youtube-compute-daily` |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | `projects/599508723770/locations/global/workloadIdentityPools/github-cloud-bridge/providers/github-actions` |
+| `GCP_DEPLOY_SERVICE_ACCOUNT` | `github-cloud-deployer@robust-helix-466315-c6.iam.gserviceaccount.com` |
+
+The provider accepts only this repository and the `github-cloud-bridge` branch's `deploy.yml` workflow. Its service account has Compute Viewer access, OS Admin Login on the target VM, IAP tunnel access, and permission to use the VM's attached service account. No GitHub Actions secrets are required.

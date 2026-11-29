@@ -1,0 +1,83 @@
+name: Test and deploy Telegram bridge
+
+on:
+  push:
+    branches: [github-cloud-bridge]
+  pull_request:
+    branches: [github-cloud-bridge]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Test
+        run: node --test
+      - name: Validate deployment scripts
+        run: |
+          bash -n prepare-linux.sh
+          bash -n deploy/deploy-container.sh
+      - name: Build container image
+        run: |
+          docker build --pull --tag "telegram-bridge:${GITHUB_SHA}" .
+          docker save "telegram-bridge:${GITHUB_SHA}" | gzip -1 > telegram-bridge.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: telegram-bridge-image
+          path: telegram-bridge.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/github-cloud-bridge'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: telegram-bridge-image
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+      - name: Copy image through IAP
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+        run: |
+          gcloud compute scp telegram-bridge.tar.gz \
+            "${GCP_VM}:/tmp/telegram-bridge-${GITHUB_SHA}.tar.gz" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --scp-flag=-oStrictHostKeyChecking=accept-new
+      - name: Load and restart container
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+        run: |
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'docker load --input /tmp/telegram-bridge-${GITHUB_SHA}.tar.gz && /usr/local/sbin/deploy-codex-telegram telegram-bridge:${GITHUB_SHA}; result=\$?; rm -f /tmp/telegram-bridge-${GITHUB_SHA}.tar.gz; exit \$result'"
