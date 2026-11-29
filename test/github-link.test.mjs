@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { copilotLaunchUrl } from '../github-link.mjs';
-import { checkoutBranch, currentBranch, listProjects, projectBranches } from '../projects.mjs';
+import { checkoutBranch, createBranch, currentBranch, listProjects, projectBranches } from '../projects.mjs';
 
 const execute = promisify(execFile);
 
@@ -69,4 +69,26 @@ test('lists Git projects and switches branches inside the project root', async t
   await checkoutBranch(project, 'feature');
   assert.equal(await currentBranch(project), 'feature');
   await assert.rejects(checkoutBranch(project, 'missing'));
+});
+
+test('refuses to switch branches over conflicting uncommitted work', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'telegram-dirty-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, 'demo');
+  await mkdir(project);
+  await execute('git', ['init', '-q', '-b', 'main', project]);
+  await execute('git', ['-C', project, 'config', 'user.email', 'test@example.invalid']);
+  await execute('git', ['-C', project, 'config', 'user.name', 'Test']);
+  await writeFile(join(project, 'README.md'), 'demo\n');
+  await execute('git', ['-C', project, 'add', 'README.md']);
+  await execute('git', ['-C', project, 'commit', '-q', '-m', 'Initial']);
+  await execute('git', ['-C', project, 'checkout', '-q', '-b', 'feature']);
+  await writeFile(join(project, 'README.md'), 'feature\n');
+  await execute('git', ['-C', project, 'commit', '-q', '-am', 'Feature']);
+  await execute('git', ['-C', project, 'checkout', '-q', 'main']);
+  await writeFile(join(project, 'README.md'), 'edited\n');
+
+  await assert.rejects(checkoutBranch(project, 'feature'), /uncommitted changes/);
+  assert.equal(await currentBranch(project), 'main');
+  assert.equal(await readFile(join(project, 'README.md'), 'utf8'), 'edited\n');
 });

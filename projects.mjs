@@ -64,18 +64,31 @@ export async function currentBranch(path) {
   catch { return ''; }
 }
 
+function checkoutError(error) {
+  const detail = `${error.stderr || ''}${error.stdout || ''}${error.message || ''}`;
+  if (/would be overwritten|local changes|Please commit your changes or stash/i.test(detail)) {
+    return new Error('This project has uncommitted changes that conflict with that branch. Commit or stash them first.');
+  }
+  return error;
+}
+
 export async function checkoutBranch(path, branch) {
   const branches = await projectBranches(path);
   if (!branches.includes(branch)) throw new Error('That branch is not available in this project.');
+  if (await currentBranch(path) === branch) return branch;
   const local = (await git(path, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']))
     .split('\n').filter(Boolean);
-  if (local.includes(branch)) {
-    await git(path, ['checkout', branch]);
-  } else {
-    const remotes = (await git(path, ['for-each-ref', '--format=%(refname:short)', 'refs/remotes']))
-      .split('\n').filter(name => name.endsWith(`/${branch}`));
-    if (!remotes.length) throw new Error('That remote branch is no longer available.');
-    await git(path, ['checkout', '-b', branch, '--track', remotes[0]]);
+  try {
+    if (local.includes(branch)) {
+      await git(path, ['checkout', branch]);
+    } else {
+      const remotes = (await git(path, ['for-each-ref', '--format=%(refname:short)', 'refs/remotes']))
+        .split('\n').filter(name => name.endsWith(`/${branch}`));
+      if (!remotes.length) throw new Error('That remote branch is no longer available.');
+      await git(path, ['checkout', '-b', branch, '--track', remotes[0]]);
+    }
+  } catch (error) {
+    throw checkoutError(error);
   }
   return branch;
 }
@@ -86,7 +99,11 @@ export async function createBranch(path, name) {
   }
   const existing = await projectBranches(path);
   if (existing.includes(name)) throw new Error('That branch already exists.');
-  await git(path, ['checkout', '-b', name]);
+  try {
+    await git(path, ['checkout', '-b', name]);
+  } catch (error) {
+    throw checkoutError(error);
+  }
   return name;
 }
 
