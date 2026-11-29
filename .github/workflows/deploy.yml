@@ -13,8 +13,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
       - name: Test
@@ -27,7 +27,7 @@ jobs:
         run: |
           docker build --pull --tag "telegram-bridge:${GITHUB_SHA}" .
           docker save "telegram-bridge:${GITHUB_SHA}" | gzip -1 > telegram-bridge.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: telegram-bridge-image
           path: telegram-bridge.tar.gz
@@ -38,11 +38,14 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/github-cloud-bridge'
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: telegram-bridge-deploy
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: telegram-bridge-image
       - uses: google-github-actions/auth@v3
