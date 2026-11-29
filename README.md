@@ -6,7 +6,7 @@ The bridge keeps its Telegram bot, pairing, queue, schedules, and UI while using
 
 Send ordinary messages to chat with the agent. Use `/workspace` to choose a Git project, clone a GitHub repository, continue a saved Copilot session, or switch branches. `/sessions` and `/branches` open those pickers directly, and `/new` starts a fresh conversation. `/link` opens the selected repository and branch in the GitHub Copilot app.
 
-Projects are discovered under `projectRoot` in `config.json` (defaults to `workspace`). Each project must be a Git checkout. Switching project or branch starts a new conversation so a session cannot silently continue in the wrong repository. Cloning and repository listing use the service account's `gh auth` login.
+Projects are discovered under `projectRoot` in `config.json` (defaults to `workspace`). Each project must be a Git checkout. Switching project or branch starts a new conversation so a session cannot silently continue in the wrong repository. Cloning and repository listing use the service account's `gh auth` login. Branch switching refuses to run when local edits would be overwritten and reports that instead of a raw Git error.
 
 ## Models and credentials
 
