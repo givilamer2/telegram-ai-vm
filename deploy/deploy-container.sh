@@ -60,6 +60,10 @@ for _ in $(seq 1 60); do
       docker logs codex-telegram 2>&1 | grep -q 'Telegram bridge online:'; then
     echo "Deployed and verified $image."
     systemctl enable codex-telegram.service
+    # The VM disk is small; keep only the running image so rollouts do not fill it.
+    for stale in $(docker images --format '{{.Repository}}:{{.Tag}}' --filter 'reference=telegram-bridge:*'); do
+      [ "$stale" = "$image" ] || docker image rm "$stale" >/dev/null 2>&1 || true
+    done
     exit 0
   fi
   sleep 1
