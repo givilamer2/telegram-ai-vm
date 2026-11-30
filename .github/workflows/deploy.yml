@@ -121,6 +121,13 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v3
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
+      - name: List OAuth secret versions
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          gcloud secrets versions list douyin-daily-youtube-oauth \
+            --project="${GCP_PROJECT_ID}" \
+            --format='table(name,state,createTime)' 2>&1 || true
       - name: Copy recorder source through IAP
         env:
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
