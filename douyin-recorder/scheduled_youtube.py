@@ -107,7 +107,29 @@ def create_broadcast(client, title, *, visibility='private', description=""):
     return f"{address}/{key}", broadcast["id"]
 
 
-def build_client(account, wait_seconds=None):
+_account = None
+
+
+def load_account():
+    """Read the current OAuth account, preferring a locally re-authorized file.
+
+    The file is written by authorize_youtube.py. Re-reading it on every retry
+    lets a running service recover after the user re-authorizes, without a
+    restart. The environment copy remains the fallback for the secret flow.
+    """
+    global _account
+    local = Path(__file__).resolve().with_name("youtube-oauth.json")
+    if local.is_file():
+        _account = json.loads(local.read_text(encoding="utf-8"))
+    elif _account is None:
+        raw = os.environ.get("YOUTUBE_DAILY_OAUTH")
+        if not raw:
+            raise RuntimeError("No YouTube OAuth credentials available")
+        _account = json.loads(raw)
+    return _account
+
+
+def build_client(wait_seconds=None):
     """Build the authorized client, retrying token-refresh failures.
 
     If the token is re-authorized later in the day, this process can recover
@@ -122,7 +144,7 @@ def build_client(account, wait_seconds=None):
     delay = CHECK_INTERVAL
     while True:
         try:
-            return youtube_client(account)
+            return youtube_client(load_account())
         except Exception as error:
             print(f"YouTube authorization failed: {type(error).__name__}", flush=True)
             if time.monotonic() >= deadline:
@@ -155,8 +177,9 @@ def main():
         print("Verified YouTube authorization for the intended channel.", flush=True)
         return
     wait_until_start()
-    account = json.loads(os.environ.pop("YOUTUBE_DAILY_OAUTH"))
-    client = build_client(account)
+    account = load_account()
+    client = build_client()
+    account = load_account()
     lock = acquire_recorder_lock()
     if lock is None:
         print("Another recorder process is already running.", flush=True)
