@@ -272,6 +272,7 @@ fi
 echo "=== authorize_youtube journal ==="
 journalctl --since '3 hours ago' --no-pager 2>/dev/null | grep -Ei 'authorize_youtube|Authorization failed|LOCAL_TOKEN|DAILY_OAUTH_LOCAL|sudo.*authorize' | tail -40 || true
 echo "=== scheduling oauth fixed notice ==="
+state=/var/lib/codex-telegram
 if [ -d "$state" ]; then
   fixed_marker="/var/lib/douyin-daily/oauth-fixed-notice-$(date +%F)"
   if [ ! -f "$fixed_marker" ]; then
