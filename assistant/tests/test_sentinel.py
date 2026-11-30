@@ -91,6 +91,16 @@ class SentinelTests(unittest.TestCase):
         self.assertEqual(stats["notified"], 1)
         self.assertEqual(self.acked, ["outbox-ack result.json"])
 
+    def test_custom_thread_link_is_replaced_by_short_code(self):
+        thread = dict(
+            self.threads[0],
+            link="t3-thread://v2/project/00000000-0000-0000-0000-000000000001",
+        )
+        text = t3_sentinel.format_thread(thread, "All done.", 0)
+        self.assertNotIn("t3-thread://", text)
+        self.assertIn("00000000", text)
+        self.assertIn("**T3 task completed**", text)
+
     def test_failed_send_does_not_ack(self):
         self.outbox = [{"name": "result.json", "payload": {"text": "x"}}]
 

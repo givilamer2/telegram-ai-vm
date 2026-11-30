@@ -73,7 +73,10 @@ def run_once(
         minutes = max(0, round((starts - current).total_seconds() / 60))
         when = "now" if minutes == 0 else f"in {minutes} min"
         location = f" — {event['location']}" if event.get("location") else ""
-        text = f"Calendar {when}: {event.get('summary', 'Untitled event')} at {starts:%H:%M}{location}"
+        text = (
+            f"**Calendar {when}** — {event.get('summary', 'Untitled event')} "
+            f"at `{starts:%H:%M}`{location}"
+        )
         if dry_run:
             print(f"[dry-run calendar] {text}")
             ok = True
