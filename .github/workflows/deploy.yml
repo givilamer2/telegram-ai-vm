@@ -3,9 +3,6 @@ name: Test and deploy Telegram bridge
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'douyin-recorder/**'
-      - '.github/workflows/inspect-recorder.yml'
   pull_request:
     branches: [main]
 
@@ -41,7 +38,7 @@ jobs:
           retention-days: 1
 
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BRIDGE_DEPLOY != 'false'
     needs: build
     runs-on: ubuntu-latest
     concurrency:
@@ -107,3 +104,48 @@ jobs:
             --ssh-key-expire-after=10m \
             --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="sudo sh -c 'install -o root -g root -m 0755 /tmp/deploy-codex-telegram-${GITHUB_SHA} /usr/local/sbin/deploy-codex-telegram && install -o root -g root -m 0755 /tmp/load-codex-telegram-image-${GITHUB_SHA} /usr/local/sbin/load-codex-telegram-image && rm -f /tmp/deploy-codex-telegram-${GITHUB_SHA} /tmp/load-codex-telegram-image-${GITHUB_SHA} && /usr/local/sbin/load-codex-telegram-image /tmp/telegram-bridge-${GITHUB_SHA}.tar.gz && /usr/local/sbin/deploy-codex-telegram telegram-bridge:${GITHUB_SHA}; result=\$?; rm -f /tmp/telegram-bridge-${GITHUB_SHA}.tar.gz; exit \$result'"
+
+  recorder:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RECORDER_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+      - name: Copy recorder source through IAP
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+        run: |
+          gcloud compute scp --recurse douyin-recorder \
+            "${GCP_VM}:/tmp/douyin-recorder-${GITHUB_SHA}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --scp-flag=-oStrictHostKeyChecking=accept-new
+      - name: Install recorder update and inspect
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+        run: |
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'sh /tmp/douyin-recorder-${GITHUB_SHA}/deploy-remote.sh /tmp/douyin-recorder-${GITHUB_SHA}; result=\$?; rm -rf /tmp/douyin-recorder-${GITHUB_SHA}; exit \$result'"
