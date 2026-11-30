@@ -195,7 +195,9 @@ Common failures:
 - **T3 MCP 401**: regenerate the token and re-render config.
 - **T3 query denied**: the query public key is missing or lacks the forced
   command; rerun `assistant/t3/install.sh`.
-- **NTNU 000**: the T3 VM's VPN is down or the `:8443` forward is not up.
+- **NTNU 000**: the T3 VM's VPN is down, the `:8443` forward is not up, or
+  `getent hosts llm.hpc.ntnu.no` on the bot does not return `127.0.0.1`. The
+  installer adds that `/etc/hosts` mapping; reinstall if it is missing.
 - **Telegram conflict**: the old container is still polling; stop
   `codex-telegram.service` before cutover.
 - **Free VM OOM**: check `systemd-analyze` / `journalctl -k`; the bot is capped
