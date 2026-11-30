@@ -242,6 +242,35 @@ PY
 else
   echo "OAUTH_DIAG_NO_VENV"
 fi
+echo "=== local re-auth token ==="
+if [ -f /opt/douyin-migration/youtube-oauth.json ]; then
+  ls -l /opt/douyin-migration/youtube-oauth.json
+  /opt/douyin-migration/.venv/bin/python - <<'PY'
+import json
+import pathlib
+
+from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+
+path = pathlib.Path("/opt/douyin-migration/youtube-oauth.json")
+try:
+    info = json.loads(path.read_text(encoding="utf-8"))
+    credentials = Credentials.from_authorized_user_info(
+        info, scopes=["https://www.googleapis.com/auth/youtube.force-ssl"]
+    )
+    credentials.refresh(Request())
+    print("LOCAL_TOKEN_REFRESH_OK", info.get("channel_id"), credentials.expiry)
+except RefreshError as error:
+    print("LOCAL_TOKEN_REFRESH_FAILED", type(error).__name__, str(error)[:300])
+except Exception as error:
+    print("LOCAL_TOKEN_ERROR", type(error).__name__, str(error)[:300])
+PY
+else
+  echo "LOCAL_TOKEN_MISSING"
+fi
+echo "=== authorize_youtube journal ==="
+journalctl --since '3 hours ago' --no-pager 2>/dev/null | grep -Ei 'authorize_youtube|Authorization failed|LOCAL_TOKEN|DAILY_OAUTH_LOCAL|sudo.*authorize' | tail -40 || true
 echo "=== scheduling youtube re-auth reminders ==="
 state=/var/lib/codex-telegram
 if [ -d "$state" ]; then
