@@ -32,8 +32,8 @@ For a persistent feature:
    `assistant/scripts/`, with tests.
 3. Run `python3 -m unittest discover -s assistant/tests` and
    `python3 assistant/scripts/validate_skills.py`.
-4. Push a branch, open a PR, and merge only when checks are green.
-5. CI deploys to the free VM and restarts the assistant.
+4. Commit and push to `main`.
+5. CI deploys to the free VM and restarts the assistant. No PR is needed.
 
 For a quick feature that needs no new code, create a watch, reminder, cron job,
 or state file and report it immediately.
