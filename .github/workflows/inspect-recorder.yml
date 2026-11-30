@@ -1,0 +1,103 @@
+name: Inspect Douyin recorder VM
+
+on:
+  push:
+    branches: [recorder-fix]
+    paths:
+      - '.github/workflows/inspect-recorder.yml'
+      - 'douyin-recorder/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+      - name: Write inspection script
+        run: |
+          cat > /tmp/inspect-recorder.sh <<'SCRIPT'
+          #!/bin/sh
+          set -u
+          echo "=== identity ==="
+          hostname; id; date -Is
+          echo "=== systemd timers ==="
+          systemctl list-timers --all --no-pager 2>&1 | head -80
+          echo "=== matching units ==="
+          systemctl list-unit-files --no-pager --plain 2>/dev/null | grep -Ei 'douyin|record|youtube|relay' || true
+          systemctl list-units --all --no-pager 2>/dev/null | grep -Ei 'douyin|record|youtube|relay' || true
+          for unit in $(systemctl list-unit-files --no-pager --plain 2>/dev/null | awk '{print $1}' | grep -Ei 'douyin|record|youtube|relay'); do
+            echo "--- $unit"
+            systemctl show "$unit" -p FragmentPath,ExecStart,EnvironmentFiles,ActiveState,SubState 2>/dev/null
+            systemctl status "$unit" --no-pager -l 2>&1 | head -25
+          done
+          echo "=== processes ==="
+          ps -eo pid,lstart,cmd 2>/dev/null | grep -Ei 'compute_entry|scheduled_youtube|linux_record|ffmpeg' | grep -v grep || true
+          echo "=== cron ==="
+          ls -la /etc/cron.d /etc/cron.daily 2>&1 | head -40
+          for u in root givilamer2; do echo "--- crontab $u"; crontab -u "$u" -l 2>&1 || true; done
+          echo "=== recorder sources ==="
+          find /home /opt /srv /root /usr/local -maxdepth 6 \
+            \( -name 'compute_entry.py' -o -name 'scheduled_youtube.py' -o -name 'linux_record.py' \) \
+            2>/dev/null | sort -u
+          echo "=== likely repos ==="
+          for d in $(find /home /opt /srv /root /usr/local -maxdepth 6 \
+            \( -name 'compute_entry.py' -o -name 'scheduled_youtube.py' \) -printf '%h\n' 2>/dev/null | sort -u); do
+            echo "--- $d"
+            ls -la "$d" 2>&1 | head -25
+            if [ -d "$d/../.git" ]; then
+              git -C "$d/.." status --short --branch 2>&1 | head -10
+              git -C "$d/.." log --oneline -3 2>&1
+            fi
+          done
+          echo "=== state dir ==="
+          ls -la /var/lib/douyin-daily 2>&1
+          find /var/lib/douyin-daily -maxdepth 3 -type f -printf '%TY-%Tm-%Td %TH:%TM %s %p\n' 2>/dev/null | sort | tail -50
+          echo "=== docker ==="
+          docker ps -a 2>&1 | head -30
+          echo "=== recent recorder logs ==="
+          journalctl --since '4 days ago' --no-pager 2>/dev/null | grep -Ei 'douyin|scheduled youtube|DAILY_|COMPUTE_|compute_entry|ffmpeg' | tail -120 || true
+          echo "=== recordings ==="
+          find /home /opt /srv /root /var/lib -maxdepth 4 -type f \( -name '*.mkv' -o -name '*.flv' \) -printf '%TY-%Tm-%Td %TH:%TM %s %p\n' 2>/dev/null | sort | tail -30
+          echo "=== done ==="
+          SCRIPT
+          chmod +x /tmp/inspect-recorder.sh
+      - name: Copy inspection script to VM
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+        run: |
+          gcloud compute scp /tmp/inspect-recorder.sh \
+            "${GCP_VM}:/tmp/inspect-recorder-${GITHUB_SHA}.sh" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --scp-flag=-oStrictHostKeyChecking=accept-new
+      - name: Run inspection
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+        run: |
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh /tmp/inspect-recorder-${GITHUB_SHA}.sh; result=\$?; sudo rm -f /tmp/inspect-recorder-${GITHUB_SHA}.sh; exit \$result"
