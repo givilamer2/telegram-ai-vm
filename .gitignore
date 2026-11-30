@@ -2,3 +2,8 @@ runtime/node_modules/
 __pycache__/
 *.pyc
 douyin-recorder/youtube-oauth.json
+assistant/.venv/
+assistant/venv/
+assistant/.pytest_cache/
+assistant/**/__pycache__/
+*.tar.gz

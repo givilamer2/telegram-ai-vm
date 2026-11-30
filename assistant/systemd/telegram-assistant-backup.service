@@ -1,0 +1,18 @@
+[Unit]
+Description=Back up Telegram assistant state
+
+[Service]
+Type=oneshot
+User=assistant
+Group=assistant
+Environment=HOME=/var/lib/telegram-assistant
+Environment=ASSISTANT_STATE_DIR=/var/lib/telegram-assistant/agents/assistant/workspace/state
+Environment=ASSISTANT_CONFIG_DIR=/var/lib/telegram-assistant
+EnvironmentFile=-/etc/telegram-assistant/secrets.env
+ExecStart=/opt/telegram-assistant/venv/bin/python /opt/telegram-assistant/scripts/backup.py --keep-days 14
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/telegram-assistant /var/backups/telegram-assistant
+UMask=0077

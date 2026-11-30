@@ -1,0 +1,22 @@
+# USER.md — Who I'm Helping
+
+- **Name:** <your name>
+- **Location:** Ålesund, Norway
+- **Timezone:** Europe/Oslo
+- **Languages:** Norwegian, English
+- **Work:** studies and software projects; T3 Code projects under
+  `/home/givilamer2/`
+- **Preferences:**
+  - proactive updates, but only when something is done or needs a decision;
+  - direct answers, no preamble;
+  - aurora alerts when Kp is high and the sky is clear;
+  - discount watches: <stores and categories>
+- **Quiet hours:** 23:00–07:00
+- **Default coding model:** T3 project default unless I name one
+- **Default assistant model:** NTNU DeepSeek V4.1 Flash
+
+## Notes
+
+- I prefer one short message over a report.
+- If a task will take longer than five minutes, tell me it is running and stop.
+- Do not ask me to confirm things you can verify with a tool.

@@ -1,0 +1,215 @@
+# ZeroClaw assistant runtime
+
+This is the new front desk: ZeroClaw on the 1 GB free VM, T3 Code on the fast
+VM, and one outbound SSH tunnel between them. The legacy Copilot bridge remains
+the default deployment until the `ASSISTANT_DEPLOY` repository variable is set
+to `true`.
+
+## What runs where
+
+| Host | Process | Purpose |
+|---|---|---|
+| Free VM | `telegram-assistant.service` | ZeroClaw daemon, Telegram, memory, tools, MCP client |
+| Free VM | `telegram-assistant-proactive.service` | T3 sentinel, calendar sync/alerts, aurora, watches |
+| Free VM | `telegram-assistant-tunnel.service` | SSH forwards `127.0.0.1:3773` (T3 MCP) and `127.0.0.1:8443` (NTNU LLM) |
+| Free VM | health/backup timers | 5-minute health check, nightly state backup |
+| T3 VM | T3 Code | Projects, threads, coding agents, PRs, browser scrapers |
+| T3 VM | `assistant-t3-query` | Forced-command SSH helper for the sentinel |
+
+The free VM does not run a VPN client, a browser, Docker, or the Copilot
+runtime. The T3 VM's existing NTNU VPN is the network path.
+
+## Prerequisites
+
+- The free VM is Debian/Ubuntu with `systemd`, `python3`, and `ssh`.
+- The T3 VM is reachable at `34.90.179.150` and has T3 Code running.
+- A personal NTNU API key from `https://ai.hpc.ntnu.no/api-key`.
+- A scoped T3 MCP bearer token (command below).
+- The old bridge's Telegram token, owner ID, and NTNU key can be migrated from
+  `/var/lib/codex-telegram/` on the first install.
+
+## First install, without cutover
+
+Extract a release tarball (it contains `assistant/` and `zeroclaw`) and run:
+
+```bash
+sudo bash assistant/install.sh
+```
+
+If ZeroClaw is already installed, a repo checkout works too:
+
+```bash
+sudo env ZEROCLAW_BIN=/usr/local/bin/zeroclaw bash assistant/install.sh
+```
+
+This installs ZeroClaw, the Python venv, scripts, identity files, skills, and
+systemd units. It does **not** stop the old bridge.
+
+It creates:
+
+```text
+/etc/telegram-assistant/secrets.env       0600
+/var/lib/telegram-assistant/.ssh/t3_tunnel
+/var/lib/telegram-assistant/.ssh/t3_query
+/var/lib/telegram-assistant/agents/assistant/workspace/
+```
+
+It prints the two public keys. On the T3 VM, run:
+
+```bash
+sudo bash assistant/t3/install.sh \
+  --tunnel-pub /path/to/t3_tunnel.pub \
+  --query-pub /path/to/t3_query.pub \
+  --projects "/home/givilamer2/telegram-ai-vm"
+```
+
+That installs the forced-command wrapper, creates the outbox, and adds
+`authorized_keys` entries with `permitopen` / `command=` restrictions.
+
+Issue the scoped MCP token on T3:
+
+```bash
+t3 auth session issue \
+  --scope orchestration:read \
+  --scope orchestration:operate \
+  --ttl 90d \
+  --label telegram-assistant \
+  --token-only
+```
+
+Put it in the bot's secrets file:
+
+```bash
+sudoedit /etc/telegram-assistant/secrets.env
+```
+
+Required values:
+
+```sh
+TELEGRAM_BOT_TOKEN='...'
+NTNU_API_KEY='...'
+T3_MCP_TOKEN='...'
+OWNER_ID='123456789'
+CALENDAR_ICS_URLS=''          # optional; or use calendars.json
+ASSISTANT_BACKUP_BUCKET=''    # optional, e.g. gs://bucket/assistant
+```
+
+Calendar feeds are read-only Google Calendar secret ICS URLs. Put them in
+`/etc/telegram-assistant/calendars.json`:
+
+```json
+[
+  {"name": "Personal", "url": "https://calendar.google.com/calendar/ical/.../basic.ics"}
+]
+```
+
+Watches live in
+`/var/lib/telegram-assistant/agents/assistant/workspace/state/watches.json`.
+Start from `config/watches.example.json`.
+
+Then cut over:
+
+```bash
+sudo bash assistant/install.sh --cutover
+```
+
+The installer preflights the T3 query key, T3 MCP, and NTNU forward before it
+stops `codex-telegram.service`. On failure it restores the old bridge.
+
+Rollback:
+
+```bash
+sudo bash assistant/install.sh --rollback
+```
+
+## CI/CD
+
+The `assistant-build` job runs on every PR and main push:
+
+- Python unit tests (28 tests)
+- shared-skill validation
+- shell/Python syntax and ShellCheck
+- pinned ZeroClaw download + SHA-256 check
+- release tarball artifact
+
+The `deploy-assistant` job runs on `main` only when the repository variable
+`ASSISTANT_DEPLOY` is `true`. It copies the tarball through IAP, extracts it,
+and runs `install.sh --cutover`. The old bridge deploy is skipped automatically
+when `ASSISTANT_DEPLOY=true`.
+
+Set `ASSISTANT_DEPLOY=true` only after the keys and secrets above are in place.
+The deploy rolls back to `codex-telegram` if the new service is unhealthy.
+
+## Models
+
+Default: NTNU `deepseek-ai/DeepSeek-V4.1-Flash-1017`, reached through
+`https://llm.hpc.ntnu.no:8443/v1` (SSH forward to the T3 VM's VPN).
+
+Fallbacks: `zai-org/GLM-5.3-Flash`, `moonshotai/Kimi-K2.6`,
+`Inferact/GLM-5.3-NVFP4`. Vision routes to `zai-org/GLM-5.3-Flash`.
+
+Telegram model switches:
+
+```text
+/model deepseek
+/model glm
+/model kimi
+/model gemini       # only if you added an optional Gemini API key
+```
+
+T3 coding models are chosen per task via `modelSelection`; otherwise T3 uses the
+project default.
+
+## Skills
+
+`assistant/skills/<name>/SKILL.md` is the shared source. On the free VM it is
+mounted as the agent's `skills` directory. On T3, the same folders are symlinked
+into each project's `.fx/skills/` (T3's native root). T3's `$` menu can attach a
+discovered skill to any provider thread.
+
+`surfaces` scopes a skill: `zeroclaw` is front-desk only, `t3` is workshop only,
+`zeroclaw, t3` is shared. The T3 installer links only `t3` skills.
+
+Rules:
+
+- `SKILL.md` frontmatter needs `name`, a routing `description`, and `surfaces`.
+- `always: true` is for policy skills; everything else loads on demand.
+- Bot-launched T3 threads have no human to press `$`; the work order must name
+  the skill or include its instructions.
+- Validate with `python3 assistant/scripts/validate_skills.py`.
+
+## Troubleshooting
+
+```bash
+systemctl status telegram-assistant telegram-assistant-tunnel \
+  telegram-assistant-proactive
+journalctl -u telegram-assistant -n 100 --no-pager
+/opt/telegram-assistant/venv/bin/python \
+  /opt/telegram-assistant/scripts/healthcheck.py
+/usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant channel doctor
+/usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant doctor
+```
+
+Common failures:
+
+- **T3 MCP 401**: regenerate the token and re-render config.
+- **T3 query denied**: the query public key is missing or lacks the forced
+  command; rerun `assistant/t3/install.sh`.
+- **NTNU 000**: the T3 VM's VPN is down or the `:8443` forward is not up.
+- **Telegram conflict**: the old container is still polling; stop
+  `codex-telegram.service` before cutover.
+- **Free VM OOM**: check `systemd-analyze` / `journalctl -k`; the bot is capped
+  at 300 MB, the proactive daemon at 120 MB, the tunnel at 32 MB.
+
+## Security
+
+- No public inbound ports. Telegram long polling; gateway on `127.0.0.1:7788`.
+- T3 tunnel key: forwarding only, `permitopen` to two destinations.
+- T3 query key: forced command only.
+- MCP token: orchestration scopes, 90-day expiry.
+- Secrets: `/etc/telegram-assistant/secrets.env`, mode 0600.
+- Rendered `config.toml` also contains the tokens; mode 0600, excluded from
+  backups.
+- Custom code runs on T3, not on the free VM.
+- `config/tools-policy.json` is generated from the current T3 88-tool list.
+  Regenerate it after a T3 upgrade so new tools do not get auto-admitted.

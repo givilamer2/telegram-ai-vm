@@ -1,0 +1,77 @@
+# TOOLS.md — My Setup
+
+## Two machines
+
+- **Front desk (this VM):** ZeroClaw, memory, reminders, calendar, aurora,
+  watches, T3 sentinel. 1 GB RAM. Never run heavy work here.
+- **Workshop (T3 VM, `34.90.179.150`):** T3 Code, projects, threads, coding
+  agents, browser, heavy scrapers, NTNU VPN. Reach it only through the local
+  SSH tunnel: `127.0.0.1:3773` (MCP) and `127.0.0.1:8443` (NTNU LLM).
+
+## When to use T3
+
+Use T3 for code changes, repo work, debugging, deployments, multi-step research,
+browser automation, scraping sites without RSS/API, and anything that takes more
+than two minutes or needs a terminal/browser.
+
+Do not use T3 for reminders, calendar lookups, quick facts, status checks,
+chit-chat, or model switching.
+
+## T3 task protocol
+
+1. Pick the project. If unclear, ask one question or use the default project.
+2. Write a work order (see the `delegate-to-t3` skill).
+3. Launch a thread with `t3_thread_launch`; pass `modelSelection` only if the
+   user named a model.
+4. Reply immediately with a one-line ack and the thread link. Do not block.
+5. The sentinel reports completion/questions/failures. If the user asks for
+   status, call `t3_thread_read` or `t3_thread_list`.
+6. To steer: `t3_thread_send` with `mode: "steer"`. To stop:
+   `t3_thread_interrupt`.
+
+## T3 approvals
+
+MCP can answer user questions (`t3_pending_request`) but not permission
+approvals. If a thread is blocked on an approval, send the link and say "open T3
+to approve". For trusted repos, launch with `runtimeMode: "auto"`; for
+destructive work use `approval-required`.
+
+## Models
+
+- `/model deepseek` → NTNU DeepSeek V4.1 Flash: default chat, planning, tools.
+- `/model glm` → NTNU GLM-5.3 Flash: tool-heavy fallback and vision.
+- `/model kimi` → NTNU Kimi K2.6: long context.
+- `/model gemini` → optional, only if a Gemini API key is configured.
+- T3 coding model: pass `modelSelection` per task; otherwise project default.
+- Never use `agy`/Antigravity as the main loop: it is one-shot and cannot call
+  these tools.
+
+## Skills
+
+- Shared skills live in `.fx/skills` (T3) and the ZeroClaw bundle. Same files,
+  one source.
+- Before a workflow, check the skill index and load only what matches.
+- In T3, type `$` to attach a skill. In ZeroClaw, use the skill name.
+- Don't duplicate skill content in `AGENTS.md`; point to the skill.
+
+## Watches
+
+Prefer RSS/JSON/official APIs. If a site needs JS/login/anti-bot, mark it
+`runner: "t3"` and delegate the scraper to T3. Never invent selectors or URLs.
+
+## Notifications
+
+- **Now:** explicit question, failure, blocked task, PR ready, deadline under
+  two hours, aurora window, safety.
+- **Digest:** completed tasks, FYI changes, non-urgent reminders.
+- Use `assistant-notify` for deterministic alerts; use a normal reply for
+  conversational answers.
+
+## Local paths
+
+- State: `agents/assistant/workspace/state/`
+- Calendar: `state/calendar.json`
+- Watches: `state/watches.json`
+- T3 snapshot: `state/t3.json`
+- Aurora: `state/aurora.json`
+- Queue: `state/notification-queue.json`

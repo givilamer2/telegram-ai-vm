@@ -1,0 +1,356 @@
+#!/bin/bash
+# Install the ZeroClaw Telegram assistant on the free VM.
+#
+# Default: install files, render config if secrets are complete, enable units,
+# but do not touch the running bridge.
+# --cutover: preflight the tunnel/T3/NTNU, stop codex-telegram, start the new
+#            service, verify, and roll back on failure.
+set -euo pipefail
+
+PREFIX=${ASSISTANT_PREFIX:-/opt/telegram-assistant}
+STATE=${ASSISTANT_STATE:-/var/lib/telegram-assistant}
+CONF=${ASSISTANT_CONF:-/etc/telegram-assistant}
+SERVICE_USER=${ASSISTANT_USER:-assistant}
+T3_HOST=${T3_HOST:-34.90.179.150}
+T3_USER=${T3_USER:-givilamer2}
+OLD_STATE=${OLD_BRIDGE_STATE:-/var/lib/codex-telegram}
+RELEASE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ZEROCLAW_BIN=${ZEROCLAW_BIN:-}
+CUTOVER=false
+ROLLBACK=false
+
+usage() {
+  cat <<'EOF'
+Usage: install.sh [--release-root DIR] [--cutover | --rollback]
+
+  --release-root DIR  directory containing assistant/ (and zeroclaw unless ZEROCLAW_BIN is set)
+  --cutover           stop the old bridge and start the new assistant
+  --rollback          stop the new assistant and restore codex-telegram
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release-root) RELEASE_ROOT=${2:?}; shift 2 ;;
+    --cutover) CUTOVER=true; shift ;;
+    --rollback) ROLLBACK=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo 'Run the installer as root.' >&2
+  exit 1
+fi
+ZEROCLAW_BIN=${ZEROCLAW_BIN:-$RELEASE_ROOT/zeroclaw}
+
+log() { printf '%s\n' "$*"; }
+
+stop_new() {
+  systemctl stop telegram-assistant-health.timer telegram-assistant-backup.timer 2>/dev/null || true
+  systemctl stop telegram-assistant-health.service telegram-assistant-backup.service 2>/dev/null || true
+  systemctl stop telegram-assistant.service 2>/dev/null || true
+  systemctl stop telegram-assistant-proactive.service 2>/dev/null || true
+  systemctl stop telegram-assistant-tunnel.service 2>/dev/null || true
+}
+
+rollback() {
+  log 'Rolling back to codex-telegram...'
+  stop_new
+  systemctl disable telegram-assistant.service 2>/dev/null || true
+  systemctl disable telegram-assistant-proactive.service 2>/dev/null || true
+  systemctl disable telegram-assistant-tunnel.service 2>/dev/null || true
+  systemctl disable telegram-assistant-health.timer 2>/dev/null || true
+  systemctl disable telegram-assistant-backup.timer 2>/dev/null || true
+  if systemctl cat codex-telegram.service >/dev/null 2>&1; then
+    systemctl enable --now codex-telegram.service
+    log 'codex-telegram.service restored.'
+  else
+    log 'No codex-telegram.service found; new services are stopped.'
+  fi
+}
+
+if [ "$ROLLBACK" = true ]; then
+  rollback
+  exit 0
+fi
+
+if [ ! -d "$RELEASE_ROOT/assistant" ] || [ ! -f "$ZEROCLAW_BIN" ]; then
+  echo "Release root is incomplete: $RELEASE_ROOT (missing assistant/ or $ZEROCLAW_BIN)" >&2
+  exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1 || \
+  ! command -v ssh-keyscan >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends python3 python3-venv openssh-client curl ca-certificates
+fi
+
+if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+  useradd --system --user-group --home-dir "$STATE" --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$STATE" "$STATE/.ssh" \
+  "$STATE/agents/assistant/workspace" "$STATE/agents/assistant/workspace/state"
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0755 "$PREFIX" /var/backups/telegram-assistant
+install -d -o root -g root -m 0755 "$CONF" /usr/local/sbin
+
+for dir in scripts skills identity config systemd t3; do
+  rm -rf "${PREFIX:?}/$dir.new"
+  cp -a "$RELEASE_ROOT/assistant/$dir" "$PREFIX/$dir.new"
+  rm -rf "${PREFIX:?}/$dir"
+  mv "$PREFIX/$dir.new" "$PREFIX/$dir"
+done
+install -o root -g root -m 0644 "$RELEASE_ROOT/assistant/requirements.txt" "$PREFIX/requirements.txt"
+install -o root -g root -m 0755 "$ZEROCLAW_BIN" /usr/local/bin/zeroclaw
+install -o root -g root -m 0755 "$PREFIX/scripts/assistant-notify" /usr/local/bin/assistant-notify
+
+# Python venv and the two calendar dependencies.
+if [ ! -x "$PREFIX/venv/bin/python" ]; then
+  if ! python3 -m venv "$PREFIX/venv" >/dev/null 2>&1; then
+    apt-get update -qq
+    apt-get install -y -qq python3-venv
+    python3 -m venv "$PREFIX/venv"
+  fi
+fi
+"$PREFIX/venv/bin/pip" install --disable-pip-version-check --no-cache-dir -q \
+  -r "$PREFIX/requirements.txt"
+
+# Secrets: migrate the old bridge's token/owner/NTNU key once, then leave the
+# file alone. It is the only place runtime secrets live.
+if [ ! -f "$CONF/secrets.env" ]; then
+  python3 - "$OLD_STATE/credentials.json" "$OLD_STATE/state.json" \
+    "$OLD_STATE/providers.env" "$CONF/secrets.env" <<'PY'
+import json, os, shlex, sys
+credentials, state, providers, target = sys.argv[1:5]
+values = {
+    "TELEGRAM_BOT_TOKEN": "",
+    "NTNU_API_KEY": "",
+    "T3_MCP_TOKEN": "",
+    "OWNER_ID": "",
+    "CALENDAR_ICS_URLS": "",
+    "ASSISTANT_BACKUP_BUCKET": "",
+}
+try:
+    values["TELEGRAM_BOT_TOKEN"] = json.load(open(credentials)).get("token", "")
+except Exception:
+    pass
+try:
+    values["OWNER_ID"] = str(json.load(open(state)).get("owner") or "")
+except Exception:
+    pass
+try:
+    for line in open(providers, encoding="utf-8"):
+        if line.startswith("NTNU_API_KEY="):
+            values["NTNU_API_KEY"] = line.split("=", 1)[1].strip().strip("'\"")
+except Exception:
+    pass
+lines = [
+    "# Telegram assistant secrets. Mode 0600, owner assistant.",
+    "# Fill the empty values, then rerun install.sh --cutover.",
+]
+for key, value in values.items():
+    lines.append(f"{key}={shlex.quote(value)}")
+with open(target, "w", encoding="utf-8") as handle:
+    handle.write("\n".join(lines) + "\n")
+os.chmod(target, 0o600)
+print("secrets file created (migrated token/owner/NTNU key where available)")
+PY
+fi
+# Keep ownership correct even after a root editor rewrote the file.
+chown "$SERVICE_USER:$SERVICE_USER" "$CONF/secrets.env"
+chmod 0600 "$CONF/secrets.env"
+
+# Two dedicated SSH keys: one forwards ports only, one runs the query wrapper.
+make_key() {
+  local path=$1 comment=$2
+  if [ ! -f "$path" ]; then
+    ssh-keygen -q -t ed25519 -N '' -f "$path" -C "$comment"
+  fi
+  chown "$SERVICE_USER:$SERVICE_USER" "$path" "$path.pub"
+  chmod 0600 "$path"
+  chmod 0644 "$path.pub"
+}
+make_key "$STATE/.ssh/t3_tunnel" assistant-tunnel@free-vm
+make_key "$STATE/.ssh/t3_query" assistant-query@free-vm
+if [ ! -s "$STATE/.ssh/known_hosts" ]; then
+  ssh-keyscan -H "$T3_HOST" >> "$STATE/.ssh/known_hosts" 2>/dev/null || true
+  chown "$SERVICE_USER:$SERVICE_USER" "$STATE/.ssh/known_hosts"
+  chmod 0600 "$STATE/.ssh/known_hosts"
+fi
+
+# Identity and the shared skills mount. Existing user edits are preserved.
+for file in IDENTITY.md SOUL.md USER.md TOOLS.md AGENTS.md MEMORY.md HEARTBEAT.md; do
+  if [ ! -e "$STATE/agents/assistant/workspace/$file" ]; then
+    install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0600 "$PREFIX/identity/$file" \
+      "$STATE/agents/assistant/workspace/$file"
+  fi
+done
+if [ -e "$STATE/agents/assistant/workspace/skills" ] && [ ! -L "$STATE/agents/assistant/workspace/skills" ]; then
+  mv "$STATE/agents/assistant/workspace/skills" "$STATE/agents/assistant/workspace/skills.local.$(date +%s)"
+fi
+ln -sfn "$PREFIX/skills" "$STATE/agents/assistant/workspace/skills"
+chown -h "$SERVICE_USER:$SERVICE_USER" "$STATE/agents/assistant/workspace/skills"
+
+if [ ! -f "$CONF/calendars.json" ]; then
+  printf '[]\n' > "$CONF/calendars.json"
+fi
+chown "$SERVICE_USER:$SERVICE_USER" "$CONF/calendars.json"
+chmod 0600 "$CONF/calendars.json"
+if [ ! -f "$STATE/agents/assistant/workspace/state/watches.json" ]; then
+  printf '[]\n' > "$STATE/agents/assistant/workspace/state/watches.json"
+fi
+chown "$SERVICE_USER:$SERVICE_USER" "$STATE/agents/assistant/workspace/state/watches.json"
+chmod 0600 "$STATE/agents/assistant/workspace/state/watches.json"
+
+# Render config only when all required secrets are present.
+secret_present() {
+  local key=$1 value
+  value=$(sed -n "s/^${key}=//p" "$CONF/secrets.env" | head -1)
+  value=${value#\'}
+  value=${value%\'}
+  [ -n "$value" ]
+}
+have_secrets=true
+for key in TELEGRAM_BOT_TOKEN NTNU_API_KEY T3_MCP_TOKEN OWNER_ID; do
+  if ! secret_present "$key"; then
+    have_secrets=false
+  fi
+done
+if [ "$have_secrets" = true ]; then
+  if [ -f "$STATE/config.toml" ]; then
+    cp -a "$STATE/config.toml" "$STATE/config.toml.bak"
+  fi
+  "$PREFIX/venv/bin/python" "$PREFIX/scripts/render_config.py" \
+    --template "$PREFIX/config/config.toml.template" \
+    --output "$STATE/config.toml" \
+    --secrets "$CONF/secrets.env" \
+    --t3-policy "$PREFIX/config/tools-policy.json" \
+    --timezone Europe/Oslo \
+    --t3-host "$T3_HOST" \
+    --t3-user "$T3_USER"
+  chown "$SERVICE_USER:$SERVICE_USER" "$STATE/config.toml"
+  chmod 0600 "$STATE/config.toml"
+
+  # Default digests. These are prompt jobs; the deterministic checks live in
+  # telegram-assistant-proactive. Add only when the marker text is absent.
+  zc() {
+    runuser -u "$SERVICE_USER" -- env HOME="$STATE" /usr/local/bin/zeroclaw \
+      --config-dir "$STATE" "$@"
+  }
+  owner_id=$(sed -n 's/^OWNER_ID=//p' "$CONF/secrets.env" | head -1 | tr -d "'\"")
+  if ! zc cron list 2>/dev/null | grep -qi 'morning brief'; then
+    zc cron add '30 7 * * *' \
+      'Use the calendar-digest skill. Read state/calendar.json, state/t3.json, state/aurora.json and state/notification-queue.json, then write the morning brief.' \
+      --agent assistant --prompt --tz Europe/Oslo \
+      --channel telegram --to "$owner_id" >/dev/null 2>&1 || log 'Could not add the morning brief cron job.'
+  fi
+  if ! zc cron list 2>/dev/null | grep -qi 'weekly review'; then
+    zc cron add '0 18 * * 0' \
+      'Use the calendar-digest skill. Write the weekly review: completed tasks, open loops, next week, watcher health, and three suggested priorities.' \
+      --agent assistant --prompt --tz Europe/Oslo \
+      --channel telegram --to "$owner_id" >/dev/null 2>&1 || log 'Could not add the weekly review cron job.'
+  fi
+else
+  log 'Secrets are incomplete; config.toml was not rendered.'
+  log "Edit $CONF/secrets.env, then rerun this installer."
+fi
+
+for unit in telegram-assistant.service telegram-assistant-tunnel.service \
+  telegram-assistant-proactive.service telegram-assistant-health.service \
+  telegram-assistant-health.timer telegram-assistant-backup.service \
+  telegram-assistant-backup.timer; do
+  install -o root -g root -m 0644 "$PREFIX/systemd/$unit" "/etc/systemd/system/$unit"
+done
+systemctl daemon-reload
+
+log "Installed in $PREFIX. State: $STATE."
+log 'T3 public keys (authorize these on the T3 VM):'
+log "  tunnel: $(cat "$STATE/.ssh/t3_tunnel.pub")"
+log "  query:  $(cat "$STATE/.ssh/t3_query.pub")"
+
+if [ "$CUTOVER" != true ]; then
+  log 'Install-only mode. The old bridge is untouched.'
+  log 'Next: authorize the public keys on T3, add T3_MCP_TOKEN, then run --cutover.'
+  exit 0
+fi
+
+# --- preflight (does not touch the old bridge) --------------------------------
+if [ "$have_secrets" != true ]; then
+  echo 'Cannot cut over: secrets are incomplete.' >&2
+  exit 1
+fi
+if [ ! -s "$STATE/.ssh/t3_tunnel" ] || [ ! -s "$STATE/.ssh/t3_query" ]; then
+  echo 'Cannot cut over: SSH keys are missing.' >&2
+  exit 1
+fi
+
+systemctl start telegram-assistant-tunnel.service
+sleep 3
+if ! ssh -i "$STATE/.ssh/t3_query" -o IdentitiesOnly=yes -o BatchMode=yes \
+  -o ConnectTimeout=10 -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile="$STATE/.ssh/known_hosts" \
+  "$T3_USER@$T3_HOST" ping 2>/dev/null | grep -q '"ok":true'; then
+  echo 'Cannot cut over: the T3 query key is not authorized or T3 is down.' >&2
+  systemctl stop telegram-assistant-tunnel.service || true
+  exit 1
+fi
+
+T3_TOKEN=$(sed -n 's/^T3_MCP_TOKEN=//p' "$CONF/secrets.env" | head -1 | tr -d "'\"")
+mcp_code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
+  -X POST http://127.0.0.1:3773/mcp \
+  -H "Authorization: Bearer $T3_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"installer","version":"1"}}}' || true)
+if [ "$mcp_code" != '200' ]; then
+  echo "Cannot cut over: T3 MCP initialize returned $mcp_code." >&2
+  systemctl stop telegram-assistant-tunnel.service || true
+  exit 1
+fi
+
+ntnu_code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
+  https://llm.hpc.ntnu.no:8443/v1/models || true)
+if [ "$ntnu_code" != '401' ] && [ "$ntnu_code" != '200' ]; then
+  echo "Cannot cut over: NTNU forward returned $ntnu_code." >&2
+  systemctl stop telegram-assistant-tunnel.service || true
+  exit 1
+fi
+log 'Preflight passed: T3 query, T3 MCP, NTNU forward.'
+
+# --- cutover ------------------------------------------------------------------
+if systemctl cat codex-telegram.service >/dev/null 2>&1; then
+  systemctl stop codex-telegram.service
+  systemctl disable codex-telegram.service >/dev/null 2>&1 || true
+  log 'Stopped codex-telegram.service.'
+fi
+systemctl enable telegram-assistant-tunnel.service telegram-assistant-proactive.service \
+  telegram-assistant.service telegram-assistant-health.timer telegram-assistant-backup.timer >/dev/null
+systemctl start telegram-assistant-proactive.service
+systemctl start telegram-assistant.service
+systemctl start telegram-assistant-health.timer telegram-assistant-backup.timer
+
+ready=false
+for _ in $(seq 1 60); do
+  if systemctl is-active --quiet telegram-assistant.service &&
+    curl -fsS -m 3 http://127.0.0.1:7788/health >/dev/null 2>&1; then
+    ready=true
+    break
+  fi
+  sleep 1
+done
+if [ "$ready" != true ]; then
+  echo 'New assistant did not become healthy.' >&2
+  journalctl -u telegram-assistant.service -n 40 --no-pager >&2 || true
+  rollback
+  exit 1
+fi
+
+if ! timeout 30 /usr/local/bin/zeroclaw --config-dir "$STATE" channel doctor >/dev/null 2>&1; then
+  echo 'Telegram channel doctor failed.' >&2
+  rollback
+  exit 1
+fi
+log 'Cutover complete: telegram-assistant is healthy and Telegram is reachable.'
+log 'To go back: install.sh --rollback'

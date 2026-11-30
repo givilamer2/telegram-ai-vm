@@ -1,0 +1,18 @@
+[Unit]
+Description=Health check for the Telegram assistant
+
+[Service]
+Type=oneshot
+User=assistant
+Group=assistant
+Environment=HOME=/var/lib/telegram-assistant
+Environment=ASSISTANT_STATE_DIR=/var/lib/telegram-assistant/agents/assistant/workspace/state
+Environment=ASSISTANT_CONFIG_DIR=/var/lib/telegram-assistant
+Environment=ASSISTANT_SECRETS_FILE=/etc/telegram-assistant/secrets.env
+EnvironmentFile=-/etc/telegram-assistant/secrets.env
+ExecStart=/opt/telegram-assistant/venv/bin/python /opt/telegram-assistant/scripts/healthcheck.py --notify
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/telegram-assistant

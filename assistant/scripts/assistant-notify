@@ -1,0 +1,15 @@
+#!/bin/sh
+# Send one Telegram message through the running ZeroClaw config.
+set -eu
+
+SECRETS=${ASSISTANT_SECRETS_FILE:-/etc/telegram-assistant/secrets.env}
+if [ -r "$SECRETS" ]; then
+  # shellcheck disable=SC1090
+  . "$SECRETS"
+fi
+: "${OWNER_ID:?OWNER_ID is not set in $SECRETS}"
+CONFIG_DIR=${ASSISTANT_CONFIG_DIR:-/var/lib/telegram-assistant}
+ZEROCLAW=${ZEROCLAW_BIN:-/usr/local/bin/zeroclaw}
+
+exec "$ZEROCLAW" --config-dir "$CONFIG_DIR" channel send "$*" \
+  --channel-id telegram --recipient "$OWNER_ID"

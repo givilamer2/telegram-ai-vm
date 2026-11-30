@@ -1,0 +1,34 @@
+[Unit]
+Description=T3 and NTNU SSH tunnel for the Telegram assistant
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=assistant
+Group=assistant
+Environment=HOME=/var/lib/telegram-assistant
+ExecStart=/usr/bin/ssh -N \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -o IdentitiesOnly=yes \
+  -o BatchMode=yes \
+  -o ConnectTimeout=15 \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=/var/lib/telegram-assistant/.ssh/known_hosts \
+  -i /var/lib/telegram-assistant/.ssh/t3_tunnel \
+  -L 127.0.0.1:3773:127.0.0.1:3773 \
+  -L 127.0.0.1:8443:llm.hpc.ntnu.no:443 \
+  givilamer2@34.90.179.150
+Restart=always
+RestartSec=5
+MemoryMax=32M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/telegram-assistant
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
