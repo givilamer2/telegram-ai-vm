@@ -76,6 +76,7 @@ class SentinelTests(unittest.TestCase):
         )
         self.assertEqual(stats["notified"], 1)
         self.assertIn("Done", self.sent[-1][0])
+        self.assertNotIn("All done and tested", self.sent[-1][0])
         self.assertEqual(self.sent[-1][1]["priority"], "normal")
 
     def test_outbox_is_acked_after_send(self):

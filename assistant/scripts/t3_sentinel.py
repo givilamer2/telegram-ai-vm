@@ -60,6 +60,21 @@ def telegram_safe(text: str) -> str:
     return re.sub(r"\[([^]]*)\]\(t3-thread://[^)]+\)", r"\1", text)
 
 
+def clean_detail(value: str, limit: int = 600) -> str:
+    """Keep the useful shape of a T3 message without raw Markdown noise."""
+    raw = telegram_safe((value or "").replace("\r\n", "\n")).strip()
+    lines: list[str] = []
+    for line in raw.splitlines():
+        line = re.sub(r"^\s*[-*]\s+", "• ", line.strip())
+        line = re.sub(r"^#{1,6}\s+", "", line)
+        if line:
+            lines.append(line)
+    text = "\n".join(lines)
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
 def query(verb: str, *, timeout: int = 60):
     command = [*query_command(), *shlex.split(verb)]
     try:
@@ -138,8 +153,10 @@ def format_thread(thread: dict, detail: str, pending: int) -> str:
     else:
         headline = "Update"
     lines = [f"**{headline}** — **{title}**"]
-    if detail:
-        lines.append(telegram_safe(detail))
+    # A completed task's raw report is usually implementation detail. Keep the
+    # completion notice short; only show detail when the user must act.
+    if detail and status != "completed":
+        lines.append(clean_detail(detail))
     # Telegram cannot open the t3-thread:// custom scheme. Only real web links
     # are safe to expose, and only when they help the user act.
     if link.startswith(("http://", "https://")):
@@ -216,7 +233,7 @@ def run_once(
         )
         priority = "urgent" if (blocked or pending > 0 or status in URGENT_STATUSES) else "normal"
         if should_notify:
-            detail = thread_summary(thread_id, query_fn)
+            detail = "" if status == "completed" else thread_summary(thread_id, query_fn)
             text = format_thread(thread, detail, pending)
             if dry_run:
                 print(f"[dry-run sentinel:{priority}] {text}")
