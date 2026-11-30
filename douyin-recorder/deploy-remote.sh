@@ -128,16 +128,14 @@ try:
         {"Metadata-Flavor": "Google"},
     )["access_token"]
     base = f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/secrets/{SECRET}"
-    versions = get(base + "/versions", {"Authorization": "Bearer " + token}).get("versions", [])
-    for version in versions:
-        name = version["name"]
-        number = name.rsplit("/", 1)[-1]
-        print("OAUTH_VERSION", number, version.get("state"), version.get("createTime"))
-        if version.get("state") != "ENABLED":
-            continue
-        payload = get(name + ":access", {"Authorization": "Bearer " + token})["payload"]["data"]
-        info = json.loads(base64.b64decode(payload).decode())
-        check(info, "OAUTH_VERSION_" + number)
+    for label, version in (("LATEST", "latest"), ("V1", "1")):
+        try:
+            payload = get(base + "/versions/" + version + ":access",
+                          {"Authorization": "Bearer " + token})["payload"]["data"]
+            info = json.loads(base64.b64decode(payload).decode())
+            check(info, "OAUTH_" + label)
+        except Exception as error:
+            print("OAUTH_" + label + "_ERROR", type(error).__name__, str(error)[:300])
 except Exception as error:
     print("OAUTH_DIAG_ERROR", type(error).__name__, str(error)[:500])
 PY
