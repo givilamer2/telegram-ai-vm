@@ -14,6 +14,7 @@ on:
         type: choice
         options:
           - status
+          - vm-info
           - stage
           - token
           - ntnu
@@ -208,6 +209,50 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v3
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
+      - name: VM info
+        if: inputs.mode == 'vm-info'
+        run: |
+          gcloud compute instances describe "${GCP_VM}" --zone="${GCP_ZONE}" --format=json > /tmp/vm.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open('/tmp/vm.json'))
+          def tail(value):
+              return value.split('/')[-1] if isinstance(value, str) and value else value
+          print(json.dumps({
+              'name': d.get('name'),
+              'status': d.get('status'),
+              'machineType': tail(d.get('machineType')),
+              'zone': tail(d.get('zone')),
+              'tags': d.get('tags', {}).get('items', []),
+              'labels': d.get('labels', {}),
+              'serviceAccounts': d.get('serviceAccounts', []),
+              'metadataKeys': [item.get('key') for item in d.get('metadata', {}).get('items', [])],
+              'disks': [
+                  {
+                      'deviceName': disk.get('deviceName'),
+                      'boot': disk.get('boot'),
+                      'source': tail(disk.get('source')),
+                      'diskSizeGb': disk.get('diskSizeGb'),
+                      'type': tail(disk.get('type')),
+                      'mode': disk.get('mode'),
+                  }
+                  for disk in d.get('disks', [])
+              ],
+              'networkInterfaces': [
+                  {
+                      'network': tail(item.get('network')),
+                      'subnetwork': tail(item.get('subnetwork')),
+                      'accessConfigs': item.get('accessConfigs', []),
+                  }
+                  for item in d.get('networkInterfaces', [])
+              ],
+              'scheduling': d.get('scheduling'),
+              'deletionProtection': d.get('deletionProtection'),
+              'canIpForward': d.get('canIpForward'),
+              'shieldedInstanceConfig': d.get('shieldedInstanceConfig'),
+              'confidentialInstanceConfig': d.get('confidentialInstanceConfig'),
+          }, indent=2))
+          PY
       - name: Copy release through IAP
         env:
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
