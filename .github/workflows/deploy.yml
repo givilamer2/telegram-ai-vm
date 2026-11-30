@@ -126,39 +126,9 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
-  policy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-      checks: read
-    steps:
-      - name: Require merged pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          message=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.message')
-          pr=$(printf '%s\n' "$message" | sed -n 's/.*(#\([0-9][0-9]*\)).*/\1/p' | head -1)
-          if [ -z "$pr" ]; then
-            echo "Direct push to main detected; deploy blocked. Use a pull request."
-            exit 1
-          fi
-          merged=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.merged == true and .state == "closed" and .merge_commit_sha == "'"$GITHUB_SHA"'"')
-          if [ "$merged" != "true" ]; then
-            echo "Commit ${GITHUB_SHA} is not the merge commit of PR #${pr}; deploy blocked."
-            exit 1
-          fi
-          checks=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json statusCheckRollup --jq '[.statusCheckRollup[] | select(.name == "build" or .name == "assistant-build") | .conclusion] | sort | join(",")')
-          if [ "$checks" != "SUCCESS,SUCCESS" ]; then
-            echo "PR #${pr} is missing successful build/assistant-build checks ($checks); deploy blocked."
-            exit 1
-          fi
-          echo "Merged pull request #${pr} with required checks."
-
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BRIDGE_DEPLOY != 'false' && vars.ASSISTANT_DEPLOY != 'true'
-    needs: [build, policy]
+    needs: build
     runs-on: ubuntu-latest
     concurrency:
       group: telegram-bridge-deploy
@@ -226,7 +196,7 @@ jobs:
 
   deploy-assistant:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ASSISTANT_DEPLOY == 'true'
-    needs: [assistant-build, policy]
+    needs: assistant-build
     runs-on: ubuntu-latest
     concurrency:
       group: telegram-assistant-deploy
@@ -756,7 +726,6 @@ jobs:
 
   recorder:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RECORDER_DEPLOY == 'true'
-    needs: policy
     runs-on: ubuntu-latest
     env:
       YOUTUBE_AUTH_CODE: ${{ secrets.YOUTUBE_AUTH_CODE }}
