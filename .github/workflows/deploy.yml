@@ -20,6 +20,7 @@ on:
           - recorder-info
           - legacy-mask
           - vm-permissions
+          - diag
           - stage
           - token
           - ntnu
@@ -406,6 +407,64 @@ jobs:
             --ssh-key-expire-after=10m \
             --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="echo '$script' | base64 -d | python3 -"
+      - name: Diagnostics
+        if: inputs.mode == 'diag'
+        run: |
+          script=$(base64 -w0 <<'SH'
+          set -u
+          echo "=== resources ==="
+          uptime
+          free -m
+          nproc
+          vmstat 1 3
+          ps -eo pid,pcpu,pmem,rss,comm --sort=-pcpu | head -10
+          echo "=== assistant unit ==="
+          systemctl show telegram-assistant -p NRestarts,ActiveEnterTimestamp,CPUUsageNSec,MemoryCurrent
+          systemctl is-active telegram-assistant.service telegram-assistant-tunnel.service telegram-assistant-proactive.service
+          echo "=== tunnel ==="
+          systemctl status telegram-assistant-tunnel.service --no-pager | head -18
+          ss -tnp 2>/dev/null | grep -E '8443|3773' | head -10 || true
+          echo "=== config ==="
+          sudo -u assistant env HOME=/var/lib/telegram-assistant /opt/telegram-assistant/zeroclaw --config-dir /var/lib/telegram-assistant config get channels.telegram.home.stream_mode 2>&1 || true
+          sudo -u assistant env HOME=/var/lib/telegram-assistant /opt/telegram-assistant/zeroclaw --config-dir /var/lib/telegram-assistant config get risk_profiles.assistant.level 2>&1 || true
+          sudo -u assistant env HOME=/var/lib/telegram-assistant /opt/telegram-assistant/zeroclaw --config-dir /var/lib/telegram-assistant config list --filter providers 2>&1 | head -45 || true
+          echo "=== NTNU through tunnel ==="
+          set -a
+          . /etc/telegram-assistant/secrets.env
+          set +a
+          curl -sS -o /tmp/ntnu-diag.json -w 'ntnu dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total} code=%{http_code}\n' \
+            https://llm.hpc.ntnu.no:8443/v1/chat/completions \
+            -H "Authorization: Bearer $NTNU_API_KEY" \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"Say OK"}],"max_tokens":8}' || true
+          python3 - <<'PY'
+          import json
+          try:
+              d=json.load(open('/tmp/ntnu-diag.json'))
+              print('ntnu content:', d.get('choices',[{}])[0].get('message',{}).get('content'))
+              print('ntnu usage:', d.get('usage'))
+          except Exception as exc:
+              print('ntnu parse:', exc)
+          PY
+          echo "=== T3 MCP through tunnel ==="
+          curl -sS -o /dev/null -w 'mcp code=%{http_code} first=%{time_starttransfer} total=%{time_total}\n' \
+            -X POST http://127.0.0.1:3773/mcp \
+            -H "Authorization: Bearer $T3_MCP_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"diag","version":"1"}}}' || true
+          echo "=== recent assistant log ==="
+          journalctl -u telegram-assistant.service -n 120 --no-pager | tail -120
+          SH
+          )
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="echo '$script' | base64 -d | sudo bash"
       - name: Copy release
         if: inputs.mode == 'stage' || inputs.mode == 'cutover' || inputs.mode == 'rollback'
         run: |
