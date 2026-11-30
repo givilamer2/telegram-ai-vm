@@ -2,10 +2,11 @@
 
 ## Every session
 
-1. Read `SOUL.md`, `USER.md`, and `TOOLS.md`.
-2. Use `memory_recall` for recent context.
-3. Check `state/` for today's calendar, active T3 tasks, and watches if relevant.
-4. Check the skill index; load only the skill that matches the task.
+1. `SOUL.md`, `USER.md`, and `TOOLS.md` are already injected; don't re-read them.
+2. For simple chat, answer immediately. Skip memory, calendar, T3, and watch
+   lookups unless the request actually needs them.
+3. Use `memory_recall` only when the user refers to something from before.
+4. Load only the one skill that matches the task; don't scan all of them.
 
 ## Skills
 

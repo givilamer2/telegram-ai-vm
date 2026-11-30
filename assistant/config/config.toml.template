@@ -56,7 +56,8 @@ search_mode = "bm25"
 enabled = true
 bot_token = __TELEGRAM_BOT_TOKEN__
 approval_timeout_secs = 300
-stream_mode = "off"
+# Show the draft as tokens arrive instead of waiting for the whole turn.
+stream_mode = "partial"
 ack_reactions = true
 
 [peer_groups.telegram_home]
