@@ -19,6 +19,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -142,7 +143,13 @@ def main():
     if args.url_only:
         return
 
-    code = (args.code or input("Authorization code: ")).strip()
+    code = args.code
+    if not code:
+        if sys.stdin.isatty():
+            code = input("Authorization code: ")
+        else:
+            code = sys.stdin.readline()
+    code = (code or "").strip()
     if not code:
         raise SystemExit("No authorization code provided.")
     tokens = exchange_code(code, info)
