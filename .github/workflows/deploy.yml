@@ -15,6 +15,7 @@ on:
         options:
           - status
           - vm-info
+          - vm-boot
           - stage
           - token
           - ntnu
@@ -310,6 +311,20 @@ jobs:
               'confidentialInstanceConfig': d.get('confidentialInstanceConfig'),
           }, indent=2))
           PY
+      - name: VM boot inventory
+        if: inputs.mode == 'vm-boot'
+        run: |
+          echo '=== startup-script ==='
+          gcloud compute instances describe "${GCP_VM}" --zone="${GCP_ZONE}" --format='value(metadata.items[startup-script])' | sed -n '1,220p'
+          echo '=== enabled units ==='
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo systemctl list-unit-files --type=service --state=enabled | grep -Ei 'douyin|recorder|telegram|codex|assistant' || true; echo '--- active ---'; systemctl is-active douyin-recorder.service douyin-recorder.timer recorder.service telegram-assistant.service 2>/dev/null || true; echo '--- timers ---'; systemctl list-timers --all --no-pager | head -30; echo '--- cron ---'; sudo crontab -l 2>/dev/null || true; ls -la /etc/cron.d 2>/dev/null || true; echo '--- opt ---'; ls -la /opt"
       - name: Copy release
         if: inputs.mode == 'stage' || inputs.mode == 'cutover' || inputs.mode == 'rollback'
         run: |
