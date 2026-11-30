@@ -271,6 +271,45 @@ else
 fi
 echo "=== authorize_youtube journal ==="
 journalctl --since '3 hours ago' --no-pager 2>/dev/null | grep -Ei 'authorize_youtube|Authorization failed|LOCAL_TOKEN|DAILY_OAUTH_LOCAL|sudo.*authorize' | tail -40 || true
+echo "=== scheduling oauth fixed notice ==="
+if [ -d "$state" ]; then
+  fixed_marker="/var/lib/douyin-daily/oauth-fixed-notice-$(date +%F)"
+  if [ ! -f "$fixed_marker" ]; then
+    python3 - "$state" <<'PY'
+import json
+import pathlib
+import sys
+import uuid
+from datetime import datetime, timezone
+
+state = pathlib.Path(sys.argv[1])
+inbox = state / "schedule-inbox"
+inbox.mkdir(parents=True, exist_ok=True)
+now = datetime.now(timezone.utc)
+when = now.replace(hour=12, minute=18, second=0, microsecond=0)
+if when <= now:
+    when = now
+schedule = {
+    "id": str(uuid.uuid4()),
+    "kind": "reminder",
+    "nextAt": int(when.timestamp() * 1000),
+    "intervalMs": 0,
+    "text": (
+        "Correction: the YouTube token was installed and verified at 13:05 Berlin. "
+        "The recorder will start at 13:30 Berlin. Please ignore the 13:15 re-auth reminder."
+    ),
+}
+path = inbox / (schedule["id"] + ".json")
+path.write_text(json.dumps(schedule) + "\n", encoding="utf-8")
+print("TELEGRAM_FIXED_NOTICE", when.isoformat(), path)
+PY
+    touch "$fixed_marker"
+    chown --reference="$state" "$state/schedule-inbox" 2>/dev/null || true
+    find "$state/schedule-inbox" -maxdepth 1 -type f -exec chmod 0644 {} + 2>/dev/null || true
+  else
+    echo "oauth fixed notice already scheduled for today"
+  fi
+fi
 echo "=== scheduling youtube re-auth reminders ==="
 state=/var/lib/codex-telegram
 if [ -d "$state" ]; then
