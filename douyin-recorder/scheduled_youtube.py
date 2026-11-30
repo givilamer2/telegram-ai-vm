@@ -107,8 +107,17 @@ def create_broadcast(client, title, *, visibility='private', description=""):
     return f"{address}/{key}", broadcast["id"]
 
 
-def build_client(account, wait_seconds=600):
-    """Build the authorized client, retrying transient token-refresh failures."""
+def build_client(account, wait_seconds=None):
+    """Build the authorized client, retrying token-refresh failures.
+
+    If the token is re-authorized later in the day, this process can recover
+    without waiting for tomorrow's timer. It stops retrying at 23:00 Berlin so
+    it cannot overlap the next daily run.
+    """
+    if wait_seconds is None:
+        now = datetime.now(BERLIN)
+        end = now.replace(hour=23, minute=0, second=0, microsecond=0)
+        wait_seconds = max(600, (end - now).total_seconds())
     deadline = time.monotonic() + wait_seconds
     delay = CHECK_INTERVAL
     while True:
