@@ -60,9 +60,32 @@ PY
   done
 fi
 
+echo "=== stopping any waiting recorder service ==="
+systemctl stop douyin-daily.service 2>/dev/null || true
+
+echo "=== removing recorder runtime limit ==="
+service=/etc/systemd/system/douyin-daily.service
+if [ -f "$service" ]; then
+  systemctl show douyin-daily.service -p RuntimeMaxSec,TimeoutStartSec,TimeoutStopSec,Restart,RestartSec 2>/dev/null
+  changed=0
+  for file in "$service" /etc/systemd/system/douyin-daily.service.d/*.conf; do
+    [ -f "$file" ] || continue
+    if grep -Eq '^[[:space:]]*RuntimeMaxSec[[:space:]]*=' "$file"; then
+      cp -a "$file" "$file.bak.$(date +%s)"
+      sed -i -E 's/^[[:space:]]*RuntimeMaxSec[[:space:]]*=.*/RuntimeMaxSec=infinity/' "$file"
+      echo "SERVICE_RUNTIME_MAX_UNLIMITED $file"
+      changed=1
+    fi
+  done
+  [ "$changed" -eq 0 ] && echo "SERVICE_RUNTIME_MAX_ALREADY_UNLIMITED"
+else
+  echo "SERVICE_NOT_FOUND $service"
+fi
+
 echo "=== updating recorder timer ==="
 timer=/etc/systemd/system/douyin-daily.timer
 if [ -f "$timer" ]; then
+  systemctl stop douyin-daily.timer 2>/dev/null || true
   if grep -q '13:45' "$timer"; then
     cp -a "$timer" "$timer.bak.$(date +%s)"
     sed -i 's/13:45/13:30/g' "$timer"
@@ -72,8 +95,13 @@ if [ -f "$timer" ]; then
   fi
   systemctl daemon-reload
   systemctl reset-failed douyin-daily.service 2>/dev/null || true
-  systemctl restart douyin-daily.timer
-  systemctl list-timers douyin-daily.timer --no-pager 2>&1 | head -5
+  stamp=/var/lib/systemd/timers/stamp-douyin-daily.timer
+  mkdir -p "$(dirname "$stamp")"
+  touch "$stamp"
+  systemctl start douyin-daily.timer
+  echo "--- timer after update ---"
+  systemctl list-timers douyin-daily.timer --no-pager 2>&1 | head -6
+  systemctl show douyin-daily.service -p RuntimeMaxSec,ActiveState,SubState 2>/dev/null
 else
   echo "TIMER_NOT_FOUND $timer"
 fi
