@@ -60,6 +60,23 @@ PY
   done
 fi
 
+echo "=== updating recorder timer ==="
+timer=/etc/systemd/system/douyin-daily.timer
+if [ -f "$timer" ]; then
+  if grep -q '13:45' "$timer"; then
+    cp -a "$timer" "$timer.bak.$(date +%s)"
+    sed -i 's/13:45/13:30/g' "$timer"
+    echo "TIMER_UPDATED $timer"
+  else
+    echo "TIMER_ALREADY_1300 $timer"
+  fi
+  systemctl daemon-reload
+  systemctl reset-failed douyin-daily.service 2>/dev/null || true
+  systemctl restart douyin-daily.timer
+  systemctl list-timers douyin-daily.timer --no-pager 2>&1 | head -5
+else
+  echo "TIMER_NOT_FOUND $timer"
+fi
 echo "=== systemd timers ==="
 systemctl list-timers --all --no-pager 2>&1 | head -60
 echo "=== matching units ==="
