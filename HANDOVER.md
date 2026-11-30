@@ -2,7 +2,30 @@
 
 ## Status
 
-Implemented and deployed. The bot is a conversational Copilot SDK bridge with project, session, and branch selection. This document is kept as background on the original goal and constraints.
+Implemented and deployed on 2026-11-30. The bot is a ZeroClaw assistant on the
+free GCP VM. T3 Code runs separately on the `t3code` VM and is reached over one
+outbound SSH tunnel. The old Copilot bridge is stopped and masked. This document
+keeps the original goal and constraints as background.
+
+## Current deployment snapshot
+
+- **Telegram VM**: free `e2-micro` in `us-central1-a`, GCP instance name
+  `douyin-youtube-compute-daily`. It runs the ZeroClaw assistant, the SSH tunnel
+  to T3, the proactive daemon, and the untouched Douyin recorder. The intended
+  display name is `telegram-vm`; GCP instance names are immutable, so the
+  actual rename requires recreating the instance. See
+  `docs/rename-telegram-vm.md`.
+- **T3 VM**: `t3code`, `c4a-standard-2`, public IP `34.90.179.150`. T3 Code
+  itself runs here, not on the Telegram VM. The Telegram VM forwards to
+  `127.0.0.1:3773` (T3 MCP) and `llm.hpc.ntnu.no:443` through the tunnel.
+- **Boot safety**: the VM's old GCP `startup-script` still tries to re-enable
+  `codex-telegram.service`. The installer and the `legacy-mask` ops mode mask
+  that unit, and rollback unmasks/restores it. The deploy service account cannot
+  edit instance metadata (`compute.instances.setMetadata` is denied), so the
+  metadata itself still needs the project owner.
+- **Recorder**: `douyin-daily.timer` is enabled and active; the next run is
+  shown by `systemctl list-timers`. It does not reference the old instance name.
+  Do not change its files or services.
 
 ## User's goal
 
@@ -23,7 +46,7 @@ The earlier implementation at git commit `78c371d` is a useful source of truth f
 
 The user previously requested model agnosticism, particularly NTNU OpenAI-compatible models. NTNU endpoint: `https://llm.hpc.ntnu.no/v1`; reachability may require NTNU network/VPN. Never put API keys or bot tokens in Telegram, source control, or chat output.
 
-## Current state
+## Legacy Copilot-era state (superseded)
 
 - Repository: `givilamer2/telegram-ai-vm`, branch `main`.
 - The deployed Telegram bot is a private paired **conversational bridge** backed by the GitHub Copilot SDK (Fusion Standard). It keeps persistent sessions, runs coding tasks in a selected Git project, and supports project/session/branch pickers.
