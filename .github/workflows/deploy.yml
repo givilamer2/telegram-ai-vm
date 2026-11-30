@@ -19,6 +19,7 @@ on:
           - vm-clear-startup
           - recorder-info
           - legacy-mask
+          - vm-permissions
           - stage
           - token
           - ntnu
@@ -356,6 +357,55 @@ jobs:
             --ssh-key-expire-after=10m \
             --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command='sudo systemctl disable --now codex-telegram.service 2>/dev/null || true; unit=$(systemctl show -p FragmentPath --value codex-telegram.service 2>/dev/null || true); echo "legacy unit: $unit"; if [ -n "$unit" ] && [ "$unit" != "/dev/null" ] && [ -f "$unit" ]; then sudo systemctl mask codex-telegram.service || { sudo mv "$unit" "$unit.disabled"; sudo systemctl daemon-reload; sudo systemctl mask codex-telegram.service || true; }; fi; systemctl is-enabled codex-telegram.service 2>/dev/null || true; systemctl is-active codex-telegram.service 2>/dev/null || true; systemctl is-active telegram-assistant.service telegram-assistant-tunnel.service telegram-assistant-proactive.service 2>/dev/null || true; systemctl is-enabled douyin-daily.timer 2>/dev/null || true'
+      - name: VM permissions
+        if: inputs.mode == 'vm-permissions'
+        run: |
+          script=$(base64 -w0 <<'PY'
+          import json, urllib.request
+
+          def request(url, headers, data=None):
+              req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
+              return json.load(urllib.request.urlopen(req))
+
+          token = request(
+              "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+              {"Metadata-Flavor": "Google"},
+          )["access_token"]
+          compute_permissions = [
+              "compute.instances.get",
+              "compute.instances.setMetadata",
+              "compute.instances.create",
+              "compute.instances.delete",
+              "compute.instances.stop",
+              "compute.instances.start",
+              "compute.disks.create",
+              "compute.disks.delete",
+              "compute.machineImages.create",
+              "compute.machineImages.delete",
+              "compute.instances.setTags",
+              "compute.instances.setServiceAccount",
+          ]
+          compute = request(
+              "https://compute.googleapis.com/compute/v1/projects/robust-helix-466315-c6/zones/us-central1-a/instances/douyin-youtube-compute-daily/testIamPermissions",
+              {"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+              json.dumps({"permissions": compute_permissions}).encode(),
+          )
+          iam = request(
+              "https://iam.googleapis.com/v1/projects/-/serviceAccounts/douyin-daily-runner@robust-helix-466315-c6.iam.gserviceaccount.com:testIamPermissions",
+              {"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+              json.dumps({"permissions": ["iam.serviceAccounts.actAs"]}).encode(),
+          )
+          print(json.dumps({"compute": compute, "iam": iam}, indent=2))
+          PY
+          )
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="echo '$script' | base64 -d | python3 -"
       - name: Copy release
         if: inputs.mode == 'stage' || inputs.mode == 'cutover' || inputs.mode == 'rollback'
         run: |
