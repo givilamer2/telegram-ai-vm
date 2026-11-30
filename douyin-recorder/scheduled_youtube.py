@@ -26,6 +26,7 @@ from linux_record import PROFILE, resolve_live_source
 BERLIN = ZoneInfo("Europe/Berlin")
 WINDOW_START = local_time(13, 30)
 CHECK_INTERVAL = 10
+CHECK_UNTIL = local_time(23, 59)
 # After a recording part ends, wait this many checks (1 minute) for a stream
 # restart before treating the live as finished.
 OFFLINE_GRACE_CHECKS = 6
@@ -189,6 +190,9 @@ def main():
     offline_checks = 0
     try:
         while True:
+            if not recorded_any and datetime.now(BERLIN).time() >= CHECK_UNTIL:
+                print("No Douyin live by 23:59 Europe/Berlin. Recorder finished.", flush=True)
+                break
             try:
                 source, room_url, room_id = asyncio.run(asyncio.wait_for(resolve_live_source(PROFILE), 25))
             except Exception as error:
