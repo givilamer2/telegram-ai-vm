@@ -84,3 +84,56 @@ find /var/lib/douyin-daily -maxdepth 3 -type f -printf '%TY-%Tm-%Td %TH:%TM %s %
 echo "=== recent recorder logs ==="
 journalctl --since '3 days ago' --no-pager 2>/dev/null | grep -Ei 'DAILY_|COMPUTE_|scheduled_youtube|compute_entry|douyin' | tail -100 || true
 echo "=== recorder deploy done ==="
+echo "=== youtube oauth diagnostic ==="
+if [ -x /opt/douyin-migration/.venv/bin/python ]; then
+  /opt/douyin-migration/.venv/bin/python - <<'PY'
+import base64
+import json
+import urllib.request
+
+from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+
+PROJECT = "robust-helix-466315-c6"
+SECRET = "douyin-daily-youtube-oauth"
+SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+
+
+def get(url, headers=None):
+    request = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(request, timeout=25) as response:
+        return json.load(response)
+
+
+try:
+    token = get(
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+        {"Metadata-Flavor": "Google"},
+    )["access_token"]
+    payload = get(
+        f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/secrets/{SECRET}/versions/1:access",
+        {"Authorization": "Bearer " + token},
+    )["payload"]["data"]
+    info = json.loads(base64.b64decode(payload).decode())
+    print("OAUTH_KEYS", sorted(info.keys()))
+    print("OAUTH_CLIENT_ID_SUFFIX", str(info.get("client_id", ""))[-24:])
+    print("OAUTH_CLIENT_SECRET_LEN", len(str(info.get("client_secret", ""))))
+    print("OAUTH_REFRESH_TOKEN_LEN", len(str(info.get("refresh_token", ""))))
+    print("OAUTH_TOKEN_URI", info.get("token_uri"))
+    print("OAUTH_EXPIRY", info.get("expiry"))
+    print("OAUTH_SCOPES", info.get("scopes"))
+    credentials = Credentials.from_authorized_user_info(info, scopes=[SCOPE])
+    try:
+        credentials.refresh(Request())
+        print("OAUTH_REFRESH_OK", "token_len=" + str(len(credentials.token or "")), "expiry=" + str(credentials.expiry))
+    except RefreshError as error:
+        print("OAUTH_REFRESH_FAILED", type(error).__name__, str(error)[:800])
+    except Exception as error:
+        print("OAUTH_REFRESH_ERROR", type(error).__name__, str(error)[:800])
+except Exception as error:
+    print("OAUTH_DIAG_ERROR", type(error).__name__, str(error)[:500])
+PY
+else
+  echo "OAUTH_DIAG_NO_VENV"
+fi
