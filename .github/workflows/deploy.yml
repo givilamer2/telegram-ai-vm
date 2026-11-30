@@ -126,9 +126,27 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+  policy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Require merged pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq 'length')
+          if [ "$count" -eq 0 ]; then
+            echo "Direct push to main detected; deploy blocked. Use a pull request."
+            exit 1
+          fi
+          echo "Merged pull request detected ($count)."
+
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BRIDGE_DEPLOY != 'false' && vars.ASSISTANT_DEPLOY != 'true'
-    needs: build
+    needs: [build, policy]
     runs-on: ubuntu-latest
     concurrency:
       group: telegram-bridge-deploy
@@ -196,7 +214,7 @@ jobs:
 
   deploy-assistant:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ASSISTANT_DEPLOY == 'true'
-    needs: assistant-build
+    needs: [assistant-build, policy]
     runs-on: ubuntu-latest
     concurrency:
       group: telegram-assistant-deploy
@@ -726,6 +744,7 @@ jobs:
 
   recorder:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RECORDER_DEPLOY == 'true'
+    needs: policy
     runs-on: ubuntu-latest
     env:
       YOUTUBE_AUTH_CODE: ${{ secrets.YOUTUBE_AUTH_CODE }}
