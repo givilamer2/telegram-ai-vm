@@ -3,6 +3,9 @@ name: Test and deploy Telegram bridge
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'douyin-recorder/**'
+      - '.github/workflows/inspect-recorder.yml'
   pull_request:
     branches: [main]
 
