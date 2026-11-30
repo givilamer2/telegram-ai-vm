@@ -95,8 +95,10 @@ def verify_channel(access_token, expected_channel):
 
 
 def store_local(info):
-    LOCAL_PATH.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-    os.chmod(LOCAL_PATH, 0o600)
+    temporary = LOCAL_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, LOCAL_PATH)
     print(f"Saved {LOCAL_PATH} (mode 0600)")
 
 
