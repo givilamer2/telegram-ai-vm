@@ -11,8 +11,8 @@ from linux_record import PROFILE, resolve
 from recording_urls import ffmpeg_live_input_options
 
 
-def encode(source, destination, timeout=None):
-    return subprocess.run([
+def encode(source, destination, seconds=None, timeout=None):
+    command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
         *ffmpeg_live_input_options(source), "-i", source,
         "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast",
@@ -20,8 +20,11 @@ def encode(source, destination, timeout=None):
         "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "12000k",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-max_muxing_queue_size", "4096",
-        "-f", "flv", destination,
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    ]
+    if seconds:
+        command.extend(["-t", str(seconds)])
+    command.extend(["-f", "flv", destination])
+    return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
 
 
 def main():

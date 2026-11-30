@@ -190,3 +190,30 @@ jobs:
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
           GCP_VM: ${{ vars.GCP_VM }}
           GCP_ZONE: ${{ vars.GCP_ZONE }}
+
+      - name: Start one-off test relay
+        if: vars.TEST_RELAY_URL != ''
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+          TEST_RELAY_URL: ${{ vars.TEST_RELAY_URL }}
+          TEST_RELAY_SECONDS: ${{ vars.TEST_RELAY_SECONDS || '600' }}
+        run: |
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'systemctl stop douyin-test-relay 2>/dev/null || true; systemctl reset-failed douyin-test-relay 2>/dev/null || true; systemd-run --unit=douyin-test-relay --collect --property=Type=simple --property=StandardOutput=journal --property=WorkingDirectory=/opt/douyin-migration /opt/douyin-migration/.venv/bin/python /opt/douyin-migration/test_relay.py --url "$TEST_RELAY_URL" --seconds "$TEST_RELAY_SECONDS"'"
+          sleep 20
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'cat /var/lib/douyin-daily/test-relay-url.txt 2>/dev/null; journalctl -u douyin-test-relay --no-pager -n 80'"
