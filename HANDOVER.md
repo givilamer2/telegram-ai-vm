@@ -18,11 +18,31 @@ keeps the original goal and constraints as background.
 - **T3 VM**: `t3code`, `c4a-standard-2`, public IP `34.90.179.150`. T3 Code
   itself runs here, not on the Telegram VM. The Telegram VM forwards to
   `127.0.0.1:3773` (T3 MCP) and `llm.hpc.ntnu.no:443` through the tunnel.
+- **External IP**: ephemeral. Never copy it into docs or scripts; look it up:
+  `gcloud compute instances describe douyin-youtube-compute-daily --project=robust-helix-466315-c6 --zone=us-central1-a --format='value(networkInterfaces[0].accessConfigs[0].natIP)'`.
+  The value previously recorded in `docs/rename-telegram-vm.md`
+  (`34.69.80.68`) was stale and answered SSH from a different host, which looks
+  exactly like a rejected key (`Permission denied (publickey)`) while the VM's
+  own auth log shows nothing.
+- **SSH access**: `enable-oslogin=FALSE` since 2026-11-30. The login is the
+  plain local user `givilamer2`, created from the instance metadata `ssh-keys`
+  entry. With OS Login enabled, sshd applies a `Match` block setting
+  `AuthorizedKeysFile /dev/null`, so `~/.ssh/authorized_keys`, the Console
+  "SSH keys" metadata editor, and instance or project metadata keys all stop
+  authenticating; only OS Login certificates (Console SSH button, `gcloud
+  compute ssh`) work. Plain `sshd -T` hides `Match` blocks — check with
+  `sudo sshd -T -C user=<user>,host=<host>,addr=<ip> | grep -i authorizedkeysfile`.
+- **Deploys**: CI reaches the VM through IAP with `gcloud compute ssh`, which
+  pushes a key to instance metadata unless OS Login is on. The deploy service
+  account lacks `compute.instances.setMetadata` (`github-cloud-deployer@`), so
+  with OS Login disabled the deploy job fails with `Required
+  'compute.instances.setMetadata'` (workflow run 46533801871, `mode=status`).
+  Restore deploys by granting `roles/compute.instanceAdmin.v1` on the instance,
+  or a custom role holding only `compute.instances.setMetadata`.
 - **Boot safety**: the VM's old GCP `startup-script` still tries to re-enable
   `codex-telegram.service`. The installer and the `legacy-mask` ops mode mask
-  that unit, and rollback unmasks/restores it. The deploy service account cannot
-  edit instance metadata (`compute.instances.setMetadata` is denied), so the
-  metadata itself still needs the project owner.
+  that unit, and rollback unmasks/restores it. Editing instance metadata needs
+  the project owner.
 - **Recorder**: `douyin-daily.timer` is enabled and active; the next run is
   shown by `systemctl list-timers`. It does not reference the old instance name.
   Do not change its files or services.
