@@ -246,7 +246,9 @@ echo "=== scheduling youtube re-auth reminders ==="
 state=/var/lib/codex-telegram
 if [ -d "$state" ]; then
   marker="/var/lib/douyin-daily/oauth-reminder-$(date +%F)"
-  if [ ! -f "$marker" ]; then
+  if [ -f /opt/douyin-migration/youtube-oauth.json ]; then
+    echo "local re-auth token present; skipping reminders"
+  elif [ ! -f "$marker" ]; then
     python3 - "$state" <<'PY'
 import json
 import pathlib
