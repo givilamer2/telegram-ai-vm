@@ -7,6 +7,19 @@
 
 The bridge keeps its Telegram bot, pairing, queue, schedules, and UI while using the GitHub Copilot SDK for coding-agent sessions. It supports GitHub Copilot Fusion Standard and configured OpenAI-compatible providers.
 
+## T3 live board / Telegram Mini App
+
+[`display/`](display/README.md) runs the
+[agent-display](https://github.com/cyberdaddyleo/agent-display) shell with a new
+LIVE theme backed by real T3 MCP data. It shows every linked T3 environment,
+project, thread, running/waiting state, pending approvals, and PR counts, plus a
+SYS page with live CPU, memory, disk, network, process, and service telemetry,
+a patched NEURAL ring of the real T3 projects and threads, and a live T3 overlay on the original 3D HQ office scene.
+It can be exposed as a token-gated Telegram Mini App through a Cloudflare tunnel.
+It is read-only and runs on the T3 VM; see the display README for setup,
+security, and the current limitation that only environments linked *into* this
+machine are included.
+
 ## Chat, projects, sessions, and branches
 
 Send ordinary messages to chat with the agent. Use `/workspace` to choose a Git project, clone a GitHub repository, continue a saved Copilot session, or switch branches. `/sessions` and `/branches` open those pickers directly, and `/new` starts a fresh conversation. `/link` opens the selected repository and branch in the GitHub Copilot app.
