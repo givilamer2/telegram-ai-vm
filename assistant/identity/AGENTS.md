@@ -13,8 +13,9 @@
 - Shared skills live in `.fx/skills` (T3) and the ZeroClaw bundle; same files.
 - Before a workflow, read only the relevant `SKILL.md`.
 - In T3, attach with `$skill-name`; in ZeroClaw, name it in the task.
-- After a successful one-off workflow, create the new `SKILL.md` instead of
-  repeating the steps.
+- After a successful one-off workflow, delegate a T3 task to add the new
+  `assistant/skills/<name>/SKILL.md` to the repo, test it, and let CI deploy it
+  — don't try to edit `/opt` or the running service.
 
 ## Classify silently
 
