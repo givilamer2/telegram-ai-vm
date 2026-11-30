@@ -425,9 +425,9 @@ jobs:
           systemctl status telegram-assistant-tunnel.service --no-pager | head -18
           ss -tnp 2>/dev/null | grep -E '8443|3773' | head -10 || true
           echo "=== config ==="
-          sudo -u assistant env HOME=/var/lib/telegram-assistant /opt/telegram-assistant/zeroclaw --config-dir /var/lib/telegram-assistant config get channels.telegram.home.stream_mode 2>&1 || true
-          sudo -u assistant env HOME=/var/lib/telegram-assistant /opt/telegram-assistant/zeroclaw --config-dir /var/lib/telegram-assistant config get risk_profiles.assistant.level 2>&1 || true
-          sudo -u assistant env HOME=/var/lib/telegram-assistant /opt/telegram-assistant/zeroclaw --config-dir /var/lib/telegram-assistant config list --filter providers 2>&1 | head -45 || true
+          sudo -u assistant env HOME=/var/lib/telegram-assistant /usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant config get channels.telegram.home.stream_mode 2>&1 || true
+          sudo -u assistant env HOME=/var/lib/telegram-assistant /usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant config get risk_profiles.assistant.level 2>&1 || true
+          sudo -u assistant env HOME=/var/lib/telegram-assistant /usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant config list --filter providers 2>&1 | head -45 || true
           echo "=== NTNU through tunnel ==="
           set -a
           . /etc/telegram-assistant/secrets.env
@@ -453,6 +453,21 @@ jobs:
             -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
             -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"diag","version":"1"}}}' || true
+          echo "=== copied-config turn benchmark ==="
+          rm -rf /tmp/agent-bench
+          cp -a /var/lib/telegram-assistant /tmp/agent-bench
+          sed -i 's/^enabled = true$/enabled = false/; s/^port = 7788$/port = 7791/' /tmp/agent-bench/config.toml
+          rm -f /tmp/agent-bench/daemon_state.json /tmp/agent-bench/*.lock /tmp/agent-bench/.lock
+          chown -R assistant:assistant /tmp/agent-bench
+          for prompt in "Reply with exactly OK." "What is on my calendar today?" "List my T3 threads."; do
+            echo "--- prompt: $prompt ---"
+            start=$(date +%s%3N)
+            timeout 120 sudo -u assistant env HOME=/tmp/agent-bench ASSISTANT_CONFIG_DIR=/tmp/agent-bench ASSISTANT_STATE_DIR=/tmp/agent-bench/agents/assistant/workspace/state /usr/local/bin/zeroclaw --config-dir /tmp/agent-bench agent -a assistant -m "$prompt" 2>&1 | tail -16
+            rc=${PIPESTATUS[0]}
+            end=$(date +%s%3N)
+            echo "elapsed_ms=$((end-start)) rc=$rc"
+          done
+          rm -rf /tmp/agent-bench
           echo "=== recent assistant log ==="
           journalctl -u telegram-assistant.service -n 120 --no-pager | tail -120
           SH
