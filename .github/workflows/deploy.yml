@@ -5,6 +5,20 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Assistant operation'
+        required: true
+        default: status
+        type: choice
+        options:
+          - status
+          - stage
+          - token
+          - cutover
+          - smoke
+          - rollback
 
 permissions:
   contents: read
@@ -220,6 +234,141 @@ jobs:
             --ssh-key-expire-after=10m \
             --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="sudo sh -c 'rm -rf ${remote} && mkdir -p ${remote} && tar -xzf ${remote}.tar.gz -C ${remote} && bash ${remote}/assistant/install.sh --release-root ${remote} --cutover; result=\$?; rm -rf ${remote} ${remote}.tar.gz; exit \$result'"
+
+  assistant-ops:
+    if: github.event_name == 'workflow_dispatch'
+    needs: assistant-build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: telegram-assistant-ops
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_VM: ${{ vars.GCP_VM }}
+      GCP_ZONE: ${{ vars.GCP_ZONE }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: telegram-assistant-release
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+      - name: Copy release
+        if: inputs.mode == 'stage' || inputs.mode == 'cutover' || inputs.mode == 'rollback'
+        run: |
+          gcloud compute scp telegram-assistant.tar.gz \
+            "${GCP_VM}:/tmp/telegram-assistant-${GITHUB_SHA}.tar.gz" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --scp-flag=-oStrictHostKeyChecking=accept-new
+      - name: Stage install without cutover
+        if: inputs.mode == 'stage'
+        run: |
+          remote="/tmp/telegram-assistant-${GITHUB_SHA}"
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'rm -rf ${remote} && mkdir -p ${remote} && tar -xzf ${remote}.tar.gz -C ${remote} && bash ${remote}/assistant/install.sh --release-root ${remote}; result=\$?; rm -rf ${remote} ${remote}.tar.gz; exit \$result'"
+      - name: Write T3 MCP token
+        if: inputs.mode == 'token'
+        env:
+          T3_MCP_TOKEN: ${{ secrets.T3_MCP_TOKEN }}
+        run: |
+          test -n "$T3_MCP_TOKEN"
+          printf '%s' "$T3_MCP_TOKEN" > /tmp/t3-token
+          cat > /tmp/update-token.py <<'PY'
+          import os, pwd, shlex, sys
+          from pathlib import Path
+          target = Path('/etc/telegram-assistant/secrets.env')
+          token = Path(sys.argv[1]).read_text().strip()
+          if not token:
+              raise SystemExit('empty token')
+          lines = [line for line in target.read_text().splitlines() if not line.startswith('T3_MCP_TOKEN=')]
+          lines.append('T3_MCP_TOKEN=' + shlex.quote(token))
+          target.write_text('\n'.join(lines) + '\n')
+          os.chmod(target, 0o600)
+          user = pwd.getpwnam('assistant')
+          os.chown(target, user.pw_uid, user.pw_gid)
+          print('T3_MCP_TOKEN updated')
+          PY
+          gcloud compute scp /tmp/t3-token /tmp/update-token.py \
+            "${GCP_VM}:/tmp/" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --scp-flag=-oStrictHostKeyChecking=accept-new
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo python3 /tmp/update-token.py /tmp/t3-token; result=\$?; rm -f /tmp/t3-token /tmp/update-token.py; exit \$result"
+      - name: Cut over
+        if: inputs.mode == 'cutover'
+        run: |
+          remote="/tmp/telegram-assistant-${GITHUB_SHA}"
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'rm -rf ${remote} && mkdir -p ${remote} && tar -xzf ${remote}.tar.gz -C ${remote} && bash ${remote}/assistant/install.sh --release-root ${remote} --cutover; result=\$?; rm -rf ${remote} ${remote}.tar.gz; exit \$result'"
+      - name: Status
+        if: inputs.mode == 'status'
+        run: |
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'systemctl is-active telegram-assistant.service telegram-assistant-tunnel.service telegram-assistant-proactive.service; echo; curl -fsS -m 5 http://127.0.0.1:7788/health | head -c 1200; echo; journalctl -u telegram-assistant.service -n 30 --no-pager'"
+      - name: Smoke test
+        if: inputs.mode == 'smoke'
+        run: |
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'systemctl is-active telegram-assistant.service; sudo -u assistant env HOME=/var/lib/telegram-assistant ASSISTANT_CONFIG_DIR=/var/lib/telegram-assistant ASSISTANT_SECRETS_FILE=/etc/telegram-assistant/secrets.env /usr/local/bin/assistant-notify \"Assistant cutover smoke test\"; timeout 180 sudo -u assistant env HOME=/var/lib/telegram-assistant ASSISTANT_CONFIG_DIR=/var/lib/telegram-assistant ASSISTANT_STATE_DIR=/var/lib/telegram-assistant/agents/assistant/workspace/state /usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant agent -a assistant -m \"Reply with exactly OK.\"'"
+      - name: Roll back
+        if: inputs.mode == 'rollback'
+        run: |
+          remote="/tmp/telegram-assistant-${GITHUB_SHA}"
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'rm -rf ${remote} && mkdir -p ${remote} && tar -xzf ${remote}.tar.gz -C ${remote} && bash ${remote}/assistant/install.sh --release-root ${remote} --rollback; result=\$?; rm -rf ${remote} ${remote}.tar.gz; exit \$result'"
 
   recorder:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RECORDER_DEPLOY == 'true'
