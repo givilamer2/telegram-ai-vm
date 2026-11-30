@@ -31,11 +31,12 @@ messages go to `state/notification-queue.json` and are flushed after 07:00.
 
 ## Format
 
-- Apply `telegram-format`: bold headline, `•` bullets, `inline code` for IDs.
+- Apply `telegram-format`: bold headline and `•` bullets.
 - First line: what happened and whether action is needed.
 - Then at most three short lines.
-- Include the project and an 8-character thread code for T3 events. Use an
-  https PR/CI link only if one exists; never paste `t3-thread://`.
+- Mention the project by name. Use plain language, not run IDs, thread IDs,
+  logs, or tool names. Use an https PR/CI link only when it helps the user
+  decide; never paste `t3-thread://`.
 - No `-` lists, tables, logs, raw JSON, or duplicated sentinel messages.
 - Use `assistant-notify` for deterministic alerts; use a normal reply for
   conversational answers.

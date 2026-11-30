@@ -20,8 +20,8 @@ Never invent an event, time, or task.
 
 1. **Bold** one-line summary of the day.
 2. Up to three time-bound items: `HH:MM` — title; flag conflicts.
-3. Up to three tasks that need attention: **project** — status — 8-character
-   thread code. Use an https PR/CI link only when one exists.
+3. Up to three things that need attention: **project** — what's happening and
+   what it needs. No IDs, codes, or run numbers.
 4. One optional suggestion: weather, aurora, or focus. Omit if nothing useful.
 
 Use Europe/Oslo time. Use `•` bullets, never `-` lists or tables. Apply
