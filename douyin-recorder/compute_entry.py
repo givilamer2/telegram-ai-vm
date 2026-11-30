@@ -1,7 +1,7 @@
 import base64
 import json
 import os
-import sys
+from pathlib import Path
 from urllib.request import Request, urlopen
 
 def read_json(url, headers):
@@ -9,10 +9,15 @@ def read_json(url, headers):
         return json.load(response)
 
 try:
-    identity = read_json('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token', {'Metadata-Flavor': 'Google'})
-    response = read_json('https://secretmanager.googleapis.com/v1/projects/robust-helix-466315-c6/secrets/douyin-daily-youtube-oauth/versions/latest:access', {'Authorization': 'Bearer ' + identity['access_token']})
-    os.environ['YOUTUBE_DAILY_OAUTH'] = base64.b64decode(response['payload']['data']).decode()
-    del identity, response
+    local_oauth = Path(__file__).resolve().with_name('youtube-oauth.json')
+    if local_oauth.is_file():
+        os.environ['YOUTUBE_DAILY_OAUTH'] = local_oauth.read_text(encoding='utf-8')
+        print('DAILY_OAUTH_LOCAL', flush=True)
+    else:
+        identity = read_json('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token', {'Metadata-Flavor': 'Google'})
+        response = read_json('https://secretmanager.googleapis.com/v1/projects/robust-helix-466315-c6/secrets/douyin-daily-youtube-oauth/versions/latest:access', {'Authorization': 'Bearer ' + identity['access_token']})
+        os.environ['YOUTUBE_DAILY_OAUTH'] = base64.b64decode(response['payload']['data']).decode()
+        del identity, response
 except Exception as error:
     print(f'COMPUTE_FAILED Identity{type(error).__name__}', flush=True)
     raise SystemExit(1) from None
