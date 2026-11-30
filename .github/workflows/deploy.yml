@@ -200,20 +200,39 @@ jobs:
           TEST_RELAY_URL: ${{ vars.TEST_RELAY_URL }}
           TEST_RELAY_SECONDS: ${{ vars.TEST_RELAY_SECONDS || '600' }}
         run: |
-          gcloud compute ssh "${GCP_VM}" \
-            --project="${GCP_PROJECT_ID}" \
-            --zone="${GCP_ZONE}" \
-            --tunnel-through-iap \
-            --quiet \
-            --ssh-key-expire-after=10m \
-            --ssh-flag=-oStrictHostKeyChecking=accept-new \
-            --command="sudo sh -c 'systemctl stop douyin-test-relay 2>/dev/null || true; systemctl reset-failed douyin-test-relay 2>/dev/null || true; systemd-run --unit=douyin-test-relay --collect --property=Type=simple --property=StandardOutput=journal --property=WorkingDirectory=/opt/douyin-migration /opt/douyin-migration/.venv/bin/python /opt/douyin-migration/test_relay.py --url "$TEST_RELAY_URL" --seconds "$TEST_RELAY_SECONDS"'"
+          sleep 10
+          start_relay() {
+            gcloud compute ssh "${GCP_VM}" \
+              --project="${GCP_PROJECT_ID}" \
+              --zone="${GCP_ZONE}" \
+              --tunnel-through-iap \
+              --quiet \
+              --ssh-key-expire-after=10m \
+              --ssh-flag=-oStrictHostKeyChecking=accept-new \
+              --command="sudo sh -c 'systemctl stop douyin-test-relay 2>/dev/null || true; systemctl reset-failed douyin-test-relay 2>/dev/null || true; systemd-run --unit=douyin-test-relay --collect --property=Type=simple --property=StandardOutput=journal --property=WorkingDirectory=/opt/douyin-migration /opt/douyin-migration/.venv/bin/python /opt/douyin-migration/test_relay.py --url "$TEST_RELAY_URL" --seconds "$TEST_RELAY_SECONDS"'"
+          }
+          started=false
+          for attempt in 1 2 3 4 5; do
+            if start_relay; then started=true; break; fi
+            echo "Test relay start attempt $attempt failed; retrying in 10s."
+            sleep 10
+          done
+          if [ "$started" != true ]; then echo "Failed to start test relay."; exit 1; fi
           sleep 20
-          gcloud compute ssh "${GCP_VM}" \
-            --project="${GCP_PROJECT_ID}" \
-            --zone="${GCP_ZONE}" \
-            --tunnel-through-iap \
-            --quiet \
-            --ssh-key-expire-after=10m \
-            --ssh-flag=-oStrictHostKeyChecking=accept-new \
-            --command="sudo sh -c 'cat /var/lib/douyin-daily/test-relay-url.txt 2>/dev/null; journalctl -u douyin-test-relay --no-pager -n 80'"
+          read_relay() {
+            gcloud compute ssh "${GCP_VM}" \
+              --project="${GCP_PROJECT_ID}" \
+              --zone="${GCP_ZONE}" \
+              --tunnel-through-iap \
+              --quiet \
+              --ssh-key-expire-after=10m \
+              --ssh-flag=-oStrictHostKeyChecking=accept-new \
+              --command="sudo sh -c 'cat /var/lib/douyin-daily/test-relay-url.txt 2>/dev/null; journalctl -u douyin-test-relay --no-pager -n 80'"
+          }
+          read_ok=false
+          for attempt in 1 2 3 4 5; do
+            if read_relay; then read_ok=true; break; fi
+            echo "Test relay read attempt $attempt failed; retrying in 10s."
+            sleep 10
+          done
+          if [ "$read_ok" != true ]; then echo "Failed to read test relay status."; exit 1; fi
