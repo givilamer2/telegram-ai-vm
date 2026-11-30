@@ -35,7 +35,7 @@ if [ -z "$matches" ]; then
 else
   for src in $matches; do
     echo "RECORDER_DEPLOY_TARGET $src"
-    for file in compute_entry.py linux_record.py scheduled_youtube.py cloud_relay.py chat_forward.py; do
+    for file in compute_entry.py linux_record.py scheduled_youtube.py cloud_relay.py chat_forward.py authorize_youtube.py; do
       cp -f "$bundle/$file" "$src/$file"
     done
     if [ -d "$src/src" ]; then
@@ -47,7 +47,7 @@ import pathlib
 import sys
 src = pathlib.Path(sys.argv[1])
 for name in ("compute_entry.py", "linux_record.py", "scheduled_youtube.py",
-             "cloud_relay.py", "chat_forward.py", "src/recording_urls.py",
+             "cloud_relay.py", "chat_forward.py", "authorize_youtube.py", "src/recording_urls.py",
              "src/security_utils.py"):
     path = src / name
     compile(path.read_text(encoding="utf-8"), str(path), "exec")
@@ -194,4 +194,66 @@ if latest:
 PY
 else
   echo "OAUTH_DIAG_NO_VENV"
+fi
+echo "=== scheduling youtube re-auth reminders ==="
+state=/var/lib/codex-telegram
+if [ -d "$state" ]; then
+  marker="/var/lib/douyin-daily/oauth-reminder-$(date +%F)"
+  if [ ! -f "$marker" ]; then
+    python3 - "$state" <<'PY'
+import json
+import pathlib
+import sys
+import urllib.parse
+import uuid
+from datetime import datetime, timezone
+
+state = pathlib.Path(sys.argv[1])
+inbox = state / "schedule-inbox"
+inbox.mkdir(parents=True, exist_ok=True)
+client_id = "599508723770-itnfrqbihkpan58t4uihjavsu1jkj1s0.apps.googleusercontent.com"
+url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
+    "client_id": client_id,
+    "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+    "response_type": "code",
+    "scope": "https://www.googleapis.com/auth/youtube.force-ssl",
+    "access_type": "offline",
+    "prompt": "consent",
+})
+text = (
+    "Douyin recorder needs YouTube re-authorization. "
+    "The stored Google refresh token was revoked (invalid_grant), so the relay could not record.\n\n"
+    "1. Open this URL and sign in with the account that owns the YouTube channel:\n"
+    + url + "\n\n"
+    "2. Approve access. Google shows a code.\n"
+    "3. Send the code to this bot, or run this on the recorder VM:\n"
+    "sudo /opt/douyin-migration/.venv/bin/python /opt/douyin-migration/authorize_youtube.py --code <CODE>\n\n"
+    "The recorder starts checking at 13:30 Europe/Berlin. "
+    "To stop the token expiring every 7 days, publish the OAuth consent screen in Google Cloud Console."
+)
+now = datetime.now(timezone.utc)
+for hour, minute in ((10, 30), (12, 15)):
+    when = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if when <= now:
+        continue
+    schedule = {
+        "id": str(uuid.uuid4()),
+        "kind": "reminder",
+        "nextAt": int(when.timestamp() * 1000),
+        "intervalMs": 0,
+        "text": text,
+    }
+    path = inbox / (schedule["id"] + ".json")
+    path.write_text(json.dumps(schedule) + "\n", encoding="utf-8")
+    print("TELEGRAM_REMINDER", when.isoformat(), path)
+PY
+    touch "$marker"
+    chown --reference="$state" "$state/schedule-inbox" 2>/dev/null || true
+    chmod 0750 "$state/schedule-inbox" 2>/dev/null || true
+    find "$state/schedule-inbox" -maxdepth 1 -type f -exec chmod 0644 {} + 2>/dev/null || true
+  else
+    echo "re-auth reminders already scheduled for today"
+  fi
+else
+  echo "no Telegram bridge state directory"
 fi

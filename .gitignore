@@ -1,3 +1,4 @@
 runtime/node_modules/
 __pycache__/
 *.pyc
+douyin-recorder/youtube-oauth.json
