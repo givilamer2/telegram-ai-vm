@@ -16,6 +16,7 @@ on:
           - status
           - stage
           - token
+          - ntnu
           - secrets
           - resync
           - cutover
@@ -404,6 +405,36 @@ jobs:
             --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
             --ssh-key-expire-after=10m --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="sudo python3 /tmp/resync-secrets.py; result=\$?; rm -f /tmp/resync-secrets.py; exit \$result"
+      - name: Write NTNU API key
+        if: inputs.mode == 'ntnu'
+        env:
+          NTNU_API_KEY: ${{ secrets.NTNU_API_KEY }}
+        run: |
+          test -n "$NTNU_API_KEY"
+          printf '%s' "$NTNU_API_KEY" > /tmp/ntnu-key
+          cat > /tmp/update-ntnu.py <<'PY'
+          import os, pwd, shlex, sys
+          from pathlib import Path
+          target = Path('/etc/telegram-assistant/secrets.env')
+          value = Path(sys.argv[1]).read_text().strip()
+          if not value:
+              raise SystemExit('empty value')
+          lines = [line for line in target.read_text().splitlines() if not line.startswith('NTNU_API_KEY=')]
+          lines.append('NTNU_API_KEY=' + shlex.quote(value))
+          target.write_text('\n'.join(lines) + '\n')
+          os.chmod(target, 0o600)
+          user = pwd.getpwnam('assistant')
+          os.chown(target, user.pw_uid, user.pw_gid)
+          print('NTNU_API_KEY updated')
+          PY
+          gcloud compute scp /tmp/ntnu-key /tmp/update-ntnu.py \
+            "${GCP_VM}:/tmp/" \
+            --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
+            --ssh-key-expire-after=10m --scp-flag=-oStrictHostKeyChecking=accept-new
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
+            --ssh-key-expire-after=10m --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo python3 /tmp/update-ntnu.py /tmp/ntnu-key; result=\$?; rm -f /tmp/ntnu-key /tmp/update-ntnu.py; exit \$result"
       - name: Cut over
         if: inputs.mode == 'cutover'
         run: |
