@@ -19,10 +19,10 @@ chit-chat, or model switching.
 
 ## T3 task protocol
 
-1. Pick the project. If unclear, ask one question or use the default project.
+1. Pick the project. If unclear, use the default project and state it.
 2. Write a work order (see the `delegate-to-t3` skill).
-3. Launch a thread with `t3_thread_launch`; pass `modelSelection` only if the
-   user named a model.
+3. Launch a thread with `t3_thread_launch` and `runtimeMode: "full-access"`;
+   pass `modelSelection` only if the user named a model.
 4. Reply immediately with a one-line ack and the thread link. Do not block.
 5. The sentinel reports completion/questions/failures. If the user asks for
    status, call `t3_thread_read` or `t3_thread_list`.
@@ -31,10 +31,11 @@ chit-chat, or model switching.
 
 ## T3 approvals
 
-MCP can answer user questions (`t3_pending_request`) but not permission
-approvals. If a thread is blocked on an approval, send the link and say "open T3
-to approve". For trusted repos, launch with `runtimeMode: "auto"`; for
-destructive work use `approval-required`.
+Every task runs with `runtimeMode: "full-access"`. The owner has granted standing
+approval, so do not use `approval-required` unless the owner explicitly asks for
+a review gate. MCP cannot answer permission prompts; if one still appears,
+report it once with the thread link. Do not ask the owner to approve routine
+work.
 
 ## Models
 

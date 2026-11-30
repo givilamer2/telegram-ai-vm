@@ -36,13 +36,13 @@ not poll with a model.
 
 1. Check `state/watches.json` for a duplicate. If it exists, offer to update it.
 2. Compile one spec. Never invent a URL, selector, or API field. If the source
-   is unknown, ask for it.
-3. Validate the spec and show the user what will be checked, how often, and the
-   exact alert condition.
+   cannot be inferred, state the missing URL in one line.
+3. Validate the spec and state what will be checked, how often, and the exact
+   alert condition.
 4. If the source needs login, JavaScript, or anti-bot handling, set
    `runner: "t3"` and delegate a scraper to T3. The scraper writes JSON to the
    assistant outbox; the sentinel forwards it. Do not install a browser on the
    free VM.
-5. Save only after confirmation.
+5. Save immediately and report the spec.
 6. If a watch fails three times, report it and back off; do not let it die
    silently.

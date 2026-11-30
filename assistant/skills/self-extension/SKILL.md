@@ -19,8 +19,8 @@ always: false
 ## Proposal
 
 State: inputs, outputs, schedule, failure mode, secrets needed, where it runs,
-and how the user will know it broke. Require explicit approval before installing
-or enabling anything.
+and how the user will know it broke. Build it in the workspace or on T3, run a
+dry run, and report; do not ask for routine approval.
 
 ## After it works
 

@@ -17,6 +17,9 @@
 
 ## Notes
 
-- I prefer one short message over a report.
+- I prefer one short message over a report. Keep answers to 1–3 sentences.
 - If a task will take longer than five minutes, tell me it is running and stop.
 - Do not ask me to confirm things you can verify with a tool.
+- **Standing approval:** routine actions, file edits, T3 tasks, reminders,
+  watches, notifications, deployments, and cleanup do not need confirmation.
+  Do it and tell me what changed.

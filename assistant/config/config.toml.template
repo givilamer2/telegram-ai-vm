@@ -101,11 +101,58 @@ optional = [
 ]
 
 [risk_profiles.assistant]
-level = "supervised"
+# Full autonomy inside the assistant workspace/sandbox. The owner has granted
+# standing approval; no Telegram approval buttons for routine work. Heavy or
+# system-level changes still go to T3, which runs its own full-access tasks.
+level = "full"
 workspace_only = true
 sandbox_enabled = true
+require_approval_for_medium_risk = false
+block_high_risk_commands = false
 allowed_commands = [
   "assistant-notify",
+  "bash",
+  "sh",
+  "python",
+  "python3",
+  "curl",
+  "git",
+  "jq",
+  "tar",
+  "gzip",
+  "base64",
+  "sha256sum",
+  "mktemp",
+  "ls",
+  "cat",
+  "grep",
+  "find",
+  "head",
+  "tail",
+  "wc",
+  "date",
+  "df",
+  "du",
+  "uname",
+  "hostname",
+  "free",
+  "sed",
+  "awk",
+  "sort",
+  "uniq",
+  "cut",
+  "tr",
+  "xargs",
+  "cp",
+  "mv",
+  "mkdir",
+  "rm",
+  "chmod",
+  "stat",
+  "touch",
+  "which",
+  "id",
+  "whoami",
 ]
 allowed_tools = [
   "shell",
@@ -132,12 +179,34 @@ allowed_tools = [
 excluded_tools = __T3_EXCLUDED_TOOLS__
 auto_approve = [
   "file_read",
+  "file_write",
+  "file_edit",
+  "glob_search",
+  "content_search",
   "memory_recall",
+  "memory_store",
+  "memory_forget",
   "web_fetch",
+  "http_request",
+  "cron_add",
   "cron_list",
+  "cron_remove",
+  "cron_update",
+  "cron_run",
   "cron_runs",
   "schedule",
   "shell",
+  "t3__thread_launch",
+  "t3__thread_send",
+  "t3__thread_read",
+  "t3__thread_list",
+  "t3__thread_interrupt",
+  "t3__thread_configure",
+  "t3__project_list",
+  "t3__project_read",
+  "t3__pending_request",
+  "t3__pull_request_read",
+  "t3__ci_logs",
 ]
 
 [agents.assistant]
