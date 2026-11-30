@@ -10,7 +10,7 @@ def read_json(url, headers):
 
 try:
     identity = read_json('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token', {'Metadata-Flavor': 'Google'})
-    response = read_json('https://secretmanager.googleapis.com/v1/projects/robust-helix-466315-c6/secrets/douyin-daily-youtube-oauth/versions/1:access', {'Authorization': 'Bearer ' + identity['access_token']})
+    response = read_json('https://secretmanager.googleapis.com/v1/projects/robust-helix-466315-c6/secrets/douyin-daily-youtube-oauth/versions/latest:access', {'Authorization': 'Bearer ' + identity['access_token']})
     os.environ['YOUTUBE_DAILY_OAUTH'] = base64.b64decode(response['payload']['data']).decode()
     del identity, response
 except Exception as error:
@@ -41,10 +41,6 @@ def stream_copy(source, destination, timeout=None):
         return transcode(source, destination)
     return result
 
-authorization = os.environ['YOUTUBE_DAILY_OAUTH']
-scheduled.youtube_client()
-os.environ['YOUTUBE_DAILY_OAUTH'] = authorization
-del authorization
 scheduled.encode = stream_copy
 print('DAILY_READY', flush=True)
 now = datetime.now(scheduled.BERLIN)

@@ -106,31 +106,38 @@ def get(url, headers=None):
         return json.load(response)
 
 
+def check(info, label):
+    print(label, "KEYS", sorted(info.keys()))
+    print(label, "CLIENT_ID_SUFFIX", str(info.get("client_id", ""))[-24:])
+    print(label, "CLIENT_SECRET_LEN", len(str(info.get("client_secret", ""))))
+    print(label, "REFRESH_TOKEN_LEN", len(str(info.get("refresh_token", ""))))
+    credentials = Credentials.from_authorized_user_info(info, scopes=[SCOPE])
+    try:
+        credentials.refresh(Request())
+        print(label, "REFRESH_OK", "token_len=" + str(len(credentials.token or "")),
+              "expiry=" + str(credentials.expiry))
+    except RefreshError as error:
+        print(label, "REFRESH_FAILED", type(error).__name__, str(error)[:500])
+    except Exception as error:
+        print(label, "REFRESH_ERROR", type(error).__name__, str(error)[:500])
+
+
 try:
     token = get(
         "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
         {"Metadata-Flavor": "Google"},
     )["access_token"]
-    payload = get(
-        f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/secrets/{SECRET}/versions/1:access",
-        {"Authorization": "Bearer " + token},
-    )["payload"]["data"]
-    info = json.loads(base64.b64decode(payload).decode())
-    print("OAUTH_KEYS", sorted(info.keys()))
-    print("OAUTH_CLIENT_ID_SUFFIX", str(info.get("client_id", ""))[-24:])
-    print("OAUTH_CLIENT_SECRET_LEN", len(str(info.get("client_secret", ""))))
-    print("OAUTH_REFRESH_TOKEN_LEN", len(str(info.get("refresh_token", ""))))
-    print("OAUTH_TOKEN_URI", info.get("token_uri"))
-    print("OAUTH_EXPIRY", info.get("expiry"))
-    print("OAUTH_SCOPES", info.get("scopes"))
-    credentials = Credentials.from_authorized_user_info(info, scopes=[SCOPE])
-    try:
-        credentials.refresh(Request())
-        print("OAUTH_REFRESH_OK", "token_len=" + str(len(credentials.token or "")), "expiry=" + str(credentials.expiry))
-    except RefreshError as error:
-        print("OAUTH_REFRESH_FAILED", type(error).__name__, str(error)[:800])
-    except Exception as error:
-        print("OAUTH_REFRESH_ERROR", type(error).__name__, str(error)[:800])
+    base = f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/secrets/{SECRET}"
+    versions = get(base + "/versions", {"Authorization": "Bearer " + token}).get("versions", [])
+    for version in versions:
+        name = version["name"]
+        number = name.rsplit("/", 1)[-1]
+        print("OAUTH_VERSION", number, version.get("state"), version.get("createTime"))
+        if version.get("state") != "ENABLED":
+            continue
+        payload = get(name + ":access", {"Authorization": "Bearer " + token})["payload"]["data"]
+        info = json.loads(base64.b64decode(payload).decode())
+        check(info, "OAUTH_VERSION_" + number)
 except Exception as error:
     print("OAUTH_DIAG_ERROR", type(error).__name__, str(error)[:500])
 PY

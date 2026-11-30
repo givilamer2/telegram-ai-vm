@@ -107,6 +107,21 @@ def create_broadcast(client, title, *, visibility='private', description=""):
     return f"{address}/{key}", broadcast["id"]
 
 
+def build_client(account, wait_seconds=600):
+    """Build the authorized client, retrying transient token-refresh failures."""
+    deadline = time.monotonic() + wait_seconds
+    delay = CHECK_INTERVAL
+    while True:
+        try:
+            return youtube_client(account)
+        except Exception as error:
+            print(f"YouTube authorization failed: {type(error).__name__}", flush=True)
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+
+
 def forward_chat(room, room_id, broadcast_id, stop, account, *, visibility="private"):
     try:
         from chat_forward import run_forwarder
@@ -132,7 +147,7 @@ def main():
         return
     wait_until_start()
     account = json.loads(os.environ.pop("YOUTUBE_DAILY_OAUTH"))
-    client = youtube_client(account)
+    client = build_client(account)
     lock = acquire_recorder_lock()
     if lock is None:
         print("Another recorder process is already running.", flush=True)
