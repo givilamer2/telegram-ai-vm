@@ -1,7 +1,11 @@
 name: Inspect Douyin recorder VM
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'douyin-recorder/**'
+      - '.github/workflows/inspect-recorder.yml'
 
 permissions:
   contents: read
