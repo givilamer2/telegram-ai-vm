@@ -1,4 +1,7 @@
-"""Cloud Run encoder for a single YouTube broadcast."""
+"""Cloud Run encoder for a YouTube broadcast.
+
+Runs until the Douyin live stream ends; there is no fixed maximum duration.
+"""
 
 import asyncio
 import os
@@ -8,14 +11,15 @@ from linux_record import PROFILE, resolve
 from recording_urls import ffmpeg_live_input_options
 
 
-def encode(source, destination, seconds, timeout):
+def encode(source, destination, timeout=None):
     return subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-        *ffmpeg_live_input_options(source), "-i", source, "-t", str(seconds),
+        *ffmpeg_live_input_options(source), "-i", source,
         "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast",
         "-pix_fmt", "yuv420p", "-r", "30", "-g", "60", "-sc_threshold", "0",
-        "-b:v", "2000k", "-maxrate", "2000k", "-bufsize", "4000k",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+        "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "12000k",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-max_muxing_queue_size", "4096",
         "-f", "flv", destination,
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
 
@@ -26,7 +30,7 @@ def main():
     if not source:
         raise SystemExit("Douyin did not return a live source.")
     print("Douyin source resolved. Starting YouTube encoder.", flush=True)
-    result = encode(source, destination, seconds=7200, timeout=7260)
+    result = encode(source, destination)
     print(f"YouTube encoder exited with code {result.returncode}.", flush=True)
     raise SystemExit(result.returncode)
 

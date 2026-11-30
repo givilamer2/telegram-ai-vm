@@ -1,4 +1,3 @@
-
 import base64
 import json
 import os
@@ -25,17 +24,21 @@ from cloud_relay import encode as transcode
 from recording_urls import ffmpeg_live_input_options
 import subprocess
 
-def stream_copy(source, destination, seconds, timeout):
-    started = time.monotonic()
+def stream_copy(source, destination, timeout=None):
+    """Copy the Douyin stream without re-encoding; fall back to x264 on failure.
+
+    No -t cap: the process runs until the live ends. A stream-copy failure is
+    retried as a transcode even when it fails immediately, which covers codec
+    or ingest rejections as well as mid-stream drops.
+    """
     result = subprocess.run([
         'ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error',
-        *ffmpeg_live_input_options(source), '-i', source, '-t', str(seconds),
+        *ffmpeg_live_input_options(source), '-i', source,
         '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-f', 'flv', destination,
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-    remaining = min(seconds, timeout) - int(time.monotonic() - started)
-    if result.returncode and remaining > 20:
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if result.returncode:
         print('DAILY_COPY_FALLBACK', flush=True)
-        return transcode(source, destination, remaining, remaining)
+        return transcode(source, destination)
     return result
 
 authorization = os.environ['YOUTUBE_DAILY_OAUTH']
@@ -47,5 +50,6 @@ print('DAILY_READY', flush=True)
 now = datetime.now(scheduled.BERLIN)
 start = datetime.combine(now.date(), scheduled.WINDOW_START, scheduled.BERLIN)
 if now < start:
+    print(f'DAILY_WAIT {int((start-now).total_seconds())}s', flush=True)
     time.sleep((start-now).total_seconds())
 scheduled.main()

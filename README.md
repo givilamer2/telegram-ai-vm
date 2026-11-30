@@ -40,7 +40,7 @@ Example custom provider:
 
 Fusion uses GitHub authentication; external models use their configured provider key. The SDK's BYOK provider surface is experimental, so validate an endpoint/model pair before relying on it for unattended work. Copilot quota reporting is available only for Fusion; other providers may report token counts but billing is provider-specific.
 
-The SDK requires Node.js `^20.19.0 || >=22.12.0` at `/usr/bin/node`; install a supported system-wide version before running the installer. After deployment, run `prepare-linux.sh` as root. The existing Linux service/state paths are retained for compatibility. Migration clears the old Codex thread ID because it cannot be resumed by Copilot; it preserves Telegram credentials, pairing/owner, queued prompts, and schedules. The separate Douyin recorder's recording end time is 18:00.
+The SDK requires Node.js `^20.19.0 || >=22.12.0` at `/usr/bin/node`; install a supported system-wide version before running the installer. After deployment, run `prepare-linux.sh` as root. The existing Linux service/state paths are retained for compatibility. Migration clears the old Codex thread ID because it cannot be resumed by Copilot; it preserves Telegram credentials, pairing/owner, queued prompts, and schedules. The separate Douyin recorder starts checking for the live stream at 13:30 Europe/Berlin, checks every 10 seconds, records the original (best) quality, and keeps recording until the Douyin live ends; it has no fixed end time.
 
 ## Docker deployment
 
