@@ -333,8 +333,8 @@ if systemctl cat codex-telegram.service >/dev/null 2>&1; then
 fi
 systemctl enable telegram-assistant-tunnel.service telegram-assistant-proactive.service \
   telegram-assistant.service telegram-assistant-health.timer telegram-assistant-backup.timer >/dev/null
-systemctl start telegram-assistant-proactive.service
-systemctl start telegram-assistant.service
+systemctl restart telegram-assistant-proactive.service
+systemctl restart telegram-assistant.service
 systemctl start telegram-assistant-health.timer telegram-assistant-backup.timer
 
 ready=false
