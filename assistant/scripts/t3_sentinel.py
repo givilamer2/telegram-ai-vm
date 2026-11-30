@@ -55,6 +55,11 @@ def clean_text(value: str, limit: int = 500) -> str:
     return text
 
 
+def telegram_safe(text: str) -> str:
+    """Drop custom-scheme T3 links that Telegram cannot render."""
+    return re.sub(r"\[([^]]*)\]\(t3-thread://[^)]+\)", r"\1", text)
+
+
 def query(verb: str, *, timeout: int = 60):
     command = [*query_command(), *shlex.split(verb)]
     try:
@@ -108,12 +113,12 @@ def thread_summary(thread_id: str, query_fn=query) -> str:
     messages = detail.get("messages", []) if isinstance(detail, dict) else []
     for message in reversed(messages):
         if message.get("role") == "assistant" and message.get("text"):
-            return clean_text(str(message["text"]))
+            return telegram_safe(clean_text(str(message["text"])))
     return ""
 
 
 def format_thread(thread: dict, detail: str, pending: int) -> str:
-    title = clean_text(str(thread.get("title") or "T3 task"), 120)
+    title = telegram_safe(clean_text(str(thread.get("title") or "T3 task"), 120))
     status = str(thread.get("status") or "unknown")
     link = str(thread.get("link") or "")
     short = str(thread.get("threadId") or "")[:8]
@@ -129,7 +134,7 @@ def format_thread(thread: dict, detail: str, pending: int) -> str:
         headline = f"T3 task {status}"
     lines = [f"**{headline}**", f"**{title}**" + (f" · `{short}`" if short else "")]
     if detail:
-        lines.append(detail)
+        lines.append(telegram_safe(detail))
     # Telegram cannot open the t3-thread:// custom scheme; the short code is
     # enough to find the thread. Only real web links are safe to emit.
     if link.startswith(("http://", "https://")):
