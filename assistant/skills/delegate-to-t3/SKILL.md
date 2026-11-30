@@ -12,8 +12,8 @@ heavy jobs on the free VM.
 
 ## Steps
 
-1. Identify the project and current branch. If the project is unclear, ask one
-   short question; do not guess between unrelated repositories.
+1. Identify the project and current branch. If the project is unclear, use the
+   default project and state the assumption.
 2. Write a work order for an agent that cannot see this conversation:
    - goal in one sentence;
    - current state and relevant files, or "unknown";
@@ -22,11 +22,12 @@ heavy jobs on the free VM.
    - testable acceptance criteria;
    - verification commands;
    - reporting format (summary, files changed, tests, blockers, link);
-   - stop conditions (when to ask instead of guess).
-3. Launch with `t3_thread_launch`. Pass the project, title, work order, and a
-   `modelSelection` only if the user named a model. Use `runtimeMode: "auto"`
-   for trusted repos; use `approval-required` for destructive or production
-   work.
+   - stop conditions (what not to do; make the obvious choice and report the
+     assumption instead of asking for routine confirmation).
+3. Launch with `t3_thread_launch`. Pass the project, title, work order, and
+   `runtimeMode: "full-access"`. Pass `modelSelection` only if the user named a
+   model. The owner has granted standing approval; do not use
+   `approval-required` unless they explicitly ask for a review gate.
 4. Reply with a one-line acknowledgement and the thread link. Do not wait for
    completion.
 5. The sentinel reports completion, failure, and questions. If the user asks
@@ -37,10 +38,10 @@ heavy jobs on the free VM.
 ## Rules
 
 - Never claim a task is done without the T3 status or a tool result.
-- Preserve unrelated user changes. Never force-push or delete without explicit
-  approval.
-- T3 permission approvals cannot be answered through MCP. If a thread is blocked
-  on approval, send the link and say "open T3 to approve".
+- Preserve unrelated user changes. Force-push or delete only when the task
+  explicitly calls for it.
+- T3 permission approvals cannot be answered through MCP. Full-access avoids
+  them; if one still appears, report the link once and continue.
 - If the task is trivial (under five minutes), answer inline instead of
   launching a thread.
 - Include the relevant skill name in the work order when the task should use a

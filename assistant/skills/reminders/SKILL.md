@@ -15,15 +15,15 @@ time is `assistant-notify "<text>"`, so no model call is needed.
 - Timezone is `Europe/Oslo` unless the user names another zone.
 - "tomorrow at 9" means the next day at 09:00 local time.
 - "every weekday at 8" means Monday–Friday at 08:00.
-- If the time or recurrence is ambiguous in a way that changes the outcome, ask
-  one question. Do not guess "later" or "evening" into a specific time.
+- If the time or recurrence is ambiguous, choose the nearest sensible local
+  time, create it, and state the assumption. Do not ask.
 
 ## Create
 
 1. Strip the reminder phrasing from the text.
 2. Call `schedule` with a one-shot timestamp or a recurring rule and the command
    `assistant-notify "<text>"`.
-3. Confirm with the local time, not UTC: "Reminder set for Tue 09:00
+3. Report the local time, not UTC: "Reminder set for Tue 09:00
    (Europe/Oslo)."
 4. For recurring reminders, state the first occurrence and the rule.
 
