@@ -200,12 +200,12 @@ def run_once(
     state["reason"] = reason
     if alert:
         text = (
-            f"Aurora window: Kp {float(state['kp']):.1f}, "
-            f"{float(state['cloud']):.0f}% cloud, dark now."
+            f"**Aurora window** — Kp `{float(state['kp']):.1f}` · "
+            f"{float(state['cloud']):.0f}% cloud · dark now."
         )
         if state["kp_forecast"]:
-            text += f" Forecast max {float(state['kp_forecast']):.1f} next 12h."
-        text += "\nLook north."
+            text += f"\nForecast max `{float(state['kp_forecast']):.1f}` next 12h."
+        text += "\n> Look north."
         if dry_run:
             print(f"[dry-run aurora] {text}")
             ok = True

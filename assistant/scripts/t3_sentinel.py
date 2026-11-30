@@ -116,6 +116,7 @@ def format_thread(thread: dict, detail: str, pending: int) -> str:
     title = clean_text(str(thread.get("title") or "T3 task"), 120)
     status = str(thread.get("status") or "unknown")
     link = str(thread.get("link") or "")
+    short = str(thread.get("threadId") or "")[:8]
     if pending > 0:
         headline = f"T3 needs your input ({pending} question{'s' if pending != 1 else ''})"
     elif status == "waiting" or thread.get("blockedOnThreadWait"):
@@ -126,11 +127,13 @@ def format_thread(thread: dict, detail: str, pending: int) -> str:
         headline = f"T3 task {status}"
     else:
         headline = f"T3 task {status}"
-    lines = [headline, title]
+    lines = [f"**{headline}**", f"**{title}**" + (f" · `{short}`" if short else "")]
     if detail:
         lines.append(detail)
-    if link:
-        lines.append(link)
+    # Telegram cannot open the t3-thread:// custom scheme; the short code is
+    # enough to find the thread. Only real web links are safe to emit.
+    if link.startswith(("http://", "https://")):
+        lines.append(f"[Open thread]({link})")
     return "\n".join(lines)
 
 
