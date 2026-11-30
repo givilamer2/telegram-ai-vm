@@ -9,7 +9,8 @@ if [ -r "$SECRETS" ]; then
 fi
 : "${OWNER_ID:?OWNER_ID is not set in $SECRETS}"
 CONFIG_DIR=${ASSISTANT_CONFIG_DIR:-/var/lib/telegram-assistant}
+CHANNEL_ID=${ASSISTANT_TELEGRAM_CHANNEL:-telegram.home}
 ZEROCLAW=${ZEROCLAW_BIN:-/usr/local/bin/zeroclaw}
 
 exec "$ZEROCLAW" --config-dir "$CONFIG_DIR" channel send "$*" \
-  --channel-id telegram --recipient "$OWNER_ID"
+  --channel-id "$CHANNEL_ID" --recipient "$OWNER_ID"
