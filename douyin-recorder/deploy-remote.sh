@@ -60,9 +60,6 @@ PY
   done
 fi
 
-echo "=== stopping any waiting recorder service ==="
-systemctl stop douyin-daily.service 2>/dev/null || true
-
 echo "=== removing recorder runtime limit ==="
 service=/etc/systemd/system/douyin-daily.service
 if [ -f "$service" ]; then
@@ -77,7 +74,12 @@ if [ -f "$service" ]; then
       changed=1
     fi
   done
-  [ "$changed" -eq 0 ] && echo "SERVICE_RUNTIME_MAX_ALREADY_UNLIMITED"
+  if [ "$changed" -eq 1 ]; then
+    systemctl daemon-reload
+    echo "SERVICE_RUNTIME_MAX_RELOADED"
+  else
+    echo "SERVICE_RUNTIME_MAX_ALREADY_UNLIMITED"
+  fi
 else
   echo "SERVICE_NOT_FOUND $service"
 fi
@@ -85,21 +87,21 @@ fi
 echo "=== updating recorder timer ==="
 timer=/etc/systemd/system/douyin-daily.timer
 if [ -f "$timer" ]; then
-  systemctl stop douyin-daily.timer 2>/dev/null || true
   if grep -q '13:45' "$timer"; then
+    systemctl stop douyin-daily.timer 2>/dev/null || true
     cp -a "$timer" "$timer.bak.$(date +%s)"
     sed -i 's/13:45/13:30/g' "$timer"
     echo "TIMER_UPDATED $timer"
+    systemctl daemon-reload
+    systemctl reset-failed douyin-daily.service 2>/dev/null || true
+    stamp=/var/lib/systemd/timers/stamp-douyin-daily.timer
+    mkdir -p "$(dirname "$stamp")"
+    touch "$stamp"
+    systemctl start douyin-daily.timer
+    echo "--- timer after update ---"
   else
     echo "TIMER_ALREADY_1300 $timer"
   fi
-  systemctl daemon-reload
-  systemctl reset-failed douyin-daily.service 2>/dev/null || true
-  stamp=/var/lib/systemd/timers/stamp-douyin-daily.timer
-  mkdir -p "$(dirname "$stamp")"
-  touch "$stamp"
-  systemctl start douyin-daily.timer
-  echo "--- timer after update ---"
   systemctl list-timers douyin-daily.timer --no-pager 2>&1 | head -6
   systemctl show douyin-daily.service -p RuntimeMaxSec,ActiveState,SubState 2>/dev/null
 else
@@ -301,4 +303,32 @@ PY
   fi
 else
   echo "no Telegram bridge state directory"
+fi
+if [ -d "$state" ]; then
+  echo "--- schedule inbox ---"
+  ls -la "$state/schedule-inbox" 2>&1 | head -20
+  echo "--- bridge scheduled reminders ---"
+  python3 - "$state" <<'PY'
+import json
+import pathlib
+import sys
+from datetime import datetime, timezone
+
+state = pathlib.Path(sys.argv[1]) / "state.json"
+try:
+    data = json.loads(state.read_text(encoding="utf-8"))
+except Exception as error:
+    print("BRIDGE_STATE_ERROR", type(error).__name__)
+else:
+    schedules = data.get("schedules") or []
+    print("BRIDGE_SCHEDULE_COUNT", len(schedules))
+    for job in schedules:
+        next_at = job.get("nextAt")
+        if isinstance(next_at, (int, float)):
+            when = datetime.fromtimestamp(next_at / 1000, timezone.utc).isoformat()
+        else:
+            when = str(next_at)
+        print("BRIDGE_SCHEDULE", job.get("kind"), when,
+              "repeat" if job.get("intervalMs") else "once")
+PY
 fi
