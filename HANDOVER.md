@@ -1,5 +1,9 @@
 # Handover: Telegram cloud assistant
 
+## Status
+
+Implemented and deployed. The bot is a conversational Copilot SDK bridge with project, session, and branch selection. This document is kept as background on the original goal and constraints.
+
 ## User's goal
 
 The user wants to converse with their Telegram bot naturally, like they do with ChatGPT, and regain the useful functionality they had with their former Codex Assistant bot. They then paused implementation because they want to "run you in cloud." Treat cloud-hosted inference/assistant capability as a core requirement; do not assume that a link to GitHub Copilot's cloud agent is equivalent to an ongoing conversational assistant.
@@ -21,14 +25,13 @@ The user previously requested model agnosticism, particularly NTNU OpenAI-compat
 
 ## Current state
 
-- Repository: `givilamer2/telegram-ai-vm`, worktree `C:\Users\givil\repos\telegram-ai-vm.worktrees\adapt-openai-to-copilot-fusion`.
-- Branch: `github-cloud-bridge`; latest pushed commit `fe48dfc` (`Use current GitHub Actions runtimes`).
-- The deployed Telegram bot is currently a private paired **link-only bridge**. It prepares GitHub Copilot app links; it does not run conversational AI, retain assistant dialogue, or execute coding tasks.
-- Main current files: `bridge.mjs`, `github-link.mjs`, `telegram.mjs`, `Dockerfile`, `prepare-linux.sh`, `.github/workflows/deploy.yml`, `deploy/deploy-container.sh`.
+- Repository: `givilamer2/telegram-ai-vm`, branch `main`.
+- The deployed Telegram bot is a private paired **conversational bridge** backed by the GitHub Copilot SDK (Fusion Standard). It keeps persistent sessions, runs coding tasks in a selected Git project, and supports project/session/branch pickers.
+- Main current files: `bridge.mjs`, `copilot.mjs`, `workspace.mjs`, `projects.mjs`, `github-link.mjs`, `telegram.mjs`, `Dockerfile`, `prepare-linux.sh`, `.github/workflows/deploy.yml`, `deploy/deploy-container.sh`, `deploy/load-image.sh`.
 - CI builds/tests and deploys to the GCP VM through IAP using GitHub OIDC/Workload Identity Federation. VM target: `douyin-youtube-compute-daily`, project `robust-helix-466315-c6`, zone `us-central1-a`.
-- Prior full Copilot migration code and tests can be inspected with `git show 78c371d:<path>`. The old commit includes `copilot.mjs`, `queue.mjs`, `schedule.mjs`, `settings.mjs`, `threads.mjs`, `usage.mjs`, `questions.mjs`, `attachment.mjs`, `audio.mjs`, and other modules.
-- No application-code changes have been made for the cloud-assistant request; the working tree was clean before this handover document was added.
-- The previous agent stopped when asked to pause. Resume with research/design/implementation only in the new chat; do not claim a new deployment or authentication is already configured.
+- The VM authenticates to GitHub with `gh` credentials at `/var/lib/codex-telegram/.config/gh/hosts.yml`; the SDK resolves them automatically.
+- The VM disk is small (~9.7 GB). `deploy/load-image.sh` removes superseded bridge images before unpacking a new one, and `deploy/deploy-container.sh` prunes old tags after a verified rollout.
+- The workflow ships and installs both deploy scripts on every rollout, because the VM runs installed copies from `/usr/local/sbin`.
 
 ## Hard constraint
 
@@ -36,8 +39,13 @@ The Douyin recorder is separate. Do not modify its files or services. Its schedu
 
 ## Suggested next-chat workflow
 
-1. Re-check the current branch/worktree and official Copilot/NTNU cloud capabilities.
+1. Re-check the current branch and official Copilot/NTNU cloud capabilities.
 2. Select a backend that supports ordinary back-and-forth chat, persistent conversation context, and the desired tools/features; document any Student-plan or network limitation.
 3. Implement against the current Telegram pairing/state and CI deployment pattern, restoring prior UX selectively and safely. Keep secrets in the VM's protected configuration.
 4. Add focused tests, build the deployment image, verify startup and a live conversation with authentication handled securely, and deploy only when the chosen backend is actually configured.
 5. Confirm the Douyin recorder files were not changed and report exactly what remains for the user to authenticate/configure.
+
+## Remaining optional work
+
+- Voice transcription needs Python and faster-whisper in the container; it is currently unavailable there.
+- NTNU models require the VM to reach `https://llm.hpc.ntnu.no/v1` (network/VPN) and `NTNU_API_KEY` in `/var/lib/codex-telegram/providers.env`.

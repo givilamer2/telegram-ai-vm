@@ -44,7 +44,7 @@ The SDK requires Node.js `^20.19.0 || >=22.12.0` at `/usr/bin/node`; install a s
 
 ## Docker deployment
 
-The GitHub Actions workflow tests the bridge, builds a Docker image, and deploys pushes to `github-cloud-bridge` through IAP. The container runs the Copilot SDK and needs:
+The GitHub Actions workflow tests the bridge, builds a Docker image, and deploys pushes to `main` through IAP. The container runs the Copilot SDK and needs:
 
 - a writable `/var/lib/codex-telegram` mount for Telegram state, Copilot sessions, and the workspace;
 - `gh auth login` credentials for the service account, or a `GH_TOKEN`/`GITHUB_TOKEN` environment variable;

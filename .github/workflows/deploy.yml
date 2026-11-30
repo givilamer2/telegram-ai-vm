@@ -2,9 +2,9 @@ name: Test and deploy Telegram bridge
 
 on:
   push:
-    branches: [github-cloud-bridge]
+    branches: [main]
   pull_request:
-    branches: [github-cloud-bridge]
+    branches: [main]
 
 permissions:
   contents: read
@@ -38,7 +38,7 @@ jobs:
           retention-days: 1
 
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/github-cloud-bridge'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     concurrency:
