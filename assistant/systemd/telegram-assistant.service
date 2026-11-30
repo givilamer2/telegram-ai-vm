@@ -1,0 +1,33 @@
+[Unit]
+Description=ZeroClaw Telegram assistant
+After=network-online.target telegram-assistant-tunnel.service
+Wants=network-online.target telegram-assistant-tunnel.service
+ConditionPathExists=/var/lib/telegram-assistant/config.toml
+
+[Service]
+User=assistant
+Group=assistant
+WorkingDirectory=/var/lib/telegram-assistant
+Environment=HOME=/var/lib/telegram-assistant
+Environment=ASSISTANT_STATE_DIR=/var/lib/telegram-assistant/agents/assistant/workspace/state
+Environment=ASSISTANT_CONFIG_DIR=/var/lib/telegram-assistant
+Environment=ASSISTANT_SECRETS_FILE=/etc/telegram-assistant/secrets.env
+EnvironmentFile=-/etc/telegram-assistant/secrets.env
+ExecStart=/usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant daemon --host 127.0.0.1 --port 7788
+Restart=always
+RestartSec=5
+MemoryMax=300M
+CPUQuota=80%
+Nice=10
+IOSchedulingClass=idle
+OOMScoreAdjust=500
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/telegram-assistant
+UMask=0077
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

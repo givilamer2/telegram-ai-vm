@@ -1,0 +1,47 @@
+---
+name: delegate-to-t3
+description: Turn a coding, repo, browser, or multi-step research request into a scoped work order and launch a T3 thread. Use when the user asks to build, change, debug, deploy, test, or research something that needs a repository, terminal, or browser.
+surfaces: zeroclaw
+always: true
+---
+
+# Delegate to T3
+
+T3 is the workshop. You are the front desk. Do not try to build, browse, or run
+heavy jobs on the free VM.
+
+## Steps
+
+1. Identify the project and current branch. If the project is unclear, ask one
+   short question; do not guess between unrelated repositories.
+2. Write a work order for an agent that cannot see this conversation:
+   - goal in one sentence;
+   - current state and relevant files, or "unknown";
+   - exact deliverables;
+   - constraints (what not to touch, compatibility, dependencies);
+   - testable acceptance criteria;
+   - verification commands;
+   - reporting format (summary, files changed, tests, blockers, link);
+   - stop conditions (when to ask instead of guess).
+3. Launch with `t3_thread_launch`. Pass the project, title, work order, and a
+   `modelSelection` only if the user named a model. Use `runtimeMode: "auto"`
+   for trusted repos; use `approval-required` for destructive or production
+   work.
+4. Reply with a one-line acknowledgement and the thread link. Do not wait for
+   completion.
+5. The sentinel reports completion, failure, and questions. If the user asks
+   for status, call `t3_thread_read` or `t3_thread_list`.
+6. To steer a running task, call `t3_thread_send` with `mode: "steer"`. To stop
+   it, call `t3_thread_interrupt`.
+
+## Rules
+
+- Never claim a task is done without the T3 status or a tool result.
+- Preserve unrelated user changes. Never force-push or delete without explicit
+  approval.
+- T3 permission approvals cannot be answered through MCP. If a thread is blocked
+  on approval, send the link and say "open T3 to approve".
+- If the task is trivial (under five minutes), answer inline instead of
+  launching a thread.
+- Include the relevant skill name in the work order when the task should use a
+  shared workflow skill; a bot-launched thread has no human to press `$`.

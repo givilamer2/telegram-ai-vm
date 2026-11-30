@@ -1,0 +1,108 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import t3_sentinel  # noqa: E402
+
+
+class SentinelTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.old_state = t3_sentinel.STATE_DIR
+        t3_sentinel.STATE_DIR = self.root
+        self.addCleanup(setattr, t3_sentinel, "STATE_DIR", self.old_state)
+        self.db = t3_sentinel.open_db(self.root / "sentinel.db")
+        self.addCleanup(self.db.close)
+        self.sent = []
+        self.acked = []
+        self.threads = [
+            {
+                "threadId": "00000000-0000-0000-0000-000000000001",
+                "title": "Build the thing",
+                "link": "https://t3/thread/1",
+                "status": "completed",
+                "updatedAt": "2026-01-01T10:00:00Z",
+                "blockedOnThreadWait": False,
+            }
+        ]
+        self.outbox = []
+
+    def query(self, verb):
+        if verb == "threads":
+            return self.threads
+        if verb.startswith("thread "):
+            return {
+                "thread": self.threads[0],
+                "messages": [{"role": "assistant", "text": "All done and tested."}],
+            }
+        if verb == "outbox":
+            return self.outbox
+        if verb.startswith("outbox-ack "):
+            self.acked.append(verb)
+            return {"ok": True}
+        raise AssertionError(verb)
+
+    def notify(self, text, **kwargs):
+        self.sent.append((text, kwargs))
+        return True
+
+    def test_baseline_then_waiting_then_completed(self):
+        stats = t3_sentinel.run_once(
+            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=True
+        )
+        self.assertEqual(stats["notified"], 0)
+        self.assertTrue((self.root / "t3.json").exists())
+
+        self.threads[0]["status"] = "waiting"
+        self.threads[0]["updatedAt"] = "2026-01-01T10:05:00Z"
+        self.threads[0]["blockedOnThreadWait"] = True
+        stats = t3_sentinel.run_once(
+            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+        )
+        self.assertEqual(stats["notified"], 1)
+        self.assertIn("waiting", self.sent[-1][0])
+        self.assertEqual(self.sent[-1][1]["priority"], "urgent")
+
+        self.threads[0]["status"] = "completed"
+        self.threads[0]["blockedOnThreadWait"] = False
+        self.threads[0]["updatedAt"] = "2026-01-01T10:10:00Z"
+        stats = t3_sentinel.run_once(
+            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+        )
+        self.assertEqual(stats["notified"], 1)
+        self.assertIn("completed", self.sent[-1][0])
+        self.assertEqual(self.sent[-1][1]["priority"], "normal")
+
+    def test_outbox_is_acked_after_send(self):
+        self.outbox = [
+            {
+                "name": "result.json",
+                "payload": {"title": "Watch result", "text": "Price dropped"},
+            }
+        ]
+        stats = t3_sentinel.run_once(
+            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=True
+        )
+        self.assertEqual(stats["notified"], 1)
+        self.assertEqual(self.acked, ["outbox-ack result.json"])
+
+    def test_failed_send_does_not_ack(self):
+        self.outbox = [{"name": "result.json", "payload": {"text": "x"}}]
+
+        def fail(text, **kwargs):
+            return False
+
+        stats = t3_sentinel.run_once(
+            db=self.db, query_fn=self.query, notify_fn=fail, baseline=True
+        )
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual(self.acked, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

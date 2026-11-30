@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telegram assistant architecture</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans, ui-sans-serif, system-ui, sans-serif);
+    color: var(--foreground);
+    background: transparent;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted-foreground); margin: 0 0 18px; font-size: 13px; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; color: var(--muted-foreground); font-size: 12px; margin: 10px 0 4px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .line { width: 26px; height: 0; border-top: 2px solid var(--muted-foreground); display: inline-block; }
+  .line.dash { border-top-style: dashed; }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 18px; }
+  .card {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: var(--radius, 12px);
+    padding: 14px 16px;
+  }
+  .card h2 { font-size: 13px; margin: 0 0 6px; }
+  .card p { margin: 0; color: var(--muted-foreground); font-size: 12.5px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .chip {
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--secondary-foreground, var(--foreground));
+    border-radius: 999px;
+    padding: 5px 10px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .chip b { font-weight: 600; }
+  .foot { color: var(--muted-foreground); font-size: 12px; margin-top: 14px; }
+  svg { width: 100%; height: auto; display: block; }
+  @media (max-width: 720px) {
+    .cards { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>One assistant, two machines</h1>
+  <p class="sub">A tiny always-on front desk on the free VM, a powerful workshop on the T3 VM, and one outbound SSH tunnel between them.</p>
+
+  <svg viewBox="0 0 960 600" role="img" aria-label="Architecture diagram">
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted-foreground)"/>
+      </marker>
+      <marker id="arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--primary)"/>
+      </marker>
+    </defs>
+
+    <!-- Telegram -->
+    <rect x="24" y="76" width="160" height="126" rx="16" fill="var(--card)" stroke="var(--border)"/>
+    <rect x="24" y="76" width="160" height="5" rx="2.5" fill="var(--chart-1)"/>
+    <text x="44" y="112" font-size="15" font-weight="700" fill="var(--foreground)">Telegram</text>
+    <text x="44" y="134" font-size="12" fill="var(--muted-foreground)">you · text, voice, files</text>
+    <text x="44" y="160" font-size="12" fill="var(--muted-foreground)">long polling, no open port</text>
+
+    <!-- Telegram -> bot -->
+    <path d="M184 139 H232" stroke="var(--muted-foreground)" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+    <text x="208" y="128" font-size="10.5" fill="var(--muted-foreground)" text-anchor="middle">messages</text>
+
+    <!-- Free VM -->
+    <rect x="240" y="30" width="300" height="456" rx="20" fill="var(--card)" stroke="var(--border)" stroke-dasharray="6 5"/>
+    <rect x="240" y="30" width="300" height="6" rx="3" fill="var(--primary)"/>
+    <text x="260" y="62" font-size="14" font-weight="700" fill="var(--foreground)">Free VM · e2-micro</text>
+    <text x="260" y="82" font-size="11.5" fill="var(--muted-foreground)">ZeroClaw · ~40–100 MB · always on</text>
+
+    <rect x="260" y="100" width="260" height="64" rx="12" fill="var(--secondary)" stroke="var(--border)"/>
+    <text x="278" y="124" font-size="12.5" font-weight="600" fill="var(--foreground)">Agent loop + memory</text>
+    <text x="278" y="143" font-size="11" fill="var(--muted-foreground)">personality · SQLite · skills · routing</text>
+
+    <rect x="260" y="178" width="124" height="60" rx="12" fill="var(--secondary)" stroke="var(--border)"/>
+    <text x="275" y="201" font-size="12" font-weight="600" fill="var(--foreground)">Reminders</text>
+    <text x="275" y="219" font-size="10.5" fill="var(--muted-foreground)">cron, no LLM</text>
+
+    <rect x="396" y="178" width="124" height="60" rx="12" fill="var(--secondary)" stroke="var(--border)"/>
+    <text x="411" y="201" font-size="12" font-weight="600" fill="var(--foreground)">Calendar</text>
+    <text x="411" y="219" font-size="10.5" fill="var(--muted-foreground)">ICS + alerts</text>
+
+    <rect x="260" y="252" width="260" height="60" rx="12" fill="var(--secondary)" stroke="var(--border)"/>
+    <text x="278" y="275" font-size="12.5" font-weight="600" fill="var(--foreground)">Aurora + watches</text>
+    <text x="278" y="294" font-size="11" fill="var(--muted-foreground)">Kp + cloud · RSS/JSON · cooldowns</text>
+
+    <rect x="260" y="326" width="260" height="58" rx="12" fill="var(--secondary)" stroke="var(--border)"/>
+    <text x="278" y="349" font-size="12.5" font-weight="600" fill="var(--foreground)">T3 sentinel + outbox</text>
+    <text x="278" y="368" font-size="11" fill="var(--muted-foreground)">polls status · forwards events</text>
+
+    <rect x="260" y="398" width="260" height="52" rx="12" fill="var(--muted)" stroke="var(--border)"/>
+    <text x="278" y="420" font-size="12" fill="var(--foreground)">SQLite state + secrets</text>
+    <text x="278" y="437" font-size="10.5" fill="var(--muted-foreground)">backed up nightly</text>
+    <text x="260" y="474" font-size="10.5" fill="var(--muted-foreground)">no Docker · no browser · no Copilot runtime</text>
+
+    <!-- T3 VM -->
+    <rect x="620" y="30" width="316" height="456" rx="20" fill="var(--card)" stroke="var(--border)" stroke-dasharray="6 5"/>
+    <rect x="620" y="30" width="316" height="6" rx="3" fill="var(--chart-2)"/>
+    <text x="640" y="62" font-size="14" font-weight="700" fill="var(--foreground)">T3 VM · c4a-standard-2</text>
+    <text x="640" y="82" font-size="11.5" fill="var(--muted-foreground)">34.90.179.150 · 8 GB · MCP :3773</text>
+
+    <rect x="640" y="100" width="276" height="58" rx="12" fill="var(--secondary)" stroke="var(--border)"/>
+    <text x="658" y="123" font-size="12.5" font-weight="600" fill="var(--foreground)">T3 Code · :3773</text>
+    <text x="658" y="142" font-size="11" fill="var(--muted-foreground)">projects · threads · PRs · skills</text>
+
+    <rect x="640" y="172" width="276" height="54" rx="12" fill="var(--secondary)" stroke="var(--border)"/>
+    <text x="658" y="194" font-size="12.5" font-weight="600" fill="var(--foreground)">Coding agents</text>
+    <text x="658" y="212" font-size="11" fill="var(--muted-foreground)">worktrees · tests · reviews</text>
+
+    <rect x="640" y="240" width="276" height="54" rx="12" fill="var(--secondary)" stroke="var(--border)"/>
+    <text x="658" y="262" font-size="12.5" font-weight="600" fill="var(--foreground)">Browser + heavy scrapers</text>
+    <text x="658" y="280" font-size="11" fill="var(--muted-foreground)">only when no feed/API exists</text>
+
+    <rect x="640" y="308" width="276" height="60" rx="12" fill="var(--secondary)" stroke="var(--border)"/>
+    <text x="658" y="331" font-size="12.5" font-weight="600" fill="var(--foreground)">NTNU VPN + LLM proxy</text>
+    <text x="658" y="350" font-size="11" fill="var(--muted-foreground)">existing openconnect / sshuttle</text>
+
+    <rect x="640" y="382" width="276" height="52" rx="12" fill="var(--muted)" stroke="var(--border)"/>
+    <text x="658" y="404" font-size="12" fill="var(--foreground)">Assistant outbox</text>
+    <text x="658" y="421" font-size="10.5" fill="var(--muted-foreground)">custom tools write results here</text>
+    <text x="640" y="474" font-size="10.5" fill="var(--muted-foreground)">scoped MCP token · no public MCP port</text>
+
+    <!-- Tunnel arrows -->
+    <path d="M540 134 H612" stroke="var(--primary)" stroke-width="2.4" fill="none" marker-end="url(#arrow-accent)"/>
+    <text x="576" y="118" font-size="10.5" fill="var(--foreground)" text-anchor="middle" font-weight="600">SSH tunnel</text>
+    <text x="576" y="106" font-size="10" fill="var(--muted-foreground)" text-anchor="middle">outbound only</text>
+
+    <path d="M612 268 H540" stroke="var(--muted-foreground)" stroke-width="2" stroke-dasharray="5 5" fill="none" marker-end="url(#arrow)"/>
+    <text x="576" y="255" font-size="10.5" fill="var(--muted-foreground)" text-anchor="middle">events / results</text>
+
+    <!-- Bottom feeds -->
+    <rect x="24" y="512" width="170" height="46" rx="12" fill="var(--muted)" stroke="var(--border)"/>
+    <text x="44" y="532" font-size="12" font-weight="600" fill="var(--foreground)">Gemini API</text>
+    <text x="44" y="549" font-size="10.5" fill="var(--muted-foreground)">optional fallback</text>
+
+    <rect x="210" y="512" width="170" height="46" rx="12" fill="var(--muted)" stroke="var(--border)"/>
+    <text x="230" y="532" font-size="12" font-weight="600" fill="var(--foreground)">Google Calendar</text>
+    <text x="230" y="549" font-size="10.5" fill="var(--muted-foreground)">secret ICS · read-only</text>
+
+    <rect x="396" y="512" width="160" height="46" rx="12" fill="var(--muted)" stroke="var(--border)"/>
+    <text x="416" y="532" font-size="12" font-weight="600" fill="var(--foreground)">NOAA + MET</text>
+    <text x="416" y="549" font-size="10.5" fill="var(--muted-foreground)">Kp index · cloud cover</text>
+
+    <rect x="572" y="512" width="150" height="46" rx="12" fill="var(--muted)" stroke="var(--border)"/>
+    <text x="592" y="532" font-size="12" font-weight="600" fill="var(--foreground)">RSS / prices</text>
+    <text x="592" y="549" font-size="10.5" fill="var(--muted-foreground)">feeds + APIs</text>
+
+    <rect x="738" y="512" width="198" height="46" rx="12" fill="var(--muted)" stroke="var(--border)"/>
+    <text x="758" y="532" font-size="12" font-weight="600" fill="var(--foreground)">NTNU LLM</text>
+    <text x="758" y="549" font-size="10.5" fill="var(--muted-foreground)">DeepSeek default · via VPN</text>
+
+    <!-- Bus from bot to feeds -->
+    <path d="M390 486 V500 H109" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none"/>
+    <path d="M390 500 H475" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none"/>
+    <path d="M390 500 H647" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none"/>
+    <path d="M109 500 V508" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+    <path d="M295 500 V508" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+    <path d="M475 500 V508" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+    <path d="M647 500 V508" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+    <text x="390" y="498" font-size="10" fill="var(--muted-foreground)" text-anchor="middle">HTTPS</text>
+
+    <!-- T3 -> NTNU -->
+    <path d="M778 486 V508" stroke="var(--chart-2)" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+    <text x="792" y="500" font-size="10" fill="var(--muted-foreground)">VPN</text>
+
+    <!-- Legend -->
+    <line x1="24" y1="582" x2="50" y2="582" stroke="var(--primary)" stroke-width="2.4"/>
+    <text x="58" y="586" font-size="11" fill="var(--muted-foreground)">request / MCP</text>
+    <line x1="170" y1="582" x2="196" y2="582" stroke="var(--muted-foreground)" stroke-width="2" stroke-dasharray="5 5"/>
+    <text x="204" y="586" font-size="11" fill="var(--muted-foreground)">event / notification</text>
+  </svg>
+
+  <div class="cards">
+    <div class="card">
+      <h2>Free VM — front desk</h2>
+      <p>ZeroClaw agent, SQLite memory, reminders, calendar/aurora/watch scripts, T3 sentinel. Nothing heavy ever runs here.</p>
+    </div>
+    <div class="card">
+      <h2>The tunnel</h2>
+      <p>One outbound SSH connection to the T3 VM. Forwards the T3 MCP port and the NTNU LLM port. No public inbound ports.</p>
+    </div>
+    <div class="card">
+      <h2>T3 VM — workshop</h2>
+      <p>T3 Code projects, coding agents, PR/CI tools, browser scrapers, and the existing NTNU VPN. It does the expensive work.</p>
+    </div>
+  </div>
+
+  <div class="chips">
+    <span class="chip"><b>chat</b> → model</span>
+    <span class="chip"><b>task</b> → T3 thread</span>
+    <span class="chip"><b>remind</b> → cron + notify</span>
+    <span class="chip"><b>watch</b> → script / T3</span>
+    <span class="chip"><b>done</b> → sentinel push</span>
+    <span class="chip"><b>/model</b> deepseek · glm · kimi</span>
+    <span class="chip"><b>skills</b> → one SKILL.md, all agents</span>
+  </div>
+
+  <p class="foot">Rule of thumb: deterministic first, LLM only for language and planning. The free VM stays under ~150 MB; the T3 VM absorbs every heavy or unpredictable job.</p>
+</div>
+</body>
+</html>
