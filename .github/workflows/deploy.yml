@@ -21,6 +21,7 @@ on:
           - legacy-mask
           - vm-permissions
           - diag
+          - format-test
           - stage
           - token
           - ntnu
@@ -480,6 +481,32 @@ jobs:
             --ssh-key-expire-after=10m \
             --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="echo '$script' | base64 -d | sudo bash"
+      - name: Telegram format test
+        if: inputs.mode == 'format-test'
+        run: |
+          cat > /tmp/telegram-format-test <<'EOF'
+          **Formatting test**
+          • **Bold** / *italic* / `code`
+          > blockquote
+          🟢 Done · 🟡 Running
+          [HTTPS link](https://example.com)
+          EOF
+          gcloud compute scp /tmp/telegram-format-test \
+            "${GCP_VM}:/tmp/telegram-format-test" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --scp-flag=-oStrictHostKeyChecking=accept-new
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo -u assistant env HOME=/var/lib/telegram-assistant ASSISTANT_CONFIG_DIR=/var/lib/telegram-assistant /usr/local/bin/assistant-notify \"\$(cat /tmp/telegram-format-test)\"; result=\$?; rm -f /tmp/telegram-format-test; exit \$result"
       - name: Copy release
         if: inputs.mode == 'stage' || inputs.mode == 'cutover' || inputs.mode == 'rollback'
         run: |
