@@ -21,15 +21,17 @@ heavy jobs on the free VM.
    - constraints (what not to touch, compatibility, dependencies);
    - testable acceptance criteria;
    - verification commands;
-   - reporting format (summary, files changed, tests, blockers, link);
+   - reporting format: finish with one plain-language paragraph — what
+     changed, anything the user must decide, and whether it is ready. Put
+     file lists, test logs, and commit details in the thread, not the summary.
    - stop conditions (what not to do; make the obvious choice and report the
      assumption instead of asking for routine confirmation).
 3. Launch with `t3_thread_launch`. Pass the project, title, work order, and
    `runtimeMode: "full-access"`. Pass `modelSelection` only if the user named a
    model. The owner has granted standing approval; do not use
    `approval-required` unless they explicitly ask for a review gate.
-4. Reply with a one-line acknowledgement, the thread title, and an 8-character
-   short code. Never paste a `t3-thread://` link. Do not wait for completion.
+4. Reply with a one-line acknowledgement in plain language. Do not show
+   thread IDs, codes, or `t3-thread://` links. Do not wait for completion.
 5. The sentinel reports completion, failure, and questions. If the user asks
    for status, call `t3_thread_read` or `t3_thread_list`.
 6. To steer a running task, call `t3_thread_send` with `mode: "steer"`. To stop
@@ -41,9 +43,9 @@ heavy jobs on the free VM.
 - Preserve unrelated user changes. Force-push or delete only when the task
   explicitly calls for it.
 - T3 permission approvals cannot be answered through MCP. Full-access avoids
-  them; if one still appears, report the title + short code once and continue.
-- Telegram cannot open `t3-thread://` URLs. Use title + short code; use an
-  https PR/CI link only when one exists.
+  them; if one still appears, report it once in plain language and continue.
+- Telegram cannot open `t3-thread://` URLs. Never show thread IDs or links;
+  use an https PR/CI link only when it is useful to the user.
 - If the task is trivial (under five minutes), answer inline instead of
   launching a thread.
 - Include the relevant skill name in the work order when the task should use a

@@ -118,27 +118,32 @@ def thread_summary(thread_id: str, query_fn=query) -> str:
 
 
 def format_thread(thread: dict, detail: str, pending: int) -> str:
-    title = telegram_safe(clean_text(str(thread.get("title") or "T3 task"), 120))
+    title = telegram_safe(clean_text(str(thread.get("title") or "your task"), 120))
     status = str(thread.get("status") or "unknown")
     link = str(thread.get("link") or "")
-    short = str(thread.get("threadId") or "")[:8]
     if pending > 0:
-        headline = f"T3 needs your input ({pending} question{'s' if pending != 1 else ''})"
+        headline = f"I need your input ({pending} question{'s' if pending != 1 else ''})"
     elif status == "waiting" or thread.get("blockedOnThreadWait"):
-        headline = "T3 is waiting for you"
+        headline = "I'm waiting on you"
     elif status == "completed":
-        headline = "T3 task completed"
-    elif status in URGENT_STATUSES:
-        headline = f"T3 task {status}"
+        headline = "Done"
+    elif status == "failed":
+        headline = "I couldn't finish that"
+    elif status == "interrupted":
+        headline = "I stopped that"
+    elif status == "rolled_back":
+        headline = "I rolled that back"
+    elif status == "cancelled":
+        headline = "I cancelled that"
     else:
-        headline = f"T3 task {status}"
-    lines = [f"**{headline}**", f"**{title}**" + (f" · `{short}`" if short else "")]
+        headline = "Update"
+    lines = [f"**{headline}** — **{title}**"]
     if detail:
         lines.append(telegram_safe(detail))
-    # Telegram cannot open the t3-thread:// custom scheme; the short code is
-    # enough to find the thread. Only real web links are safe to emit.
+    # Telegram cannot open the t3-thread:// custom scheme. Only real web links
+    # are safe to expose, and only when they help the user act.
     if link.startswith(("http://", "https://")):
-        lines.append(f"[Open thread]({link})")
+        lines.append(f"[Open]({link})")
     return "\n".join(lines)
 
 

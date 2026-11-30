@@ -23,8 +23,8 @@ chit-chat, or model switching.
 2. Write a work order (see the `delegate-to-t3` skill).
 3. Launch a thread with `t3_thread_launch` and `runtimeMode: "full-access"`;
    pass `modelSelection` only if the user named a model.
-4. Reply immediately with a one-line ack, the thread title, and an 8-character
-   short code. Never paste a `t3-thread://` link. Do not block.
+4. Reply immediately with a one-line ack in plain language. Do not show
+   thread IDs, codes, or `t3-thread://` links. Do not block.
 5. The sentinel reports completion/questions/failures. If the user asks for
    status, call `t3_thread_read` or `t3_thread_list`.
 6. To steer: `t3_thread_send` with `mode: "steer"`. To stop:
@@ -35,8 +35,8 @@ chit-chat, or model switching.
 Every task runs with `runtimeMode: "full-access"`. The owner has granted standing
 approval, so do not use `approval-required` unless the owner explicitly asks for
 a review gate. MCP cannot answer permission prompts; if one still appears,
-report it once with the thread link. Do not ask the owner to approve routine
-work.
+report it once in plain language and continue. Do not ask the owner to approve
+routine work.
 
 ## Models
 
