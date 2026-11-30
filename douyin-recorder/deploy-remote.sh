@@ -35,7 +35,7 @@ if [ -z "$matches" ]; then
 else
   for src in $matches; do
     echo "RECORDER_DEPLOY_TARGET $src"
-    for file in compute_entry.py linux_record.py scheduled_youtube.py cloud_relay.py chat_forward.py authorize_youtube.py test_relay.py; do
+    for file in compute_entry.py linux_record.py scheduled_youtube.py cloud_relay.py chat_forward.py authorize_youtube.py test_relay.py renew_reminder.py; do
       cp -f "$bundle/$file" "$src/$file"
     done
     if [ -d "$src/src" ]; then
@@ -47,7 +47,7 @@ import pathlib
 import sys
 src = pathlib.Path(sys.argv[1])
 for name in ("compute_entry.py", "linux_record.py", "scheduled_youtube.py",
-             "cloud_relay.py", "chat_forward.py", "authorize_youtube.py", "test_relay.py", "src/recording_urls.py",
+             "cloud_relay.py", "chat_forward.py", "authorize_youtube.py", "test_relay.py", "renew_reminder.py", "src/recording_urls.py",
              "src/security_utils.py"):
     path = src / name
     compile(path.read_text(encoding="utf-8"), str(path), "exec")
@@ -107,6 +107,30 @@ if [ -f "$timer" ]; then
 else
   echo "TIMER_NOT_FOUND $timer"
 fi
+echo "=== installing renewal reminder timer ==="
+cat > /etc/systemd/system/douyin-renew-reminder.service <<'UNIT'
+[Unit]
+Description=Douyin YouTube token renewal reminder
+
+[Service]
+Type=oneshot
+ExecStart=/opt/douyin-migration/.venv/bin/python /opt/douyin-migration/renew_reminder.py
+UNIT
+cat > /etc/systemd/system/douyin-renew-reminder.timer <<'UNIT'
+[Unit]
+Description=Daily check for the Douyin YouTube token renewal
+
+[Timer]
+OnCalendar=*-*-* 12:00:00 Europe/Berlin
+Persistent=true
+Unit=douyin-renew-reminder.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now douyin-renew-reminder.timer
+systemctl list-timers douyin-renew-reminder.timer --no-pager 2>&1 | head -5
 echo "=== systemd timers ==="
 systemctl list-timers --all --no-pager 2>&1 | head -60
 echo "=== matching units ==="
