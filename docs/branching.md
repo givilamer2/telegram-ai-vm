@@ -2,7 +2,8 @@
 
 This repo is private on GitHub Free, so native branch protection is unavailable.
 The CI policy job enforces the important part: **a direct push to `main` does
-not deploy**. Only a commit associated with a merged pull request can deploy.
+not deploy**. Only a commit that is the merge commit of a merged pull request
+with successful `build` and `assistant-build` checks can deploy.
 
 ## Rules
 
