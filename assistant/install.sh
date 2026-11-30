@@ -47,6 +47,43 @@ ZEROCLAW_BIN=${ZEROCLAW_BIN:-$RELEASE_ROOT/zeroclaw}
 
 log() { printf '%s\n' "$*"; }
 
+legacy_unit=/etc/systemd/system/codex-telegram.service
+
+# The VM's stale GCP startup-script still tries to enable and restart the old
+# bridge. Masking the unit makes that attempt fail harmlessly, so a reboot
+# cannot bring back a second Telegram poller.
+mask_legacy() {
+  local state unit
+  state=$(systemctl is-enabled codex-telegram.service 2>/dev/null || true)
+  if [ "$state" = masked ]; then
+    return 0
+  fi
+  if systemctl mask codex-telegram.service >/dev/null 2>&1; then
+    return 0
+  fi
+  unit=$(systemctl show -p FragmentPath --value codex-telegram.service 2>/dev/null || true)
+  case "$unit" in
+    /etc/systemd/system/*)
+      if [ -f "$unit" ]; then
+        mv "$unit" "$unit.disabled"
+        systemctl daemon-reload
+        systemctl mask codex-telegram.service >/dev/null 2>&1 || true
+      fi
+      ;;
+  esac
+}
+
+unmask_legacy() {
+  systemctl unmask codex-telegram.service >/dev/null 2>&1 || true
+  if [ -L "$legacy_unit" ] && [ "$(readlink "$legacy_unit")" = /dev/null ]; then
+    rm -f "$legacy_unit"
+  fi
+  if [ -f "$legacy_unit.disabled" ]; then
+    mv "$legacy_unit.disabled" "$legacy_unit"
+    systemctl daemon-reload
+  fi
+}
+
 stop_new() {
   systemctl stop telegram-assistant-health.timer telegram-assistant-backup.timer 2>/dev/null || true
   systemctl stop telegram-assistant-health.service telegram-assistant-backup.service 2>/dev/null || true
@@ -63,9 +100,14 @@ rollback() {
   systemctl disable telegram-assistant-tunnel.service 2>/dev/null || true
   systemctl disable telegram-assistant-health.timer 2>/dev/null || true
   systemctl disable telegram-assistant-backup.timer 2>/dev/null || true
+  unmask_legacy
   if systemctl cat codex-telegram.service >/dev/null 2>&1; then
-    systemctl enable --now codex-telegram.service
-    log 'codex-telegram.service restored.'
+    if systemctl enable --now codex-telegram.service; then
+      log 'codex-telegram.service restored.'
+    else
+      log 'Failed to start codex-telegram.service.'
+      return 1
+    fi
   else
     log 'No codex-telegram.service found; new services are stopped.'
   fi
@@ -326,10 +368,12 @@ fi
 log 'Preflight passed: T3 query, T3 MCP, NTNU forward.'
 
 # --- cutover ------------------------------------------------------------------
-if systemctl cat codex-telegram.service >/dev/null 2>&1; then
-  systemctl stop codex-telegram.service
+if systemctl cat codex-telegram.service >/dev/null 2>&1 || \
+  [ -f "$legacy_unit" ] || [ -f "$legacy_unit.disabled" ]; then
+  systemctl stop codex-telegram.service 2>/dev/null || true
   systemctl disable codex-telegram.service >/dev/null 2>&1 || true
-  log 'Stopped codex-telegram.service.'
+  mask_legacy
+  log 'Stopped and masked codex-telegram.service.'
 fi
 systemctl enable telegram-assistant-tunnel.service telegram-assistant-proactive.service \
   telegram-assistant.service telegram-assistant-health.timer telegram-assistant-backup.timer >/dev/null

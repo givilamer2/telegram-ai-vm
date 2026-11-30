@@ -114,13 +114,18 @@ sudo bash assistant/install.sh --cutover
 ```
 
 The installer preflights the T3 query key, T3 MCP, and NTNU forward before it
-stops `codex-telegram.service`. On failure it restores the old bridge.
+stops `codex-telegram.service`. It then masks the legacy unit: the VM's stale
+GCP `startup-script` otherwise tries to re-enable and restart the old bridge on
+every boot. On failure the installer restores and unmasks the old bridge.
 
 Rollback:
 
 ```bash
 sudo bash assistant/install.sh --rollback
 ```
+
+Rollback unmasks the legacy unit and restores the unit file that the mask moved
+to `codex-telegram.service.disabled`.
 
 ## CI/CD
 
