@@ -58,6 +58,8 @@ bot_token = __TELEGRAM_BOT_TOKEN__
 approval_timeout_secs = 300
 # Show the draft as tokens arrive instead of waiting for the whole turn.
 stream_mode = "partial"
+# Telegram edit interval; 1000ms (the default) looks like chunks popping in.
+draft_update_interval_ms = 300
 ack_reactions = true
 
 [peer_groups.telegram_home]
