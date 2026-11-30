@@ -108,6 +108,8 @@ jobs:
   recorder:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RECORDER_DEPLOY == 'true'
     runs-on: ubuntu-latest
+    env:
+      YOUTUBE_AUTH_CODE: ${{ secrets.YOUTUBE_AUTH_CODE }}
     permissions:
       contents: read
       id-token: write
@@ -156,3 +158,35 @@ jobs:
             --ssh-key-expire-after=10m \
             --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="sudo sh -c 'sh /tmp/douyin-recorder-${GITHUB_SHA}/deploy-remote.sh /tmp/douyin-recorder-${GITHUB_SHA}; result=\$?; rm -rf /tmp/douyin-recorder-${GITHUB_SHA}; exit \$result'"
+
+      - name: Stage one-time YouTube authorization code
+        if: env.YOUTUBE_AUTH_CODE != ''
+        run: |
+          printf '%s' "$YOUTUBE_AUTH_CODE" > /tmp/youtube-auth-code
+          gcloud compute scp /tmp/youtube-auth-code \
+            "${GCP_VM}:/tmp/youtube-auth-code-${GITHUB_SHA}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --scp-flag=-oStrictHostKeyChecking=accept-new
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+      - name: Exchange one-time YouTube authorization code
+        if: env.YOUTUBE_AUTH_CODE != ''
+        run: |
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'code=\$(cat /tmp/youtube-auth-code-${GITHUB_SHA}); /opt/douyin-migration/.venv/bin/python /opt/douyin-migration/authorize_youtube.py --code \"\$code\"; result=\$?; rm -f /tmp/youtube-auth-code-${GITHUB_SHA}; exit \$result'"
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
