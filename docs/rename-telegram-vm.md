@@ -21,7 +21,7 @@ and the recorder's timer.
 | Boot disk | `douyin-youtube-compute-daily`, 10 GB |
 | Service account | `douyin-daily-runner@robust-helix-466315-c6.iam.gserviceaccount.com` |
 | Network tag | `codex-telegram-webhook` |
-| External IP | ephemeral (`34.69.80.68` at the time of writing) |
+| External IP | ephemeral — query it, never hardcode (see below) |
 | Recorder | `douyin-daily.timer` enabled; no old-instance-name references |
 
 ## Before starting
@@ -89,7 +89,17 @@ with these flags (after deleting the failed attempt):
 
 The external IP is ephemeral and will change. Nothing currently depends on it
 inbound: the assistant polls Telegram, the T3 tunnel is outbound, and the
-recorder uses outbound Google APIs.
+recorder uses outbound Google APIs. For interactive SSH, look it up:
+
+```bash
+gcloud compute instances describe douyin-youtube-compute-daily \
+  --project=robust-helix-466315-c6 --zone=us-central1-a \
+  --format='value(networkInterfaces[0].accessConfigs[0].natIP)'
+```
+
+The address recorded here in earlier revisions (`34.69.80.68`) was stale. It
+answered SSH from a different host, so connections failed with `Permission
+denied (publickey)` while this VM's auth log recorded no attempt at all.
 
 ### 4. Verify the instance shape
 
@@ -105,7 +115,14 @@ Expected:
 - `machineType: e2-micro`
 - tag `codex-telegram-webhook`
 - service account `douyin-daily-runner@...` with `cloud-platform`
-- metadata keys still include `enable-oslogin` and `block-project-ssh-keys`
+- `enable-oslogin` is `FALSE`, and `block-project-ssh-keys` is still present.
+  When OS Login is enabled instead, sshd applies a `Match` block that sets
+  `AuthorizedKeysFile /dev/null`: metadata keys and `~/.ssh/authorized_keys`
+  stop authenticating and only OS Login certificates (Console SSH, `gcloud
+  compute ssh`) work. Verify with
+  `sudo sshd -T -C user=<user>,host=<host>,addr=<ip> | grep -i authorizedkeysfile`
+  — plain `sshd -T` skips `Match` blocks and reports a misleading
+  `.ssh/authorized_keys`.
 - an ephemeral external IP
 
 ### 5. Point CI at the new name
