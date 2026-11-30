@@ -144,13 +144,15 @@ jobs:
             echo "Direct push to main detected; deploy blocked. Use a pull request."
             exit 1
           fi
-          merged=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.merged == true and .state == "closed" and .merge_commit_sha == "'"$GITHUB_SHA"'"')
+          pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}")
+          merged=$(printf '%s' "$pr_json" | jq -r '.merged == true and .state == "closed" and .merge_commit_sha == "'"$GITHUB_SHA"'"')
           if [ "$merged" != "true" ]; then
             echo "Commit ${GITHUB_SHA} is not the merge commit of PR #${pr}; deploy blocked."
             exit 1
           fi
-          checks=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json statusCheckRollup --jq '[.statusCheckRollup[] | select(.name == "build" or .name == "assistant-build") | .conclusion] | sort | join(",")')
-          if [ "$checks" != "SUCCESS,SUCCESS" ]; then
+          head_sha=$(printf '%s' "$pr_json" | jq -r '.head.sha')
+          checks=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head_sha}/check-runs" --jq '[.check_runs[] | select(.name == "build" or .name == "assistant-build") | .conclusion] | sort | map(ascii_downcase) | join(",")')
+          if [ "$checks" != "success,success" ]; then
             echo "PR #${pr} is missing successful build/assistant-build checks ($checks); deploy blocked."
             exit 1
           fi
