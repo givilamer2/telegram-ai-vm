@@ -1,0 +1,148 @@
+# Rendered by assistant/scripts/render_config.py. Do not edit the rendered copy
+# by hand; edit the template and reinstall.
+schema_version = 4
+
+# --- NTNU is the default brain -------------------------------------------------
+[providers.models.openai.ntnu]
+api_key = __NTNU_API_KEY__
+uri = "https://llm.hpc.ntnu.no:8443/v1"
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+fallback_models = [
+  "zai-org/GLM-5.3-Flash",
+  "moonshotai/Kimi-K2.6",
+  "Inferact/GLM-5.3-NVFP4",
+]
+timeout_secs = 300
+context_window = 131072
+max_tokens = 8192
+
+# Vision routes to GLM; DeepSeek stays the text default.
+[providers.models.openai.ntnu_vision]
+api_key = __NTNU_API_KEY__
+uri = "https://llm.hpc.ntnu.no:8443/v1"
+model = "zai-org/GLM-5.3-Flash"
+timeout_secs = 300
+context_window = 131072
+vision = true
+
+# Optional direct fallback. Uncomment only if you get an AI Studio API key.
+# [providers.models.gemini.fallback]
+# api_key = "<secret>"
+# model = "<current flash model>"
+
+[[model_routes]]
+hint = "deepseek"
+model_provider = "openai.ntnu"
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+[[model_routes]]
+hint = "glm"
+model_provider = "openai.ntnu"
+model = "zai-org/GLM-5.3-Flash"
+
+[[model_routes]]
+hint = "kimi"
+model_provider = "openai.ntnu"
+model = "moonshotai/Kimi-K2.6"
+
+[multimodal]
+vision_model_provider = "openai.ntnu_vision"
+
+[memory]
+search_mode = "bm25"
+
+# --- Telegram ------------------------------------------------------------------
+[channels.telegram.home]
+enabled = true
+bot_token = __TELEGRAM_BOT_TOKEN__
+approval_timeout_secs = 300
+stream_mode = "off"
+ack_reactions = true
+
+[peer_groups.telegram_home]
+channel = "telegram.home"
+external_peers = [__OWNER_ID__]
+
+# --- Local gateway (127.0.0.1 only) --------------------------------------------
+[gateway]
+host = "127.0.0.1"
+port = __GATEWAY_PORT__
+
+# --- T3 Code MCP over the local SSH tunnel -------------------------------------
+[[mcp.servers]]
+name = "t3"
+transport = "http"
+url = "http://127.0.0.1:3773/mcp"
+headers = { Authorization = __T3_MCP_AUTH__ }
+tool_timeout_secs = 120
+
+[mcp_bundles.t3]
+servers = ["t3"]
+
+# --- Shared skills -------------------------------------------------------------
+[skill_bundles.assistant]
+directory = "skills"
+
+[skills]
+prompt_injection_mode = "compact"
+allow_scripts = false
+
+# --- Minimal built-in tool catalog; T3 tools are curated by excluded_tools -----
+[tools]
+optional = [
+  "cron_add",
+  "cron_list",
+  "cron_remove",
+  "cron_update",
+  "cron_run",
+  "cron_runs",
+  "schedule",
+  "http_request",
+]
+
+[risk_profiles.assistant]
+level = "supervised"
+workspace_only = true
+sandbox_enabled = true
+allowed_commands = [
+  "assistant-notify",
+]
+allowed_tools = [
+  "shell",
+  "file_read",
+  "file_write",
+  "file_edit",
+  "glob_search",
+  "content_search",
+  "memory_recall",
+  "memory_store",
+  "memory_forget",
+  "web_fetch",
+  "http_request",
+  "cron_add",
+  "cron_list",
+  "cron_remove",
+  "cron_update",
+  "cron_run",
+  "cron_runs",
+  "schedule",
+]
+# MCP tools are auto-admitted when allowed_tools is non-empty. This list blocks
+# every T3 tool except the eleven orchestration verbs we actually use.
+excluded_tools = __T3_EXCLUDED_TOOLS__
+auto_approve = [
+  "file_read",
+  "memory_recall",
+  "web_fetch",
+  "cron_list",
+  "cron_runs",
+  "schedule",
+  "shell",
+]
+
+[agents.assistant]
+model_provider = "openai.ntnu"
+risk_profile = "assistant"
+channels = ["telegram.home"]
+mcp_bundles = ["t3"]
+skill_bundles = ["assistant"]

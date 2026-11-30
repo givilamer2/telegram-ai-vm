@@ -1,0 +1,39 @@
+[
+  {
+    "id": "example-rss",
+    "enabled": false,
+    "source": {
+      "type": "rss",
+      "url": "https://example.com/feed.xml"
+    },
+    "condition": {
+      "operator": "contains",
+      "value": "discount"
+    },
+    "schedule_minutes": 30,
+    "cooldown_minutes": 360,
+    "runner": "local",
+    "message": "{title}\n{link}"
+  },
+  {
+    "id": "example-price",
+    "enabled": false,
+    "source": {
+      "type": "json",
+      "url": "https://example.com/api/products"
+    },
+    "extract": {
+      "type": "json",
+      "path": "items",
+      "field": "price"
+    },
+    "condition": {
+      "operator": "lt",
+      "value": 5000
+    },
+    "schedule_minutes": 60,
+    "cooldown_minutes": 720,
+    "runner": "local",
+    "message": "{title} is now {price} kr\n{link}"
+  }
+]

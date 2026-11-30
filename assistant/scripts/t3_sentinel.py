@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Deterministic T3 task sentinel and outbox forwarder.
+
+Runs on the free VM, polls the T3 VM through the restricted SSH query key, and
+sends Telegram messages only when a thread changes state. No LLM is involved.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from assistant_common import STATE_DIR, atomic_write_json, log, notify, sqlite_connect  # noqa: E402
+
+DEFAULT_QUERY = (
+    "ssh -i /var/lib/telegram-assistant/.ssh/t3_query "
+    "-o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 "
+    "-o ServerAliveInterval=15 givilamer2@34.90.179.150"
+)
+THREAD_STATUSES = {
+    "preparing",
+    "queued",
+    "starting",
+    "running",
+    "waiting",
+    "completed",
+    "interrupted",
+    "failed",
+    "cancelled",
+    "rolled_back",
+}
+URGENT_STATUSES = {"waiting", "failed", "interrupted", "rolled_back"}
+
+
+def query_command() -> list[str]:
+    return shlex.split(os.environ.get("T3_QUERY_CMD", DEFAULT_QUERY))
+
+
+def clean_text(value: str, limit: int = 500) -> str:
+    text = re.sub(r"\s+", " ", value or "").strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def query(verb: str, *, timeout: int = 60):
+    command = [*query_command(), *shlex.split(verb)]
+    try:
+        result = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"T3 query failed: {error}") from error
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"T3 query returned {result.returncode}: {result.stderr.strip()[:300]}"
+        )
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"T3 query returned invalid JSON: {error}") from error
+    if isinstance(payload, dict) and payload.get("error"):
+        raise RuntimeError(str(payload["error"]))
+    return payload
+
+
+def open_db(path: Path) -> sqlite3.Connection:
+    connection = sqlite_connect(path)
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS threads (
+            thread_id TEXT PRIMARY KEY,
+            status TEXT,
+            updated_at TEXT,
+            blocked INTEGER NOT NULL DEFAULT 0,
+            pending INTEGER NOT NULL DEFAULT 0,
+            notified_key TEXT,
+            notified_at TEXT
+        )
+        """
+    )
+    connection.commit()
+    return connection
+
+
+def thread_summary(thread_id: str, query_fn=query) -> str:
+    try:
+        detail = query_fn(f"thread {thread_id}")
+    except RuntimeError as error:
+        log(f"cannot read thread {thread_id}: {error}")
+        return ""
+    messages = detail.get("messages", []) if isinstance(detail, dict) else []
+    for message in reversed(messages):
+        if message.get("role") == "assistant" and message.get("text"):
+            return clean_text(str(message["text"]))
+    return ""
+
+
+def format_thread(thread: dict, detail: str, pending: int) -> str:
+    title = clean_text(str(thread.get("title") or "T3 task"), 120)
+    status = str(thread.get("status") or "unknown")
+    link = str(thread.get("link") or "")
+    if pending > 0:
+        headline = f"T3 needs your input ({pending} question{'s' if pending != 1 else ''})"
+    elif status == "waiting" or thread.get("blockedOnThreadWait"):
+        headline = "T3 is waiting for you"
+    elif status == "completed":
+        headline = "T3 task completed"
+    elif status in URGENT_STATUSES:
+        headline = f"T3 task {status}"
+    else:
+        headline = f"T3 task {status}"
+    lines = [headline, title]
+    if detail:
+        lines.append(detail)
+    if link:
+        lines.append(link)
+    return "\n".join(lines)
+
+
+def key_for(thread: dict, pending: int) -> str:
+    return "|".join(
+        [
+            str(thread.get("status") or ""),
+            str(thread.get("updatedAt") or ""),
+            "1" if thread.get("blockedOnThreadWait") else "0",
+            str(pending),
+        ]
+    )
+
+
+def run_once(
+    *,
+    db: sqlite3.Connection,
+    notify_fn=notify,
+    query_fn=query,
+    baseline: bool | None = None,
+    dry_run: bool = False,
+) -> dict:
+    threads = query_fn("threads")
+    if not isinstance(threads, list):
+        raise RuntimeError("threads query did not return a list")
+    existing_count = db.execute("SELECT COUNT(*) FROM threads").fetchone()[0]
+    if baseline is None:
+        baseline = existing_count == 0
+
+    stats = {"seen": 0, "notified": 0, "baselined": 0, "errors": 0}
+    for thread in threads:
+        if not isinstance(thread, dict) or not thread.get("threadId"):
+            continue
+        thread_id = str(thread["threadId"])
+        status = str(thread.get("status") or "")
+        if status not in THREAD_STATUSES:
+            continue
+        stats["seen"] += 1
+        updated = str(thread.get("updatedAt") or "")
+        blocked = bool(thread.get("blockedOnThreadWait"))
+        pending = int(thread.get("pendingRequestCount") or 0)
+        key = key_for(thread, pending)
+        row = db.execute(
+            "SELECT notified_key FROM threads WHERE thread_id = ?", (thread_id,)
+        ).fetchone()
+
+        if baseline and not (blocked or pending > 0 or status in URGENT_STATUSES):
+            db.execute(
+                """
+                INSERT INTO threads
+                  (thread_id, status, updated_at, blocked, pending, notified_key, notified_at)
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                  status=excluded.status, updated_at=excluded.updated_at,
+                  blocked=excluded.blocked, pending=excluded.pending
+                """,
+                (thread_id, status, updated, int(blocked), pending, key),
+            )
+            stats["baselined"] += 1
+            continue
+
+        if row and row["notified_key"] == key:
+            continue
+
+        should_notify = (
+            blocked
+            or pending > 0
+            or status in URGENT_STATUSES
+            or status == "completed"
+        )
+        priority = "urgent" if (blocked or pending > 0 or status in URGENT_STATUSES) else "normal"
+        if should_notify:
+            detail = thread_summary(thread_id, query_fn)
+            text = format_thread(thread, detail, pending)
+            if dry_run:
+                print(f"[dry-run sentinel:{priority}] {text}")
+                ok = True
+            else:
+                ok = notify_fn(text, priority=priority)
+            if ok:
+                stats["notified"] += 1
+                db.execute(
+                    """
+                    INSERT INTO threads
+                      (thread_id, status, updated_at, blocked, pending, notified_key, notified_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(thread_id) DO UPDATE SET
+                      status=excluded.status, updated_at=excluded.updated_at,
+                      blocked=excluded.blocked, pending=excluded.pending,
+                      notified_key=excluded.notified_key, notified_at=excluded.notified_at
+                    """,
+                    (
+                        thread_id,
+                        status,
+                        updated,
+                        int(blocked),
+                        pending,
+                        key,
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
+            else:
+                stats["errors"] += 1
+        else:
+            db.execute(
+                """
+                INSERT INTO threads
+                  (thread_id, status, updated_at, blocked, pending, notified_key, notified_at)
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                  status=excluded.status, updated_at=excluded.updated_at,
+                  blocked=excluded.blocked, pending=excluded.pending,
+                  notified_key=excluded.notified_key
+                """,
+                (thread_id, status, updated, int(blocked), pending, key),
+            )
+        db.commit()
+
+    # Keep a compact snapshot for the morning brief and status questions.
+    atomic_write_json(
+        STATE_DIR / "t3.json",
+        {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "threads": threads,
+            "stats": stats,
+        },
+    )
+
+    # Outbox items are results from T3-built tools. Ack only after a send.
+    try:
+        items = query_fn("outbox")
+    except RuntimeError as error:
+        log(f"outbox query failed: {error}")
+        items = []
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            payload = item.get("payload")
+            if isinstance(payload, dict):
+                text = str(payload.get("text") or payload.get("message") or "").strip()
+                title = str(payload.get("title") or "").strip()
+                priority = str(payload.get("priority") or "normal")
+                url = str(payload.get("url") or "").strip()
+                if title and title not in text:
+                    text = f"{title}\n{text}"
+                if url:
+                    text = f"{text}\n{url}" if text else url
+            else:
+                text = str(payload or "").strip()
+                priority = "normal"
+            if not text:
+                continue
+            if dry_run:
+                print(f"[dry-run outbox:{priority}] {text}")
+                ok = True
+            else:
+                ok = notify_fn(text, priority=priority)
+            if ok:
+                try:
+                    query_fn(f"outbox-ack {item['name']}")
+                except RuntimeError as error:
+                    log(f"outbox ack failed for {item['name']}: {error}")
+                stats["notified"] += 1
+            else:
+                stats["errors"] += 1
+    db.commit()
+    return stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--baseline", dest="baseline", action="store_true", default=None)
+    parser.add_argument("--no-baseline", dest="baseline", action="store_false")
+    parser.add_argument("--interval", type=int, default=int(os.environ.get("SENTINEL_INTERVAL", "60")))
+    args = parser.parse_args(argv)
+
+    db = open_db(STATE_DIR / "sentinel.db")
+    if args.once:
+        stats = run_once(
+            db=db,
+            baseline=args.baseline,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(stats, sort_keys=True))
+        return 0 if stats["errors"] == 0 else 1
+
+    log("T3 sentinel starting")
+    while True:
+        try:
+            stats = run_once(db=db, baseline=args.baseline, dry_run=args.dry_run)
+            if stats["notified"] or stats["errors"]:
+                log(json.dumps(stats, sort_keys=True))
+        except Exception as error:  # keep the sentinel alive
+            log(f"sentinel cycle failed: {error}")
+        time.sleep(max(15, args.interval))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

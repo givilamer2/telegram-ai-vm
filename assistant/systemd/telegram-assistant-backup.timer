@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Telegram assistant backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+Persistent=true
+Unit=telegram-assistant-backup.service
+
+[Install]
+WantedBy=timers.target

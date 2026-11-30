@@ -37,8 +37,72 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  assistant-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install assistant dependencies
+        run: python -m pip install --disable-pip-version-check -r assistant/requirements.txt
+      - name: Test assistant
+        run: python -m unittest discover -s assistant/tests -v
+      - name: Validate shared skills
+        run: python assistant/scripts/validate_skills.py
+      - name: Python and shell syntax
+        run: |
+          python -m compileall -q assistant/scripts
+          bash -n assistant/install.sh
+          bash -n assistant/t3/install.sh
+          bash -n deploy/deploy-assistant.sh
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -s bash assistant/install.sh deploy/deploy-assistant.sh
+          shellcheck -s bash assistant/t3/install.sh
+          shellcheck -s sh assistant/scripts/assistant-notify
+      - name: Fetch pinned ZeroClaw
+        run: |
+          curl -fsSL --retry 3 -o zeroclaw.tar.gz \
+            https://github.com/zeroclaw-labs/zeroclaw/releases/download/v0.9.0/zeroclaw-x86_64-unknown-linux-musl.tar.gz
+          echo "8b9bc6735946158a8effbaa3c130efd8d4c1c983504cf20f08bb745af3544fd0  zeroclaw.tar.gz" | sha256sum -c -
+          tar -xzf zeroclaw.tar.gz
+          ./zeroclaw --version
+      - name: Validate rendered ZeroClaw config
+        run: |
+          printf '%s\n' \
+            "TELEGRAM_BOT_TOKEN='123456789:AAFakeTokenForValidation'" \
+            "NTNU_API_KEY='sk-fake'" \
+            "T3_MCP_TOKEN='fake-token'" \
+            "OWNER_ID='123456789'" > /tmp/assistant-secrets.env
+          python assistant/scripts/render_config.py \
+            --template assistant/config/config.toml.template \
+            --output /tmp/assistant-config.toml \
+            --secrets /tmp/assistant-secrets.env \
+            --t3-policy assistant/config/tools-policy.json
+          python -c 'import tomllib; tomllib.load(open("/tmp/assistant-config.toml", "rb"))'
+          mkdir -p /tmp/assistant-config
+          cp /tmp/assistant-config.toml /tmp/assistant-config/config.toml
+          ./zeroclaw --config-dir /tmp/assistant-config config list --filter agents >/dev/null
+      - name: Package release
+        run: |
+          rm -rf release
+          mkdir -p release
+          cp -a assistant release/assistant
+          cp zeroclaw release/zeroclaw
+          find release -name '__pycache__' -type d -prune -exec rm -rf {} +
+          tar -C release -czf telegram-assistant.tar.gz .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: telegram-assistant-release
+          path: telegram-assistant.tar.gz
+          if-no-files-found: error
+          retention-days: 2
+
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BRIDGE_DEPLOY != 'false'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BRIDGE_DEPLOY != 'false' && vars.ASSISTANT_DEPLOY != 'true'
     needs: build
     runs-on: ubuntu-latest
     concurrency:
@@ -104,6 +168,58 @@ jobs:
             --ssh-key-expire-after=10m \
             --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="sudo sh -c 'install -o root -g root -m 0755 /tmp/deploy-codex-telegram-${GITHUB_SHA} /usr/local/sbin/deploy-codex-telegram && install -o root -g root -m 0755 /tmp/load-codex-telegram-image-${GITHUB_SHA} /usr/local/sbin/load-codex-telegram-image && rm -f /tmp/deploy-codex-telegram-${GITHUB_SHA} /tmp/load-codex-telegram-image-${GITHUB_SHA} && /usr/local/sbin/load-codex-telegram-image /tmp/telegram-bridge-${GITHUB_SHA}.tar.gz && /usr/local/sbin/deploy-codex-telegram telegram-bridge:${GITHUB_SHA}; result=\$?; rm -f /tmp/telegram-bridge-${GITHUB_SHA}.tar.gz; exit \$result'"
+
+  deploy-assistant:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ASSISTANT_DEPLOY == 'true'
+    needs: assistant-build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: telegram-assistant-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: telegram-assistant-release
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+      - name: Copy release through IAP
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+        run: |
+          gcloud compute scp telegram-assistant.tar.gz \
+            "${GCP_VM}:/tmp/telegram-assistant-${GITHUB_SHA}.tar.gz" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --scp-flag=-oStrictHostKeyChecking=accept-new
+      - name: Install and cut over
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM: ${{ vars.GCP_VM }}
+          GCP_ZONE: ${{ vars.GCP_ZONE }}
+        run: |
+          remote="/tmp/telegram-assistant-${GITHUB_SHA}"
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo sh -c 'rm -rf ${remote} && mkdir -p ${remote} && tar -xzf ${remote}.tar.gz -C ${remote} && bash ${remote}/assistant/install.sh --release-root ${remote} --cutover; result=\$?; rm -rf ${remote} ${remote}.tar.gz; exit \$result'"
 
   recorder:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RECORDER_DEPLOY == 'true'
