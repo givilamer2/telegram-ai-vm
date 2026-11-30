@@ -180,6 +180,12 @@ if [ ! -s "$STATE/.ssh/known_hosts" ]; then
   chmod 0600 "$STATE/.ssh/known_hosts"
 fi
 
+# The NTNU URL keeps the hostname for TLS SNI, but must resolve to the local
+# SSH forward (127.0.0.1:8443), not the public NTNU address.
+if ! grep -qE '^[[:space:]]*127\.0\.0\.1[[:space:]]+llm\.hpc\.ntnu\.no([[:space:]]|$)' /etc/hosts; then
+  printf '\n# Telegram assistant: route NTNU through the T3 SSH tunnel\n127.0.0.1 llm.hpc.ntnu.no\n' >> /etc/hosts
+fi
+
 # Identity and the shared skills mount. Existing user edits are preserved.
 for file in IDENTITY.md SOUL.md USER.md TOOLS.md AGENTS.md MEMORY.md HEARTBEAT.md; do
   if [ ! -e "$STATE/agents/assistant/workspace/$file" ]; then
