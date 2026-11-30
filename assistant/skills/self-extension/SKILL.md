@@ -25,7 +25,9 @@ binary directly.
 For a persistent feature:
 
 1. Launch a T3 task in the `telegram-ai-vm` project with
-   `runtimeMode: "full-access"`.
+   `runtimeMode: "full-access"` and
+   `workspaceStrategy: {type: "worktree", baseRef: "origin/main"}`. Each task
+   gets a fresh checkout; never edit the project root.
 2. Add the feature under `assistant/skills/<name>/SKILL.md` or
    `assistant/scripts/`, with tests.
 3. Run `python3 -m unittest discover -s assistant/tests` and

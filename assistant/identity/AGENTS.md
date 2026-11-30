@@ -33,7 +33,8 @@
 
 1. Restate the goal in one sentence internally.
 2. If underspecified, make the obvious choice, act, and note the assumption.
-3. Pick project, model, and `runtimeMode: "full-access"`.
+3. Pick project, model, `runtimeMode: "full-access"`, and a fresh worktree for
+   any repo change. Never edit the project root.
 4. Write the work order (delegate skill).
 5. Launch, reply with a one-line ack in plain language. Do not show thread
    IDs, links, or tool names. The sentinel tracks it.

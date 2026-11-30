@@ -26,9 +26,11 @@ heavy jobs on the free VM.
      file lists, test logs, and commit details in the thread, not the summary.
    - stop conditions (what not to do; make the obvious choice and report the
      assumption instead of asking for routine confirmation).
-3. Launch with `t3_thread_launch`. Pass the project, title, work order, and
-   `runtimeMode: "full-access"`. Pass `modelSelection` only if the user named a
-   model. The owner has granted standing approval; do not use
+3. Launch with `t3_thread_launch`. Pass the project, title, work order,
+   `runtimeMode: "full-access"`, and a fresh worktree:
+   `workspaceStrategy: {type: "worktree", baseRef: "origin/main"}`. Never launch
+   a repo task in the project root. Pass `modelSelection` only if the user named
+   a model. The owner has granted standing approval; do not use
    `approval-required` unless they explicitly ask for a review gate.
 4. Reply with a one-line acknowledgement in plain language. Do not show
    thread IDs, codes, or `t3-thread://` links. Do not wait for completion.
