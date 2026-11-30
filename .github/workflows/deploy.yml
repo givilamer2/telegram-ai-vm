@@ -16,6 +16,8 @@ on:
           - status
           - vm-info
           - vm-boot
+          - vm-clear-startup
+          - recorder-info
           - stage
           - token
           - ntnu
@@ -325,6 +327,23 @@ jobs:
             --ssh-key-expire-after=10m \
             --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="sudo systemctl list-unit-files --type=service --state=enabled | grep -Ei 'douyin|recorder|telegram|codex|assistant' || true; echo '--- active ---'; systemctl is-active douyin-recorder.service douyin-recorder.timer recorder.service telegram-assistant.service 2>/dev/null || true; echo '--- timers ---'; systemctl list-timers --all --no-pager | head -30; echo '--- cron ---'; sudo crontab -l 2>/dev/null || true; ls -la /etc/cron.d 2>/dev/null || true; echo '--- opt ---'; ls -la /opt"
+      - name: Clear stale startup script
+        if: inputs.mode == 'vm-clear-startup'
+        run: |
+          gcloud compute instances remove-metadata "${GCP_VM}" --keys=startup-script --zone="${GCP_ZONE}" --quiet
+          echo "Remaining metadata keys:"
+          gcloud compute instances describe "${GCP_VM}" --zone="${GCP_ZONE}" --format='value(metadata.items[].key)'
+      - name: Recorder inventory
+        if: inputs.mode == 'recorder-info'
+        run: |
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" \
+            --zone="${GCP_ZONE}" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-key-expire-after=10m \
+            --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command='echo "--- timer ---"; systemctl cat douyin-daily.timer; systemctl list-timers douyin-daily.timer --all --no-pager; echo "--- service ---"; systemctl cat douyin-daily.service; echo "--- old-name refs ---"; sudo grep -RIn --exclude-dir=.venv --exclude-dir=.git "douyin-youtube-compute-daily" /opt/douyin-migration /etc/systemd/system 2>/dev/null | head -40; echo "--- hostname/metadata refs ---"; sudo grep -RIn --exclude-dir=.venv --exclude-dir=.git -E "gethostname|instance/name|INSTANCE_NAME|metadata.google.internal" /opt/douyin-migration 2>/dev/null | head -60; echo "--- status ---"; systemctl is-active douyin-daily.timer douyin-daily.service 2>/dev/null || true; systemctl is-enabled douyin-daily.timer 2>/dev/null || true'
       - name: Copy release
         if: inputs.mode == 'stage' || inputs.mode == 'cutover' || inputs.mode == 'rollback'
         run: |
