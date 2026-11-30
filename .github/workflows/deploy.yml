@@ -16,6 +16,8 @@ on:
           - status
           - stage
           - token
+          - secrets
+          - resync
           - cutover
           - smoke
           - rollback
@@ -323,6 +325,85 @@ jobs:
             --ssh-key-expire-after=10m \
             --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="sudo python3 /tmp/update-token.py /tmp/t3-token; result=\$?; rm -f /tmp/t3-token /tmp/update-token.py; exit \$result"
+      - name: Secret presence
+        if: inputs.mode == 'secrets'
+        run: |
+          cat > /tmp/check-secrets.py <<'PY'
+          from pathlib import Path
+          path = Path('/etc/telegram-assistant/secrets.env')
+          wanted = ['TELEGRAM_BOT_TOKEN', 'NTNU_API_KEY', 'T3_MCP_TOKEN', 'OWNER_ID']
+          values = {}
+          for line in path.read_text().splitlines():
+              if '=' in line and not line.startswith('#'):
+                  key, value = line.split('=', 1)
+                  values[key] = bool(value.strip().strip("'\""))
+          print({key: values.get(key, False) for key in wanted})
+          old = Path('/var/lib/codex-telegram')
+          print('old_files', {name: (old / name).exists() for name in ['credentials.json', 'state.json', 'providers.env']})
+          PY
+          gcloud compute scp /tmp/check-secrets.py "${GCP_VM}:/tmp/" \
+            --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
+            --ssh-key-expire-after=10m --scp-flag=-oStrictHostKeyChecking=accept-new
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
+            --ssh-key-expire-after=10m --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo python3 /tmp/check-secrets.py; result=\$?; rm -f /tmp/check-secrets.py; exit \$result"
+      - name: Resync migrated secrets
+        if: inputs.mode == 'resync'
+        run: |
+          cat > /tmp/resync-secrets.py <<'PY'
+          import json, os, pwd, shlex
+          from pathlib import Path
+          secrets = Path('/etc/telegram-assistant/secrets.env')
+          old = Path('/var/lib/codex-telegram')
+          lines = secrets.read_text().splitlines()
+          values = {}
+          for line in lines:
+              if '=' in line and not line.startswith('#'):
+                  key, value = line.split('=', 1)
+                  values[key] = value.strip().strip("'\"")
+          def read_json(path):
+              try:
+                  return json.loads(Path(path).read_text())
+              except Exception:
+                  return {}
+          credentials = read_json(old / 'credentials.json')
+          state = read_json(old / 'state.json')
+          if not values.get('TELEGRAM_BOT_TOKEN'):
+              values['TELEGRAM_BOT_TOKEN'] = str(credentials.get('token', ''))
+          if not values.get('OWNER_ID'):
+              values['OWNER_ID'] = str(state.get('owner') or '')
+          providers = {}
+          try:
+              for line in (old / 'providers.env').read_text().splitlines():
+                  if '=' in line and not line.startswith('#'):
+                      key, value = line.split('=', 1)
+                      providers[key] = value.strip().strip("'\"")
+          except Exception:
+              pass
+          if not values.get('NTNU_API_KEY'):
+              values['NTNU_API_KEY'] = providers.get('NTNU_API_KEY', '')
+          order = ['TELEGRAM_BOT_TOKEN', 'NTNU_API_KEY', 'T3_MCP_TOKEN', 'OWNER_ID', 'CALENDAR_ICS_URLS', 'ASSISTANT_BACKUP_BUCKET']
+          output = [f'{key}={shlex.quote(values.get(key, ""))}' for key in order]
+          for line in lines:
+              if '=' in line and not line.startswith('#'):
+                  key = line.split('=', 1)[0]
+                  if key not in order:
+                      output.append(line)
+          secrets.write_text('\n'.join(output) + '\n')
+          os.chmod(secrets, 0o600)
+          user = pwd.getpwnam('assistant')
+          os.chown(secrets, user.pw_uid, user.pw_gid)
+          print({key: bool(values.get(key)) for key in order[:4]})
+          print('state_keys', sorted(state.keys()))
+          PY
+          gcloud compute scp /tmp/resync-secrets.py "${GCP_VM}:/tmp/" \
+            --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
+            --ssh-key-expire-after=10m --scp-flag=-oStrictHostKeyChecking=accept-new
+          gcloud compute ssh "${GCP_VM}" \
+            --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
+            --ssh-key-expire-after=10m --ssh-flag=-oStrictHostKeyChecking=accept-new \
+            --command="sudo python3 /tmp/resync-secrets.py; result=\$?; rm -f /tmp/resync-secrets.py; exit \$result"
       - name: Cut over
         if: inputs.mode == 'cutover'
         run: |
