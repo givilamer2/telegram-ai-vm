@@ -35,7 +35,7 @@ if [ -z "$matches" ]; then
 else
   for src in $matches; do
     echo "RECORDER_DEPLOY_TARGET $src"
-    for file in compute_entry.py linux_record.py scheduled_youtube.py cloud_relay.py chat_forward.py authorize_youtube.py; do
+    for file in compute_entry.py linux_record.py scheduled_youtube.py cloud_relay.py chat_forward.py authorize_youtube.py test_relay.py; do
       cp -f "$bundle/$file" "$src/$file"
     done
     if [ -d "$src/src" ]; then
@@ -47,7 +47,7 @@ import pathlib
 import sys
 src = pathlib.Path(sys.argv[1])
 for name in ("compute_entry.py", "linux_record.py", "scheduled_youtube.py",
-             "cloud_relay.py", "chat_forward.py", "authorize_youtube.py", "src/recording_urls.py",
+             "cloud_relay.py", "chat_forward.py", "authorize_youtube.py", "test_relay.py", "src/recording_urls.py",
              "src/security_utils.py"):
     path = src / name
     compile(path.read_text(encoding="utf-8"), str(path), "exec")
