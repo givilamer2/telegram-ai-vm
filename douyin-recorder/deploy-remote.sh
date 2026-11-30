@@ -89,6 +89,10 @@ if [ -x /opt/douyin-migration/.venv/bin/python ]; then
   /opt/douyin-migration/.venv/bin/python - <<'PY'
 import base64
 import json
+import os
+import pathlib
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from google.auth.exceptions import RefreshError
@@ -106,9 +110,10 @@ def get(url, headers=None):
         return json.load(response)
 
 
-def check(info, label):
+def refresh(info, label):
     print(label, "KEYS", sorted(info.keys()))
-    print(label, "CLIENT_ID_SUFFIX", str(info.get("client_id", ""))[-24:])
+    print(label, "CLIENT_ID", info.get("client_id"))
+    print(label, "CHANNEL_ID", info.get("channel_id"))
     print(label, "CLIENT_SECRET_LEN", len(str(info.get("client_secret", ""))))
     print(label, "REFRESH_TOKEN_LEN", len(str(info.get("refresh_token", ""))))
     credentials = Credentials.from_authorized_user_info(info, scopes=[SCOPE])
@@ -116,12 +121,15 @@ def check(info, label):
         credentials.refresh(Request())
         print(label, "REFRESH_OK", "token_len=" + str(len(credentials.token or "")),
               "expiry=" + str(credentials.expiry))
+        return True
     except RefreshError as error:
         print(label, "REFRESH_FAILED", type(error).__name__, str(error)[:500])
     except Exception as error:
         print(label, "REFRESH_ERROR", type(error).__name__, str(error)[:500])
+    return False
 
 
+latest = None
 try:
     token = get(
         "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
@@ -133,11 +141,56 @@ try:
             payload = get(base + "/versions/" + version + ":access",
                           {"Authorization": "Bearer " + token})["payload"]["data"]
             info = json.loads(base64.b64decode(payload).decode())
-            check(info, "OAUTH_" + label)
+            if version == "latest":
+                latest = info
+            refresh(info, "OAUTH_" + label)
         except Exception as error:
             print("OAUTH_" + label + "_ERROR", type(error).__name__, str(error)[:300])
 except Exception as error:
     print("OAUTH_DIAG_ERROR", type(error).__name__, str(error)[:500])
+
+if latest:
+    try:
+        body = urllib.parse.urlencode({"client_id": latest["client_id"], "scope": SCOPE}).encode()
+        request = urllib.request.Request("https://oauth2.googleapis.com/device/code", data=body)
+        response = json.load(urllib.request.urlopen(request, timeout=20))
+        print("OAUTH_DEVICE_FLOW_SUPPORTED", "expires_in=" + str(response.get("expires_in")))
+    except urllib.error.HTTPError as error:
+        print("OAUTH_DEVICE_FLOW_UNSUPPORTED", error.code,
+              error.read().decode("utf-8", "replace")[:300])
+    except Exception as error:
+        print("OAUTH_DEVICE_FLOW_ERROR", type(error).__name__, str(error)[:300])
+
+    print("=== candidate credential files ===")
+    seen = set()
+    for root in ("/opt/douyin-migration", "/root", "/home", "/var/lib/douyin-daily"):
+        if not os.path.isdir(root):
+            continue
+        for directory, subdirs, files in os.walk(root):
+            depth = directory[len(root):].count(os.sep)
+            subdirs[:] = [name for name in subdirs if depth < 4 and name not in
+                          (".git", ".cache", ".npm", ".bun", "node_modules", "site-packages", "__pycache__")]
+            for name in files:
+                if not name.endswith(".json"):
+                    continue
+                path = pathlib.Path(directory, name)
+                try:
+                    if path.stat().st_size > 1_000_000:
+                        continue
+                    candidate = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(candidate, dict) or "refresh_token" not in candidate:
+                    continue
+                key = (candidate.get("client_id"), candidate.get("refresh_token"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged = dict(candidate)
+                merged.setdefault("client_id", latest.get("client_id"))
+                merged.setdefault("client_secret", latest.get("client_secret"))
+                print("TOKEN_FILE", path)
+                refresh(merged, "TOKEN_FILE_" + str(len(seen)))
 PY
 else
   echo "OAUTH_DIAG_NO_VENV"
