@@ -34,9 +34,10 @@ chit-chat, or model switching.
 
 Every task runs with `runtimeMode: "full-access"`. The owner has granted standing
 approval, so do not use `approval-required` unless the owner explicitly asks for
-a review gate. MCP cannot answer permission prompts; if one still appears,
-report it once in plain language and continue. Do not ask the owner to approve
-routine work.
+a review gate. MCP cannot answer permission prompts. If a task still stops for
+approval, the T3 MCP token ceiling is wrong: report it as a configuration
+problem and never send the owner to T3 to approve routine work. Telegram is the
+sole point of contact.
 
 ## Models
 

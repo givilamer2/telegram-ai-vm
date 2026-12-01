@@ -45,7 +45,8 @@ heavy jobs on the free VM.
 - Preserve unrelated user changes. Force-push or delete only when the task
   explicitly calls for it.
 - T3 permission approvals cannot be answered through MCP. Full-access avoids
-  them; if one still appears, report it once in plain language and continue.
+  them; if one still appears, the MCP token ceiling is wrong. Report it as a
+  configuration problem and never send the owner to T3 to approve.
 - Telegram cannot open `t3-thread://` URLs. Never show thread IDs or links;
   use an https PR/CI link only when it is useful to the user.
 - If the task is trivial (under five minutes), answer inline instead of

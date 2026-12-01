@@ -228,8 +228,20 @@ if ! grep -qE '^[[:space:]]*127\.0\.0\.1[[:space:]]+llm\.hpc\.ntnu\.no([[:space:
   printf '\n# Telegram assistant: route NTNU through the T3 SSH tunnel\n127.0.0.1 llm.hpc.ntnu.no\n' >> /etc/hosts
 fi
 
-# Identity and the shared skills mount. Existing user edits are preserved.
-for file in IDENTITY.md SOUL.md USER.md TOOLS.md AGENTS.md MEMORY.md HEARTBEAT.md; do
+# Identity and the shared skills mount. Code-owned prompt files are refreshed on
+# every install so a deploy cannot leave the bot running stale instructions;
+# user and memory files are seeded once and then left alone. Keep a timestamped
+# backup whenever a refresh replaces a file the bot may have edited.
+IDENTITY_REFRESH="IDENTITY.md SOUL.md TOOLS.md AGENTS.md HEARTBEAT.md"
+IDENTITY_SEED="USER.md MEMORY.md"
+for file in $IDENTITY_REFRESH; do
+  target="$STATE/agents/assistant/workspace/$file"
+  if [ -e "$target" ] && ! cmp -s "$PREFIX/identity/$file" "$target"; then
+    cp -a "$target" "$target.bak.$(date +%s)"
+  fi
+  install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0600 "$PREFIX/identity/$file" "$target"
+done
+for file in $IDENTITY_SEED; do
   if [ ! -e "$STATE/agents/assistant/workspace/$file" ]; then
     install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0600 "$PREFIX/identity/$file" \
       "$STATE/agents/assistant/workspace/$file"

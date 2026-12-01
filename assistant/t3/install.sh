@@ -119,7 +119,8 @@ chmod 0600 "$T3_HOME/.ssh/authorized_keys"
 
 echo
 echo 'T3 side installed. Next:'
-echo '1. Issue a scoped MCP token:'
-echo '   t3 auth session issue --scope orchestration:read --scope orchestration:operate --ttl 90d --label telegram-assistant --token-only'
+echo '1. Mint a full-access MCP token as the T3 user:'
+echo "   python3 $SCRIPT_DIR/mint-mcp-token.py --output ~/.assistant/t3-mcp-token"
+echo '   (a plain `t3 auth session issue` token is capped at approval-required)'
 echo '2. Add it as T3_MCP_TOKEN in /etc/telegram-assistant/secrets.env on the bot VM.'
 echo '3. Rerun the bot installer with --cutover.'
