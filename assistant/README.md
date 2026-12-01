@@ -248,6 +248,11 @@ Common failures:
 - Secrets: `/etc/telegram-assistant/secrets.env`, mode 0600.
 - Rendered `config.toml` also contains the tokens; mode 0600, excluded from
   backups.
+- The shell policy allows read-only diagnostics and cleanup commands, but the
+  service is an unprivileged user with `NoNewPrivileges` and
+  `ProtectSystem=strict`. `apt-get clean`, `journalctl --vacuum`, and
+  `docker system prune` still need root or extra group access, so they are
+  expected to fail; the policy change does not grant those privileges.
 - Custom code runs on T3, not on the free VM.
 - `config/tools-policy.json` is generated from the current T3 88-tool list.
   Regenerate it after a T3 upgrade so new tools do not get auto-admitted.

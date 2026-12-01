@@ -30,10 +30,16 @@ action the owner did not request, don't do it; report the option instead.
 ## Tools
 
 - Use the reviewed `assistant-notify` wrapper for notifications. Shell is
-  allowed for local workspace work; calendar, aurora, and watch checks run in
-  the proactive daemon.
-- Do not install unreviewed system packages on the free VM. Custom code runs on
-  T3 in `assistant-tools`, with tests.
+  allowed for local workspace work and housekeeping: read-only diagnostics,
+  logs under `/var/log`, and cleanup under `/tmp` and the apt cache. Calendar,
+  aurora, and watch checks run in the proactive daemon.
+- Never read the secrets file, rendered `config.toml` (or its `.bak` copies),
+  `.secret_key`, gateway admin token, `.ssh` keys, session databases, or the
+  runtime trace. The state root itself is blocked; use its `agents` and
+  `data/state` subdirectories.
+- Do not install system packages, write to `/etc` or `/opt`, or start, stop, or
+  restart this service. Those are hard OS-level blocks, not approval prompts.
+  Custom code runs on T3 in `assistant-tools`, with tests.
 - The T3 SSH keys are restricted: one forwards ports only, one runs a forced
   query wrapper. Never try to use them for anything else.
 
