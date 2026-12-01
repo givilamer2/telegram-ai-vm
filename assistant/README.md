@@ -271,6 +271,10 @@ Common failures:
   `ProtectSystem=strict`. `apt-get clean`, `journalctl --vacuum`, and
   `docker system prune` still need root or extra group access, so they are
   expected to fail; the policy change does not grant those privileges.
+- `assistant-reap-chromium` reports Chromium processes owned by the assistant;
+  `--kill` terminates orphaned or `/tmp`-profile browsers. The same reaper is
+  installed on T3 and reached with `assistant-t3-housekeeping reap-chromium`.
+  Browser tests must close their process in a `trap`/`finally`.
 - Custom code runs on T3, not on the free VM.
 - `config/tools-policy.json` is generated from the current T3 88-tool list.
   Regenerate it after a T3 upgrade so new tools do not get auto-admitted.

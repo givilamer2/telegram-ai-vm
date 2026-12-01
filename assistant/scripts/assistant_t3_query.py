@@ -6,7 +6,8 @@ authorized_keys with:
 
     command="/usr/local/bin/assistant-t3-query",no-pty,no-port-forwarding,...
 
-It accepts only: threads, thread <uuid>, outbox, outbox-ack <file>, ping.
+It accepts only: threads, thread <uuid>, outbox, outbox-ack <file>,
+reap-chromium [--kill] [--all] [--json], ping.
 """
 
 from __future__ import annotations
@@ -31,6 +32,10 @@ OUTBOX_DIR = Path(os.environ.get("T3_OUTBOX_DIR", str(Path.home() / ".assistant/
 T3_BIN = os.environ.get("T3_BIN") or shutil.which("t3") or str(
     Path.home() / ".local/bin/t3"
 )
+REAPER_BIN = os.environ.get(
+    "T3_REAPER_BIN", "/usr/local/bin/assistant-reap-chromium"
+)
+REAPER_FLAGS = {"--kill", "--all", "--json"}
 
 
 def emit(payload) -> None:
@@ -165,6 +170,26 @@ def outbox_ack(name: str) -> None:
     emit({"ok": True, "name": name})
 
 
+def reap_chromium(args: list[str]) -> int:
+    if any(argument not in REAPER_FLAGS for argument in args):
+        fail("denied", 2)
+    try:
+        result = subprocess.run(
+            [REAPER_BIN, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        fail(f"chromium reaper failed: {error}")
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    return result.returncode
+
+
 def main() -> int:
     command = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
     try:
@@ -186,6 +211,8 @@ def main() -> int:
     if len(parts) == 2 and parts[0] == "outbox-ack":
         outbox_ack(parts[1])
         return 0
+    if parts and parts[0] == "reap-chromium":
+        return reap_chromium(parts[1:])
     fail("denied", 2)
     return 2
 

@@ -78,6 +78,35 @@ class T3QueryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.outbox / "sent" / "one.json").exists())
 
+    def test_reap_chromium(self):
+        fake_reaper = self.root / "reaper"
+        fake_reaper.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "print(json.dumps({'argv': sys.argv[1:]}))\n",
+            encoding="utf-8",
+        )
+        fake_reaper.chmod(0o755)
+        env = {
+            **os.environ,
+            "SSH_ORIGINAL_COMMAND": "reap-chromium --kill --json",
+            "T3_REAPER_BIN": str(fake_reaper),
+        }
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["argv"], ["--kill", "--json"])
+
+    def test_reap_chromium_rejects_extra_flags(self):
+        result = self.run_query("reap-chromium --force")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["error"], "denied")
+
     def test_denied(self):
         result = self.run_query("rm -rf /")
         self.assertEqual(result.returncode, 2)

@@ -166,6 +166,8 @@ forbidden_paths = [
 # docker actions still fail at the OS layer.
 allowed_commands = [
   "assistant-notify",
+  "assistant-reap-chromium",
+  "assistant-t3-housekeeping",
   "bash",
   "sh",
   "python",

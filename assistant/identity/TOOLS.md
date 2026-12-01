@@ -89,3 +89,9 @@ The state root itself is blocked, so do not try to read `config.toml`, its
 trace. Never install packages, write to `/etc` or `/opt`, or start/stop/restart
 this service; those remain OS-level denials even when the shell policy allows
 the command name.
+
+Stray browsers: `assistant-reap-chromium` reports orphaned or `/tmp`-profile
+Chromium owned by the assistant; add `--kill` to terminate it. For the T3 VM,
+run `assistant-t3-housekeeping reap-chromium` (add `--kill` when the report is
+safe). Any browser started for a test must be closed in a `trap` or `finally`
+before the test reports success.
