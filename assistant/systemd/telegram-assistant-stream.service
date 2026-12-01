@@ -1,0 +1,32 @@
+[Unit]
+Description=Pace streamed Telegram draft edits for the assistant
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/telegram-assistant/config.toml
+
+[Service]
+User=assistant
+Group=assistant
+WorkingDirectory=/var/lib/telegram-assistant
+Environment=HOME=/var/lib/telegram-assistant
+Environment=ASSISTANT_STATE_DIR=/var/lib/telegram-assistant/agents/assistant/workspace/state
+Environment=ASSISTANT_CONFIG_DIR=/var/lib/telegram-assistant
+Environment=ASSISTANT_SECRETS_FILE=/etc/telegram-assistant/secrets.env
+EnvironmentFile=-/etc/telegram-assistant/secrets.env
+ExecStart=/opt/telegram-assistant/venv/bin/python /opt/telegram-assistant/scripts/telegram_stream_proxy.py
+Restart=always
+RestartSec=2
+MemoryMax=64M
+CPUQuota=20%
+Nice=10
+IOSchedulingClass=idle
+OOMScoreAdjust=400
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/telegram-assistant
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

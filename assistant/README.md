@@ -10,6 +10,7 @@ to `true`.
 | Host | Process | Purpose |
 |---|---|---|
 | Free VM | `telegram-assistant.service` | ZeroClaw daemon, Telegram, memory, tools, MCP client |
+| Free VM | `telegram-assistant-stream.service` | Paces streamed Telegram draft edits (throttle, cap, 429 stop) |
 | Free VM | `telegram-assistant-reactions.service` | Keeps the acknowledgement reaction on inbound Telegram messages |
 | Free VM | `telegram-assistant-proactive.service` | T3 sentinel, calendar sync/alerts, aurora, watches |
 | Free VM | `telegram-assistant-tunnel.service` | SSH forwards `127.0.0.1:3773` (T3 MCP) and `127.0.0.1:8443` (NTNU LLM) |
@@ -175,6 +176,23 @@ The watcher reads the trace from
 from the existing `/etc/telegram-assistant/secrets.env`. Override the trace path
 with `ASSISTANT_RUNTIME_TRACE` in the service environment if the ZeroClaw data
 directory changes. No new secret or user-facing setting is required.
+
+## Streaming replies
+
+ZeroClaw's `stream_mode = "partial"` sends the first draft immediately and
+edits it as model text arrives. The rendered config routes Telegram Bot API
+calls through `telegram-assistant-stream.service`
+(`assistant/scripts/telegram_stream_proxy.py`) so a long reply cannot flood
+Telegram with edits. The filter allows one interim edit per chat every 1.5
+seconds, caps interim edits at 20 per message, and stops interim edits after a
+429. Final edits always pass unchanged, including ZeroClaw's HTML parse mode,
+so the last visible text is the complete reply; error paths replace the draft
+with ZeroClaw's error message instead of leaving it truncated.
+
+Settings live in `/etc/telegram-assistant/telegram-stream.json`, seeded from
+`config/telegram-stream.example.json` on first install and preserved on later
+upgrades. Set `"enabled": false` there and restart the stream service to
+forward every edit without pacing. The proxy binds to `127.0.0.1:8082` only.
 
 ## Models
 

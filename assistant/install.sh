@@ -88,6 +88,7 @@ stop_new() {
   systemctl stop telegram-assistant-health.timer telegram-assistant-backup.timer 2>/dev/null || true
   systemctl stop telegram-assistant-health.service telegram-assistant-backup.service 2>/dev/null || true
   systemctl stop telegram-assistant.service 2>/dev/null || true
+  systemctl stop telegram-assistant-stream.service 2>/dev/null || true
   systemctl stop telegram-assistant-reactions.service 2>/dev/null || true
   systemctl stop telegram-assistant-proactive.service 2>/dev/null || true
   systemctl stop telegram-assistant-tunnel.service 2>/dev/null || true
@@ -97,6 +98,7 @@ rollback() {
   log 'Rolling back to codex-telegram...'
   stop_new
   systemctl disable telegram-assistant.service 2>/dev/null || true
+  systemctl disable telegram-assistant-stream.service 2>/dev/null || true
   systemctl disable telegram-assistant-reactions.service 2>/dev/null || true
   systemctl disable telegram-assistant-proactive.service 2>/dev/null || true
   systemctl disable telegram-assistant-tunnel.service 2>/dev/null || true
@@ -265,6 +267,12 @@ if [ ! -f "$STATE/agents/assistant/workspace/state/watches.json" ]; then
 fi
 chown "$SERVICE_USER:$SERVICE_USER" "$STATE/agents/assistant/workspace/state/watches.json"
 chmod 0600 "$STATE/agents/assistant/workspace/state/watches.json"
+if [ ! -f "$CONF/telegram-stream.json" ]; then
+  install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0600 \
+    "$PREFIX/config/telegram-stream.example.json" "$CONF/telegram-stream.json"
+fi
+chown "$SERVICE_USER:$SERVICE_USER" "$CONF/telegram-stream.json"
+chmod 0600 "$CONF/telegram-stream.json"
 
 # Render config only when all required secrets are present.
 secret_present() {
@@ -302,7 +310,8 @@ else
   log "Edit $CONF/secrets.env, then rerun this installer."
 fi
 
-for unit in telegram-assistant.service telegram-assistant-tunnel.service \
+for unit in telegram-assistant.service telegram-assistant-stream.service \
+  telegram-assistant-tunnel.service \
   telegram-assistant-proactive.service telegram-assistant-reactions.service \
   telegram-assistant-health.service telegram-assistant-health.timer \
   telegram-assistant-backup.service telegram-assistant-backup.timer; do
@@ -373,8 +382,10 @@ if systemctl cat codex-telegram.service >/dev/null 2>&1 || \
   log 'Stopped and masked codex-telegram.service.'
 fi
 systemctl enable telegram-assistant-tunnel.service telegram-assistant-proactive.service \
-  telegram-assistant-reactions.service telegram-assistant.service \
-  telegram-assistant-health.timer telegram-assistant-backup.timer >/dev/null
+  telegram-assistant-stream.service telegram-assistant-reactions.service \
+  telegram-assistant.service telegram-assistant-health.timer \
+  telegram-assistant-backup.timer >/dev/null
+systemctl restart telegram-assistant-stream.service
 systemctl restart telegram-assistant-proactive.service
 systemctl restart telegram-assistant.service
 systemctl restart telegram-assistant-reactions.service
@@ -383,6 +394,7 @@ systemctl start telegram-assistant-health.timer telegram-assistant-backup.timer
 ready=false
 for _ in $(seq 1 60); do
   if systemctl is-active --quiet telegram-assistant.service &&
+    curl -fsS -m 3 http://127.0.0.1:8082/health >/dev/null 2>&1 &&
     curl -fsS -m 3 http://127.0.0.1:7788/health >/dev/null 2>&1; then
     ready=true
     break
