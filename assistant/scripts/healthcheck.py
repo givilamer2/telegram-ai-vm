@@ -58,6 +58,7 @@ def check() -> list[dict]:
     add("state_dir", STATE_DIR.is_dir() and os.access(STATE_DIR, os.W_OK), str(STATE_DIR))
     add("config", (CONFIG_DIR / "config.toml").is_file(), str(CONFIG_DIR / "config.toml"))
     add("zeroclaw", process_running(), "zeroclaw daemon")
+    add("stream_proxy", port_open("127.0.0.1", 8082), "127.0.0.1:8082")
     add("t3_mcp", port_open("127.0.0.1", 3773), "127.0.0.1:3773")
     add("ntnu_forward", port_open("127.0.0.1", 8443), "127.0.0.1:8443")
     add("disk", shutil.disk_usage("/").free > 512 * 1024 * 1024, ">512 MB free")

@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "min_interval_seconds": 1.5,
+  "max_edits": 20,
+  "final_retry_attempts": 3,
+  "final_retry_limit_seconds": 30
+}

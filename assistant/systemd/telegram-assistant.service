@@ -1,7 +1,7 @@
 [Unit]
 Description=ZeroClaw Telegram assistant
-After=network-online.target telegram-assistant-tunnel.service
-Wants=network-online.target telegram-assistant-tunnel.service
+After=network-online.target telegram-assistant-tunnel.service telegram-assistant-stream.service
+Wants=network-online.target telegram-assistant-tunnel.service telegram-assistant-stream.service
 ConditionPathExists=/var/lib/telegram-assistant/config.toml
 
 [Service]

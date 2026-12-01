@@ -55,10 +55,13 @@ search_mode = "bm25"
 [channels.telegram.home]
 enabled = true
 bot_token = __TELEGRAM_BOT_TOKEN__
+# Route Bot API calls through the local streaming filter. It sends the first
+# draft immediately, then paces in-place edits (1.5 s, 20-edit cap, 429 stop).
+api_base_url = "http://127.0.0.1:8082"
 approval_timeout_secs = 300
 # Show the draft as tokens arrive instead of waiting for the whole turn.
 stream_mode = "partial"
-# Telegram edit interval; 1000ms (the default) looks like chunks popping in.
+# Local frame gate; the filter above applies the stricter Telegram throttle.
 draft_update_interval_ms = 300
 # ZeroClaw 0.9.0 clears its acknowledgement reaction when a turn finishes and
 # has no setting to retain it. telegram-assistant-reactions.service applies the
