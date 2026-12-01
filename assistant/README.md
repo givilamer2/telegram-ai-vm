@@ -202,6 +202,13 @@ Default: NTNU `deepseek-ai/DeepSeek-V4.1-Flash-1017`, reached through
 Fallbacks: `zai-org/GLM-5.3-Flash`, `moonshotai/Kimi-K2.6`,
 `Inferact/GLM-5.3-NVFP4`. Vision routes to `zai-org/GLM-5.3-Flash`.
 
+Both provider entries set `kind = "openai-compatible"`. ZeroClaw 0.9.0's
+strict `openai` adapter serializes a tool result without a top-level
+`tool_call_id` when the runtime loses the call id, and LiteLLM rejects the
+whole request with `missing field tool_call_id`. The compatible adapter
+borrows the preceding assistant call id instead, so one malformed tool
+result cannot poison the rest of the session.
+
 Telegram model switches:
 
 ```text
@@ -256,6 +263,11 @@ Common failures:
   `codex-telegram.service` before cutover.
 - **Free VM OOM**: check `systemd-analyze` / `journalctl -k`; the bot is capped
   at 300 MB, the proactive daemon at 120 MB, the tunnel at 32 MB.
+- **`missing field tool_call_id` 400**: the live process accumulated a
+  tool-result message with no call id, so every later turn replays the invalid
+  request. Restart `telegram-assistant.service` to clear the in-memory history;
+  the SQLite transcript itself is valid. The rendered config uses
+  `kind = "openai-compatible"` so the adapter repairs the next occurrence.
 
 ## Security
 
