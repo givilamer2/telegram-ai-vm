@@ -158,11 +158,15 @@ install -o root -g root -m 0755 "$PREFIX/scripts/reap_chromium.py" /usr/local/bi
 cat > /usr/local/bin/assistant-t3-housekeeping <<EOF
 #!/bin/sh
 set -eu
+case "\${1:-}" in
+  reap-chromium) ;;
+  *) echo "usage: assistant-t3-housekeeping reap-chromium [--kill] [--all] [--json]" >&2; exit 2 ;;
+esac
 exec ssh -i "$STATE/.ssh/t3_query" \\
   -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 \\
   -o StrictHostKeyChecking=yes \\
   -o UserKnownHostsFile="$STATE/.ssh/known_hosts" \\
-  "$T3_USER@$T3_HOST" reap-chromium "\$@"
+  "$T3_USER@$T3_HOST" "\$@"
 EOF
 chmod 0755 /usr/local/bin/assistant-t3-housekeeping
 chown root:root /usr/local/bin/assistant-t3-housekeeping
