@@ -26,6 +26,7 @@ class SentinelTests(unittest.TestCase):
                 "title": "Build the thing",
                 "link": "https://t3/thread/1",
                 "status": "completed",
+                "latestRunId": "run-1",
                 "updatedAt": "2026-01-01T10:00:00Z",
                 "blockedOnThreadWait": False,
             }
@@ -76,8 +77,28 @@ class SentinelTests(unittest.TestCase):
         )
         self.assertEqual(stats["notified"], 1)
         self.assertIn("Done", self.sent[-1][0])
-        self.assertNotIn("All done and tested", self.sent[-1][0])
+        self.assertIn("All done and tested", self.sent[-1][0])
         self.assertEqual(self.sent[-1][1]["priority"], "normal")
+
+    def test_metadata_update_does_not_renotify_completed_run(self):
+        stats = t3_sentinel.run_once(
+            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+        )
+        self.assertEqual(stats["notified"], 1)
+
+        # Opening or editing the thread changes updatedAt, not the run: no spam.
+        self.threads[0]["updatedAt"] = "2026-01-01T11:00:00Z"
+        stats = t3_sentinel.run_once(
+            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+        )
+        self.assertEqual(stats["notified"], 0)
+
+        # A genuinely new run is a new completion and should notify once.
+        self.threads[0]["latestRunId"] = "run-2"
+        stats = t3_sentinel.run_once(
+            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+        )
+        self.assertEqual(stats["notified"], 1)
 
     def test_outbox_is_acked_after_send(self):
         self.outbox = [

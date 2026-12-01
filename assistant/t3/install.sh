@@ -11,7 +11,7 @@ if [ -z "${T3_HOME:-}" ] || [ ! -d "$T3_HOME" ]; then
 fi
 QUERY_SCRIPT=${QUERY_SCRIPT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)/assistant_t3_query.py}
 PROJECTS_JSON=${PROJECTS_JSON:-/etc/telegram-assistant/t3-projects.json}
-PROJECTS=${T3_PROJECTS:-"$T3_HOME/telegram-ai-vm"}
+PROJECTS=${T3_PROJECTS:-"$T3_HOME/telegram-ai-vm $T3_HOME/ntnu-campus-ai-studio $T3_HOME/.t3/scratch"}
 SKILLS_DIR=${SKILLS_DIR:-}
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 if [ -z "$SKILLS_DIR" ] && [ -d "$SCRIPT_DIR/../skills" ]; then

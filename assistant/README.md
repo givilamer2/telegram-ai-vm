@@ -60,11 +60,15 @@ It prints the two public keys. On the T3 VM, run:
 sudo bash assistant/t3/install.sh \
   --tunnel-pub /path/to/t3_tunnel.pub \
   --query-pub /path/to/t3_query.pub \
-  --projects "/home/givilamer2/telegram-ai-vm"
+  --projects "/home/givilamer2/telegram-ai-vm /home/givilamer2/ntnu-campus-ai-studio /home/givilamer2/.t3/scratch"
 ```
 
 That installs the forced-command wrapper, creates the outbox, and adds
 `authorized_keys` entries with `permitopen` / `command=` restrictions.
+
+`t3-projects.json` must list every project the bot launches tasks in, plus
+`~/.t3/scratch` for no-project tasks. The sentinel only polls those paths, so a
+missing entry means the bot never gets that task's completion notice.
 
 Issue the full-access MCP token on T3, as the T3 user:
 
