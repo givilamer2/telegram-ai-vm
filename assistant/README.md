@@ -10,6 +10,7 @@ to `true`.
 | Host | Process | Purpose |
 |---|---|---|
 | Free VM | `telegram-assistant.service` | ZeroClaw daemon, Telegram, memory, tools, MCP client |
+| Free VM | `telegram-assistant-reactions.service` | Keeps the acknowledgement reaction on inbound Telegram messages |
 | Free VM | `telegram-assistant-proactive.service` | T3 sentinel, calendar sync/alerts, aurora, watches |
 | Free VM | `telegram-assistant-tunnel.service` | SSH forwards `127.0.0.1:3773` (T3 MCP) and `127.0.0.1:8443` (NTNU LLM) |
 | Free VM | health/backup timers | 5-minute health check, nightly state backup |
@@ -144,7 +145,7 @@ to `codex-telegram.service.disabled`.
 
 The `assistant-build` job runs on every PR and main push:
 
-- Python unit tests (28 tests)
+- Python unit tests
 - shared-skill validation
 - shell/Python syntax and ShellCheck
 - pinned ZeroClaw download + SHA-256 check
@@ -157,6 +158,23 @@ when `ASSISTANT_DEPLOY=true`.
 
 Set `ASSISTANT_DEPLOY=true` only after the keys and secrets above are in place.
 The deploy rolls back to `codex-telegram` if the new service is unhealthy.
+
+## Telegram reactions
+
+ZeroClaw 0.9.0 adds one of its fixed acknowledgement emoji (⚡️ 👌 👀 🔥 👍) to
+an incoming Telegram message, then clears it when the turn finishes. The pinned
+config schema exposes only `ack_reactions` (on/off); there is no retention or
+emoji setting. To keep the reaction, the rendered config sets
+`ack_reactions = false`, and `telegram-assistant-reactions.service` tails
+ZeroClaw's structured runtime trace and calls the Bot API `setMessageReaction`
+with the same emoji pool. Nothing clears it after the reply, so the reaction
+stays on the user's message.
+
+The watcher reads the trace from
+`/var/lib/telegram-assistant/data/state/runtime-trace.jsonl` and the bot token
+from the existing `/etc/telegram-assistant/secrets.env`. Override the trace path
+with `ASSISTANT_RUNTIME_TRACE` in the service environment if the ZeroClaw data
+directory changes. No new secret or user-facing setting is required.
 
 ## Models
 
@@ -199,8 +217,8 @@ Rules:
 ## Troubleshooting
 
 ```bash
-systemctl status telegram-assistant telegram-assistant-tunnel \
-  telegram-assistant-proactive
+systemctl status telegram-assistant telegram-assistant-reactions \
+  telegram-assistant-tunnel telegram-assistant-proactive
 journalctl -u telegram-assistant -n 100 --no-pager
 /opt/telegram-assistant/venv/bin/python \
   /opt/telegram-assistant/scripts/healthcheck.py

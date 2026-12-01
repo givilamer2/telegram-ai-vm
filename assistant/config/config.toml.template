@@ -60,7 +60,10 @@ approval_timeout_secs = 300
 stream_mode = "partial"
 # Telegram edit interval; 1000ms (the default) looks like chunks popping in.
 draft_update_interval_ms = 300
-ack_reactions = true
+# ZeroClaw 0.9.0 clears its acknowledgement reaction when a turn finishes and
+# has no setting to retain it. telegram-assistant-reactions.service applies the
+# same emoji pool through the Bot API instead, and never clears it.
+ack_reactions = false
 
 [peer_groups.telegram_home]
 channel = "telegram.home"
