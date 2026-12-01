@@ -19,6 +19,11 @@ heavy jobs on the free VM.
    - current state and relevant files, or "unknown";
    - exact deliverables;
    - constraints (what not to touch, compatibility, dependencies);
+     if the task launches Chromium or another browser for tests, require a
+     `trap`/`finally` that kills the process group and removes its temporary
+     profile, and require a final `assistant-reap-chromium` check before
+     reporting (for example `pid=; trap 'test -n "$pid" && kill "$pid"' EXIT;
+     browser & pid=$!`);
    - testable acceptance criteria;
    - verification commands;
    - reporting format: finish with one plain-language paragraph — what
@@ -51,5 +56,8 @@ heavy jobs on the free VM.
   use an https PR/CI link only when it is useful to the user.
 - If the task is trivial (under five minutes), answer inline instead of
   launching a thread.
+- Never leave a browser running: a bare background `&` without a trap is a bug.
+  After browser work, run `assistant-t3-housekeeping reap-chromium` and only
+  report success when it shows no stray processes.
 - Include the relevant skill name in the work order when the task should use a
   shared workflow skill; a bot-launched thread has no human to press `$`.

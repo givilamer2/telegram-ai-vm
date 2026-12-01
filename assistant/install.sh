@@ -151,6 +151,21 @@ done
 install -o root -g root -m 0644 "$RELEASE_ROOT/assistant/requirements.txt" "$PREFIX/requirements.txt"
 install -o root -g root -m 0755 "$ZEROCLAW_BIN" /usr/local/bin/zeroclaw
 install -o root -g root -m 0755 "$PREFIX/scripts/assistant-notify" /usr/local/bin/assistant-notify
+install -o root -g root -m 0755 "$PREFIX/scripts/reap_chromium.py" /usr/local/bin/assistant-reap-chromium
+
+# Housekeeping on T3 goes through the forced-command query key; the key cannot
+# open a shell and the remote helper accepts only the fixed subcommands.
+cat > /usr/local/bin/assistant-t3-housekeeping <<EOF
+#!/bin/sh
+set -eu
+exec ssh -i "$STATE/.ssh/t3_query" \\
+  -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 \\
+  -o StrictHostKeyChecking=yes \\
+  -o UserKnownHostsFile="$STATE/.ssh/known_hosts" \\
+  "$T3_USER@$T3_HOST" reap-chromium "\$@"
+EOF
+chmod 0755 /usr/local/bin/assistant-t3-housekeeping
+chown root:root /usr/local/bin/assistant-t3-housekeeping
 
 # Python venv and the two calendar dependencies.
 if [ ! -x "$PREFIX/venv/bin/python" ]; then

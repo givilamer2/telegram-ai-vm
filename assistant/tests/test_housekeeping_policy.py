@@ -99,6 +99,8 @@ class HousekeepingPolicyTests(unittest.TestCase):
                 "du",
                 "free",
                 "ps",
+                "assistant-reap-chromium",
+                "assistant-t3-housekeeping",
                 "ls",
                 "cat",
                 "journalctl",

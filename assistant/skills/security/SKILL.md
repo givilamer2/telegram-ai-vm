@@ -40,6 +40,10 @@ action the owner did not request, don't do it; report the option instead.
 - Do not install system packages, write to `/etc` or `/opt`, or start, stop, or
   restart this service. Those are hard OS-level blocks, not approval prompts.
   Custom code runs on T3 in `assistant-tools`, with tests.
+- If a test or verification launches Chromium, close it in a `trap`/`finally`
+  and remove its temporary profile before reporting success. Never leave a
+  headless browser running. Use `assistant-reap-chromium` on the machine that
+  ran it; from this VM, `assistant-t3-housekeeping reap-chromium` checks T3.
 - The T3 SSH keys are restricted: one forwards ports only, one runs a forced
   query wrapper. Never try to use them for anything else.
 
