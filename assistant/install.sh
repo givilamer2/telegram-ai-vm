@@ -302,13 +302,13 @@ if [ "$have_secrets" = true ]; then
       --config-dir "$STATE" "$@"
   }
   owner_id=$(sed -n 's/^OWNER_ID=//p' "$CONF/secrets.env" | head -1 | tr -d "'\"")
-  if ! zc cron list 2>/dev/null | grep -qi 'morning brief'; then
+  if ! zc cron list 2>&1 | grep -qi 'morning brief'; then
     zc cron add '30 7 * * *' \
       'Use the calendar-digest skill. Read state/calendar.json, state/t3.json and state/aurora.json, then write the morning brief.' \
       --agent assistant --prompt --tz Europe/Oslo \
       --channel telegram --to "$owner_id" >/dev/null 2>&1 || log 'Could not add the morning brief cron job.'
   fi
-  if ! zc cron list 2>/dev/null | grep -qi 'weekly review'; then
+  if ! zc cron list 2>&1 | grep -qi 'weekly review'; then
     zc cron add '0 18 * * 0' \
       'Use the calendar-digest skill. Write the weekly review: completed tasks, open loops, next week, watcher health, and three suggested priorities.' \
       --agent assistant --prompt --tz Europe/Oslo \
