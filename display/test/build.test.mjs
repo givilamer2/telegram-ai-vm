@@ -30,12 +30,12 @@ test('build injects the live themes and enabled-only navigation', async () => {
     assert.match(html, /const startTheme = start === 'neural-live' \? 'neural' : start;/);
     assert.match(html, /show\(THEMES\[startTheme\] \? startTheme : 'live'\);/);
 
-    assert.match(html, /lastTap/);
-    assert.match(html, /doubleTapBlocked/);
-    assert.match(html, /touches.length !== 1/);
-    assert.match(html, /DOUBLE-TAP/);
+    assert.match(html, /agent-series-next/);
+    assert.match(html, /data-series-next/);
+    assert.match(html, /NEXT TO CHANGE PAGES/);
+    assert.doesNotMatch(html, /doubleTapBlocked|lastTap/);
     assert.match(html, /AGENT DISPLAY/);
-    assert.match(html, /DOUBLE-TAP LEFT \/ RIGHT TO SWITCH/);
+
     assert.match(html, /NEURAL · Live Neural Ring/);
     assert.match(html, /LIVE T3 ADAPTER/);
     assert.match(html, /camPointers/);
@@ -48,6 +48,13 @@ test('build injects the live themes and enabled-only navigation', async () => {
     assert.match(html, /hqlZoomIn/);
     assert.match(html, /pinchDist/);
     assert.match(html, /DRG\.zoom = clamp\(DRG\.zoom \* Math\.exp\(e\.deltaY \* 0\.0012\), 0\.20, 1\.8\)/);
+    assert.match(html, /disableVerticalSwipes/);
+    assert.match(html, /host\.__panBy/);
+    assert.match(html, /TWO-FINGER ZOOM \/ ROTATE/);
+    assert.match(html, /hq-worker/);
+    assert.match(html, /host\.__rotateBy/);
+    assert.match(html, /ONE-FINGER PAN/);
+    assert.match(html, /hqlWorker/);
     assert.match(html, /LIVE FEED/);
     assert.match(html, /\.tcard\[data-theme-id="ops"\]/);
     assert.match(html, /13 · Next/);

@@ -20,11 +20,8 @@ the picker and navigation rotation.
 
 ## Mobile navigation
 
-- **Quick double-tap left/right** to move to the previous/next page. Left half
-  goes back, right half goes forward. One-finger gestures stay with the theme,
-  so the NEURAL ring can orbit normally. Buttons, links, form controls, an open
-  theme picker, and an open thread drawer are excluded.
-- On desktop, press **T** or use the layer/theme button.
+- Use the **NEXT** button at the top right to move to the next page.
+- On desktop, press **T** or use the NEXT button.
 - The four enabled pages are mobile-first; the other upstream 1920-wide demos
   are hidden for now.
 
@@ -60,8 +57,8 @@ change T3 settings.
 The original upstream **NEURAL RING** (WebGL / three.js) is kept and patched
 rather than replaced. Its simulated task engine is disabled; a read-only
 adapter feeds it `GET /api/snapshot` every 6 seconds. One-finger drag orbits,
-pinch or the `+`/`−` buttons zoom, the mouse wheel zooms on desktop, and
-double-tap left/right switches pages. All labels and statuses are English.
+pinch or the `+`/`−` buttons zoom, the mouse wheel zooms on desktop, and the
+NEXT button switches pages. All labels and statuses are English.
 
 ## What HQ shows
 
@@ -72,7 +69,8 @@ double-tap left/right switches pages. All labels and statuses are English.
 | Project chips | `t3_project_list`, with real thread and active counts |
 | NOW line | The highest-priority real running or waiting T3 thread |
 | Data refresh | `GET /api/snapshot` every ~6 seconds |
-| Controls | Drag to orbit, pinch or the `+` / `−` buttons to zoom, double-tap to change pages |
+| Controls | One-finger drag to pan, two-finger pinch to zoom and twist to rotate, `+` / `−` to zoom, NEXT to change pages |
+| Worker tap | Opens the HQ staff info card; it does not move the camera. The office staff are scene characters, not T3 threads. |
 
 HQ keeps the original office scene and hides the demo HUD, labels, task modals,
 and sample numbers. A compact English overlay supplies the live T3 data. The
