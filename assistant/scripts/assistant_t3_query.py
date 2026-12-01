@@ -21,7 +21,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
+UUID_RE = re.compile(r"^(?:mcp:)?[0-9a-fA-F-]{36}$")
 OUTBOX_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
 RECENT_HOURS = int(os.environ.get("T3_RECENT_HOURS", "72"))
 PROJECTS_FILE = Path(

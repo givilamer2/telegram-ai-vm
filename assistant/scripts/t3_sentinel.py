@@ -153,10 +153,10 @@ def format_thread(thread: dict, detail: str, pending: int) -> str:
     else:
         headline = "Update"
     lines = [f"**{headline}** — **{title}**"]
-    # A completed task's raw report is usually implementation detail. Keep the
-    # completion notice short; only show detail when the user must act.
-    if detail and status != "completed":
-        lines.append(clean_detail(detail))
+    # Completed tasks need the short result, not just "Done": the outcome is
+    # often a URL or a decision the owner must see. Keep it to a few lines.
+    if detail:
+        lines.append(clean_detail(detail, 300 if status == "completed" else 600))
     # Telegram cannot open the t3-thread:// custom scheme. Only real web links
     # are safe to expose, and only when they help the user act.
     if link.startswith(("http://", "https://")):
@@ -165,10 +165,13 @@ def format_thread(thread: dict, detail: str, pending: int) -> str:
 
 
 def key_for(thread: dict, pending: int) -> str:
+    # latestRunId only changes when a new run starts. updatedAt also changes on
+    # metadata edits/opens, which used to re-queue the same "Done" message.
+    run_key = thread.get("latestRunId") or thread.get("updatedAt") or ""
     return "|".join(
         [
             str(thread.get("status") or ""),
-            str(thread.get("updatedAt") or ""),
+            str(run_key),
             "1" if thread.get("blockedOnThreadWait") else "0",
             str(pending),
         ]
@@ -233,7 +236,7 @@ def run_once(
         )
         priority = "urgent" if (blocked or pending > 0 or status in URGENT_STATUSES) else "normal"
         if should_notify:
-            detail = "" if status == "completed" else thread_summary(thread_id, query_fn)
+            detail = thread_summary(thread_id, query_fn)
             text = format_thread(thread, detail, pending)
             if dry_run:
                 print(f"[dry-run sentinel:{priority}] {text}")
