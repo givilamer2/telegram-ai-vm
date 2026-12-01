@@ -9,16 +9,9 @@ The bridge keeps its Telegram bot, pairing, queue, schedules, and UI while using
 
 ## T3 live board / Telegram Mini App
 
-[`display/`](display/README.md) runs the
-[agent-display](https://github.com/cyberdaddyleo/agent-display) shell with a new
-LIVE theme backed by real T3 MCP data. It shows every linked T3 environment,
-project, thread, running/waiting state, pending approvals, and PR counts, plus a
-SYS page with live CPU, memory, disk, network, process, and service telemetry,
-a patched NEURAL ring of the real T3 projects and threads, and a live T3 overlay on the original 3D HQ office scene.
-It can be exposed as a token-gated Telegram Mini App through a Cloudflare tunnel.
-It is read-only and runs on the T3 VM; see the display README for setup,
-security, and the current limitation that only environments linked *into* this
-machine are included.
+The T3 tactical board (agent-display LIVE/SYS/NEURAL/HQ themes) now lives in the
+[`t3code_setup`](https://github.com/givilamer2/t3code_setup) project under
+[`display/`](https://github.com/givilamer2/t3code_setup/tree/main/display).
 
 ## Chat, projects, sessions, and branches
 
