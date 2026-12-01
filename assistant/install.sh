@@ -322,6 +322,14 @@ if [ "$have_secrets" = true ]; then
   chown "$SERVICE_USER:$SERVICE_USER" "$STATE/config.toml"
   chmod 0600 "$STATE/config.toml"
 
+  # A root-run `channel doctor` used to leave runtime-trace.jsonl owned by
+  # root. The service user then could not append to it, so tracing stopped and
+  # telegram-assistant-reactions crash-looped on the unreadable file.
+  if [ -d "$STATE/data/state" ]; then
+    find "$STATE/data/state" -maxdepth 1 -type f \
+      -exec chown "$SERVICE_USER:$SERVICE_USER" {} + 2>/dev/null || true
+  fi
+
   # The scheduled digest jobs were removed with quiet hours. The
   # calendar-digest skill remains available on demand.
 else
@@ -427,7 +435,13 @@ if [ "$ready" != true ]; then
   exit 1
 fi
 
-if ! timeout 30 /usr/local/bin/zeroclaw --config-dir "$STATE" channel doctor >/dev/null 2>&1; then
+# Run the doctor as the service user: ZeroClaw opens the runtime trace while
+# it loads the config, and running it as root would create a root-owned file
+# that the service and the reactions watcher cannot read on the next start.
+if ! timeout 30 runuser --user "$SERVICE_USER" -- env HOME="$STATE" \
+  ASSISTANT_CONFIG_DIR="$STATE" \
+  ASSISTANT_STATE_DIR="$STATE/agents/assistant/workspace/state" \
+  /usr/local/bin/zeroclaw --config-dir "$STATE" channel doctor >/dev/null 2>&1; then
   echo 'Telegram channel doctor failed.' >&2
   rollback
   exit 1
