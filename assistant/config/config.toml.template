@@ -4,6 +4,10 @@ schema_version = 4
 
 # --- NTNU is the default brain -------------------------------------------------
 [providers.models.openai.ntnu]
+# Use the OpenAI-compatible adapter, not the strict OpenAI one. It repairs a
+# tool result whose call id was lost instead of emitting a null id that the
+# provider rejects with "missing field tool_call_id".
+kind = "openai-compatible"
 api_key = __NTNU_API_KEY__
 uri = "https://llm.hpc.ntnu.no:8443/v1"
 model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
@@ -18,6 +22,7 @@ max_tokens = 8192
 
 # Vision routes to GLM; DeepSeek stays the text default.
 [providers.models.openai.ntnu_vision]
+kind = "openai-compatible"
 api_key = __NTNU_API_KEY__
 uri = "https://llm.hpc.ntnu.no:8443/v1"
 model = "zai-org/GLM-5.3-Flash"
