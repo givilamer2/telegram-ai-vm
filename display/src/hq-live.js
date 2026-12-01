@@ -70,6 +70,21 @@
     background:rgba(14,10,7,.78);border:1px solid rgba(255,207,112,.34);cursor:pointer;backdrop-filter:blur(8px);padding:0}
   #hqLive .hql-zoombar button:hover{border-color:#ffcf70;background:rgba(30,21,13,.9)}
   #hqLive .hql-zoombar button:active{transform:scale(.96)}
+  #hqLive .hql-worker{position:absolute;left:max(18px,env(safe-area-inset-left,0px));top:50%;transform:translateY(-50%);width:300px;max-width:calc(100vw - 36px);z-index:50;
+    padding:15px 16px 14px;background:rgba(14,10,7,.94);border:1px solid rgba(255,207,112,.34);box-shadow:0 18px 50px rgba(0,0,0,.55);backdrop-filter:blur(14px);pointer-events:auto}
+  #hqLive .hql-worker[hidden]{display:none!important}
+  #hqLive .hql-w-x{position:absolute;right:8px;top:8px;appearance:none;background:transparent;border:0;color:#9b8d7a;font:400 18px/1 monospace;cursor:pointer;padding:5px;pointer-events:auto}
+  #hqLive .hql-w-x:hover{color:#fff7e9}
+  #hqLive .hql-w-kicker{font-size:8px;letter-spacing:.18em;color:#ffcf70;padding-right:20px}
+  #hqLive .hql-w-name{margin-top:7px;font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-weight:700;font-size:22px;line-height:1.15;color:#fff7e9;padding-right:18px}
+  #hqLive .hql-w-role{margin-top:4px;font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-size:10px;line-height:1.4;color:#b9ad9c}
+  #hqLive .hql-w-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px 12px;margin-top:13px}
+  #hqLive .hql-w-grid div{min-width:0;border-top:1px solid rgba(255,226,186,.14);padding-top:6px}
+  #hqLive .hql-w-grid span,#hqLive .hql-w-now span{display:block;font-size:8px;letter-spacing:.13em;color:#7d7163;margin-bottom:3px}
+  #hqLive .hql-w-grid b{display:block;font-size:10px;font-weight:600;color:#e8ddcc;line-height:1.25;overflow:hidden;text-overflow:ellipsis}
+  #hqLive .hql-w-now{margin-top:11px;border-top:1px solid rgba(255,226,186,.14);padding-top:7px}
+  #hqLive .hql-w-now b{display:block;font-size:11px;font-weight:500;color:#e8ddcc;line-height:1.35;overflow:hidden;text-overflow:ellipsis}
+  #hqLive .hql-w-sk{margin-top:9px;font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-size:9px;line-height:1.45;color:#8f8374;overflow:hidden;text-overflow:ellipsis}
   #hqLive .hql-bottom{position:absolute;left:0;right:0;bottom:0;padding:58px max(18px,env(safe-area-inset-left,0px)) max(18px,env(safe-area-inset-bottom,0px));
     background:linear-gradient(0deg,rgba(8,6,4,.96) 0%,rgba(8,6,4,.82) 44%,rgba(8,6,4,.32) 76%,transparent 100%)}
   #hqLive .hql-now{display:flex;align-items:baseline;gap:10px;min-width:0;margin-bottom:12px;white-space:nowrap}
@@ -102,6 +117,11 @@
     #hqLive .hql-btn{padding:8px;font-size:8px}
     #hqLive .hql-zoombar{right:16px;top:45%;gap:5px}
     #hqLive .hql-zoombar button{width:36px;height:36px;font-size:19px}
+    #hqLive .hql-worker{left:16px;right:16px;top:auto;bottom:calc(205px + env(safe-area-inset-bottom,0px));width:auto;max-width:none;transform:none;padding:13px 14px}
+    #hqLive .hql-w-name{font-size:19px}
+    #hqLive .hql-w-grid{gap:7px 10px;margin-top:10px}
+    #hqLive .hql-w-now{margin-top:8px}
+
     #hqLive .hql-bottom{padding:44px 16px max(14px,env(safe-area-inset-bottom,0px))}
     #hqLive .hql-now{margin-bottom:10px}
     #hqLive .hql-now span{font-size:11px}
@@ -133,6 +153,20 @@
       <button type="button" id="hqlZoomIn" aria-label="Zoom in" title="Zoom in">+</button>
       <button type="button" id="hqlZoomOut" aria-label="Zoom out" title="Zoom out">−</button>
     </div>
+    <div class="hql-worker" id="hqlWorker" hidden>
+      <button class="hql-w-x" type="button" id="hqlWClose" aria-label="Close worker info">×</button>
+      <div class="hql-w-kicker">HQ STAFF · OFFICE SCENE</div>
+      <div class="hql-w-name" id="hqlWName">—</div>
+      <div class="hql-w-role" id="hqlWRole">—</div>
+      <div class="hql-w-grid">
+        <div><span>DEPARTMENT</span><b id="hqlWDept">—</b></div>
+        <div><span>STATUS</span><b id="hqlWState">—</b></div>
+        <div><span>TYPE</span><b id="hqlWType">—</b></div>
+        <div><span>ROLE</span><b id="hqlWHead">—</b></div>
+      </div>
+      <div class="hql-w-now"><span>CURRENT</span><b id="hqlWNow">—</b></div>
+      <div class="hql-w-sk" id="hqlWSkills"></div>
+    </div>
     <div class="hql-bottom">
       <div class="hql-now"><b id="hqlNowStatus">LIVE</b><u>NOW</u><span id="hqlNow">Connecting to T3…</span></div>
       <div class="hql-stats">
@@ -143,9 +177,25 @@
       </div>
       <div class="hql-ph"><span>PROJECTS</span><b id="hqlProjCount">—</b></div>
       <div class="hql-projects" id="hqlProjects"></div>
-      <div class="hql-hint">DRAG TO ORBIT · PINCH / WHEEL TO ZOOM</div>
+      <div class="hql-hint">ONE-FINGER PAN · TWO-FINGER ZOOM / ROTATE · WHEEL ZOOM</div>
     </div>
   </div>`;
+
+  function showWorker(sr, d) {
+    if (!sr || !d) return;
+    const card = sr.getElementById('hqlWorker');
+    if (!card) return;
+    const set = (id, v) => { const el = sr.getElementById(id); if (el) el.textContent = v || '—'; };
+    set('hqlWName', d.name);
+    set('hqlWRole', d.role);
+    set('hqlWDept', d.dept);
+    set('hqlWState', d.status);
+    set('hqlWType', d.chief ? 'CHIEF' : d.ai ? 'AI AGENT' : 'HUMAN');
+    set('hqlWHead', d.head ? 'DEPARTMENT HEAD' : 'TEAM MEMBER');
+    set('hqlWNow', d.current);
+    set('hqlWSkills', d.skills ? 'SKILLS · ' + d.skills : '');
+    card.hidden = false;
+  }
 
   function install(sr) {
     const old = sr.getElementById('hqLive');
@@ -160,12 +210,15 @@
     wrap.innerHTML = HTML.trim();
     sr.appendChild(wrap.firstElementChild);
     const gl = sr.getElementById('gl');
-    if (gl) gl.setAttribute('aria-label', 'T3 operations office. Drag to orbit, pinch or scroll to zoom. Double-tap left or right to switch pages.');
+    if (gl) gl.setAttribute('aria-label', 'T3 operations office. Drag with one finger to pan, pinch and twist with two fingers to zoom and rotate, or scroll to zoom. Use the NEXT button to switch pages.');
     const btn = sr.getElementById('hqlThemes');
     btn.addEventListener('click', () => {
       const pick = sr.querySelector('[data-series-pick]');
       if (pick) pick.click();
     });
+
+    const close = sr.getElementById('hqlWClose');
+    if (close) close.addEventListener('click', () => { const card = sr.getElementById('hqlWorker'); if (card) card.hidden = true; });
 
     const glc = sr.getElementById('gl');
     const zoomBy = delta => {
@@ -175,44 +228,98 @@
     sr.getElementById('hqlZoomIn').addEventListener('click', () => zoomBy(-500));
     sr.getElementById('hqlZoomOut').addEventListener('click', () => zoomBy(500));
 
-    // Two-finger pinch on the office canvas. The canvas's own pointer drag is
-    // suppressed while pinching so the camera only zooms, not spins.
+    // One-finger drag pans the office camera. Two-finger pinches zoom and
+    // twists rotate. The original canvas orbit is suppressed so gestures do
+    // not fight each other; a tap with no movement still selects a worker.
     if (glc) {
-      let touchPointers = 0, pinching = false, pinchDist = 0;
+      let touchPointers = 0, pinching = false;
+      let panPointer = null, panMoved = false, panSX = 0, panSY = 0, panLX = 0, panLY = 0;
+      let pinchDist = 0, pinchAngle = 0;
       const dist = e => e.touches.length >= 2
         ? Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY)
         : 0;
+      const angle = e => e.touches.length >= 2
+        ? Math.atan2(e.touches[1].clientY - e.touches[0].clientY, e.touches[1].clientX - e.touches[0].clientX)
+        : 0;
+      const host = sr.host;
+
       sr.addEventListener('pointerdown', e => {
-        if (e.pointerType !== 'touch') return;
-        touchPointers++;
-        if (touchPointers >= 2) { pinching = true; e.stopImmediatePropagation(); }
+        if (e.pointerType === 'touch') {
+          touchPointers++;
+          if (touchPointers >= 2) {
+            pinching = true;
+            panPointer = null;
+            e.stopImmediatePropagation();
+            return;
+          }
+        }
+        if (pinching) return;
+        panPointer = e.pointerId;
+        panMoved = false;
+        panSX = panLX = e.clientX;
+        panSY = panLY = e.clientY;
       }, true);
+
       sr.addEventListener('pointermove', e => {
-        if (e.pointerType === 'touch' && pinching) e.stopImmediatePropagation();
+        if (e.pointerType === 'touch' && pinching) {
+          e.stopImmediatePropagation();
+          return;
+        }
+        if (panPointer === null || e.pointerId !== panPointer) return;
+        // Never let the original orbit handler see a one-finger drag.
+        e.stopImmediatePropagation();
+        const dx = e.clientX - panLX, dy = e.clientY - panLY;
+        panLX = e.clientX; panLY = e.clientY;
+        if (!panMoved && Math.abs(e.clientX - panSX) + Math.abs(e.clientY - panSY) > 2) panMoved = true;
+        if (panMoved && host && typeof host.__panBy === 'function') host.__panBy(dx, dy);
       }, true);
+
       const release = e => {
-        if (e.pointerType !== 'touch') return;
-        touchPointers = Math.max(0, touchPointers - 1);
-        if (pinching) e.stopImmediatePropagation();
-        if (touchPointers === 0) pinching = false;
+        if (e.pointerType === 'touch') {
+          touchPointers = Math.max(0, touchPointers - 1);
+          if (pinching) e.stopImmediatePropagation();
+          if (touchPointers === 0) pinching = false;
+        }
+        if (panPointer !== null && e.pointerId === panPointer) {
+          if (panMoved) {
+            e.stopImmediatePropagation();
+            glc.classList.remove('drag');
+          }
+          panPointer = null;
+          panMoved = false;
+        }
       };
       sr.addEventListener('pointerup', release, true);
       sr.addEventListener('pointercancel', release, true);
 
       glc.addEventListener('touchstart', e => {
         pinchDist = e.touches.length >= 2 ? dist(e) : 0;
+        pinchAngle = e.touches.length >= 2 ? angle(e) : 0;
       }, {passive: true, capture: true});
+
       glc.addEventListener('touchmove', e => {
         if (e.touches.length < 2) { pinchDist = 0; return; }
         e.preventDefault();
-        const next = dist(e);
-        if (!pinchDist || !next) { pinchDist = next; return; }
-        const delta = -Math.log(next / pinchDist) * 850;
-        pinchDist = next;
-        glc.dispatchEvent(new WheelEvent('wheel', {deltaY: delta, bubbles: true, cancelable: true}));
+        const nextDist = dist(e);
+        const nextAngle = angle(e);
+        if (pinchDist && nextDist) {
+          const delta = -Math.log(nextDist / pinchDist) * 850;
+          glc.dispatchEvent(new WheelEvent('wheel', {deltaY: delta, bubbles: true, cancelable: true}));
+        }
+        if (pinchAngle && nextAngle) {
+          let da = nextAngle - pinchAngle;
+          if (da > Math.PI) da -= Math.PI * 2;
+          if (da < -Math.PI) da += Math.PI * 2;
+          if (Math.abs(da) < 1.2 && host && typeof host.__rotateBy === 'function') host.__rotateBy(da);
+        }
+        pinchDist = nextDist;
+        pinchAngle = nextAngle;
       }, {passive: false, capture: true});
-      glc.addEventListener('touchend', e => { if (e.touches.length < 2) pinchDist = 0; }, {passive: true, capture: true});
-      glc.addEventListener('touchcancel', () => { pinchDist = 0; }, {passive: true, capture: true});
+
+      glc.addEventListener('touchend', e => {
+        if (e.touches.length < 2) { pinchDist = 0; pinchAngle = 0; }
+      }, {passive: true, capture: true});
+      glc.addEventListener('touchcancel', () => { pinchDist = 0; pinchAngle = 0; }, {passive: true, capture: true});
     }
     activeRoot = sr;
     render(sr);
@@ -319,6 +426,9 @@
     if (ensure() && !fetching && Date.now() - lastFetch > 5500) load();
   }
 
+  document.addEventListener('hq-worker', e => {
+    if (activeRoot) showWorker(activeRoot, e.detail);
+  });
   document.addEventListener('DOMContentLoaded', tick);
   window.addEventListener('agent-series-theme', e => {
     if (e.detail === 'hq') {

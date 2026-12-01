@@ -11,9 +11,10 @@ const SYS_SCRIPT = path.join(ROOT, 'src/sys-theme.js');
 const NEURAL_TEMPLATE = path.join(ROOT, 'src/neural-original.template.html');
 const NEURAL_CODE = path.join(ROOT, 'src/neural-original.code.js');
 const NEURAL_ADAPTER = path.join(ROOT, 'src/neural-live-adapter.js');
-const MOBILE_SWIPE = path.join(ROOT, 'src/mobile-swipe.js');
+const NEXT_BUTTON = path.join(ROOT, 'src/next-button.js');
 const MOBILE_TOOLBAR = path.join(ROOT, 'src/mobile-toolbar.js');
 const HQ_LIVE = path.join(ROOT, 'src/hq-live.js');
+const TELEGRAM_SWIPES = path.join(ROOT, 'src/telegram-swipes.js');
 const OUT = path.join(ROOT, 'dist/index.html');
 
 const LIVE_CARD = `<button class="tcard" type="button" data-theme-id="live"><span class="sw" style="border:1px solid #1d3b45;background:radial-gradient(circle at 50% 50%,#38f2a0 0 2px,transparent 2.5px),linear-gradient(90deg,transparent 7px,rgba(73,230,245,.8) 7px 8px,transparent 8px 16px,rgba(73,230,245,.35) 16px 17px,transparent 17px),repeating-linear-gradient(0deg,transparent 0 7px,rgba(73,230,245,.12) 7px 8px),#07131a" aria-hidden="true"></span><span class="tn"><b>LIVE · T3 Tactical Board</b><small>Real environments · projects · threads · pending work</small></span><em>CURRENT</em></button>`;
@@ -29,8 +30,14 @@ function replaceOnce(source, search, replacement, label) {
   return source.slice(0, index) + replacement + source.slice(index + search.length);
 }
 
+function replaceLast(source, search, replacement, label) {
+  const index = source.lastIndexOf(search);
+  if (index < 0) throw new Error(`build: marker not found: ${label}`);
+  return source.slice(0, index) + replacement + source.slice(index + search.length);
+}
+
 export async function build({ vendor = VENDOR, template = TEMPLATE, script = SCRIPT, sysTemplate = SYS_TEMPLATE, sysScript = SYS_SCRIPT, out = OUT } = {}) {
-  const [base, liveTemplate, liveScript, sysTemplateText, sysScriptText, neuralTemplate, neuralCode, neuralAdapter, mobileSwipe, mobileToolbar, hqLive] = await Promise.all([
+  const [base, liveTemplate, liveScript, sysTemplateText, sysScriptText, neuralTemplate, neuralCode, neuralAdapter, mobileToolbar, hqLive, telegramSwipes, nextButton] = await Promise.all([
     readFile(vendor, 'utf8'),
     readFile(template, 'utf8'),
     readFile(script, 'utf8'),
@@ -39,9 +46,10 @@ export async function build({ vendor = VENDOR, template = TEMPLATE, script = SCR
     readFile(NEURAL_TEMPLATE, 'utf8'),
     readFile(NEURAL_CODE, 'utf8'),
     readFile(NEURAL_ADAPTER, 'utf8'),
-    readFile(MOBILE_SWIPE, 'utf8'),
     readFile(MOBILE_TOOLBAR, 'utf8'),
-    readFile(HQ_LIVE, 'utf8')
+    readFile(HQ_LIVE, 'utf8'),
+    readFile(TELEGRAM_SWIPES, 'utf8'),
+    readFile(NEXT_BUTTON, 'utf8')
   ]);
 
   let html = base;
@@ -91,14 +99,14 @@ export async function build({ vendor = VENDOR, template = TEMPLATE, script = SCR
   html = replaceOnce(
     html,
     '<div class="pk-f"><span>按 T 键直接轮换主题 · 选择会被记住</span><span>DEVELOPED BY @赛博老爸</span></div>',
-    '<div class="pk-f"><span>DOUBLE-TAP LEFT / RIGHT TO SWITCH · T TO CYCLE</span><span>DEVELOPED BY @赛博老爸</span></div>',
+    '<div class="pk-f"><span>NEXT TO CHANGE PAGES · T TO CYCLE</span><span>DEVELOPED BY @赛博老爸</span></div>',
     'picker footer'
   );
-  const neuralCard = '<button class="tcard" type="button" data-theme-id="neural"><span class="sw sw-neural" aria-hidden="true"></span><span class="tn"><b>NEURAL · Live Neural Ring</b><small>Real T3 projects and threads · drag · pinch · double-tap</small></span><em>当前</em></button>';
+  const neuralCard = '<button class="tcard" type="button" data-theme-id="neural"><span class="sw sw-neural" aria-hidden="true"></span><span class="tn"><b>NEURAL · Live Neural Ring</b><small>Real T3 projects and threads · drag · pinch · NEXT</small></span><em>当前</em></button>';
   html = replaceOnce(
     html,
     '<b>03 · NEURAL 神经星环</b><small>13 个神经团 · 突触脉冲派单 · HUD 星环</small>',
-    '<b>NEURAL · Live Neural Ring</b><small>Real T3 projects and threads · drag · pinch · double-tap</small>',
+    '<b>NEURAL · Live Neural Ring</b><small>Real T3 projects and threads · drag · pinch · NEXT</small>',
     'neural card'
   );
   html = replaceOnce(html, neuralCard, `${LIVE_CARD}\n   ${SYS_CARD}\n   ${neuralCard}`, 'picker card order');
@@ -159,8 +167,15 @@ export async function build({ vendor = VENDOR, template = TEMPLATE, script = SCR
 
   html = replaceOnce(
     html,
+    "  document.addEventListener('keydown', e => {",
+    "  window.addEventListener('agent-series-next', () => show(ORDER[(ORDER.indexOf(cur) + 1) % ORDER.length]));\n  document.addEventListener('keydown', e => {",
+    'next event'
+  );
+
+  html = replaceOnce(
+    html,
     "  window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (THEMES[h] && h !== cur) show(h); });",
-    "  window.addEventListener('hashchange', () => { let h = location.hash.slice(1); if (h === 'neural-live') h = 'neural'; if (THEMES[h] && h !== cur) show(h); });\n\n" + mobileSwipe.trim(),
+    "  window.addEventListener('hashchange', () => { let h = location.hash.slice(1); if (h === 'neural-live') h = 'neural'; if (THEMES[h] && h !== cur) show(h); });",
     'mobile swipe'
   );
 
@@ -179,7 +194,36 @@ export async function build({ vendor = VENDOR, template = TEMPLATE, script = SCR
   );
 
   html = replaceOnce(html, '</body></html>', '<script>\n' + hqLive.trim() + '\n</script>\n</body></html>', 'hq live');
+  html = replaceOnce(html, '</body></html>', '<script>\n' + telegramSwipes.trim() + '\n</script>\n</body></html>', 'telegram swipes');
+  html = replaceOnce(html, '</body></html>', '<script>\n' + nextButton.trim() + '\n</script>\n</body></html>', 'next button');
   html = replaceOnce(html, 'DRG.zoom = clamp(DRG.zoom * Math.exp(e.deltaY * 0.0012), 0.35, 1.8);', 'DRG.zoom = clamp(DRG.zoom * Math.exp(e.deltaY * 0.0012), 0.20, 1.8);', 'hq zoom range');
+
+  html = replaceOnce(html,
+    'function personAct(p) {\n  if (p.isChief) { openTask(); return; }\n  if (p.d === HRD) { openHR(); return; }\n  goView("ps", p);\n}',
+    'function personAct(p) {\n  var D = p.isChief ? null : DEPTS[p.d];\n  var status = p.cur ? (p.cur.st === "rev" ? "REVIEW" : p.cur.st === "work" ? "WORKING" : String(p.cur.st || "ACTIVE").toUpperCase()) : (p.mode === "walk" ? "WALKING" : p.mode === "stand" ? "STANDING" : "IDLE");\n  var current = p.cur && p.cur.P ? p.cur.P.zh : (p.task === "deliver" ? "DELIVERING A FILE" : p.task === "home" ? "RETURNING TO DESK" : p.task === "lounge" ? "AT THE LOUNGE" : p.task ? String(p.task).toUpperCase() : "NO ACTIVE TASK");\n  try {\n    host.dispatchEvent(new CustomEvent("hq-worker", {bubbles: true, composed: true, detail: {\n      name: p.n, role: p.role, dept: p.isChief ? "CHIEF OFFICE" : (D ? D.en : "HQ"),\n      ai: !!p.ai, chief: !!p.isChief, head: !!p.head, status: status, current: current,\n      skills: (p.skills || []).join(" · ")\n    }}));\n  } catch (e) {}\n}',
+    'hq worker card');
+
+
+  html = replaceOnce(html,
+    'var CV = { t: [0.3, 0, 0.9], yaw: 0.28, pitch: 0.95, dist: 60 }, DRG = { yaw: 0, pitch: 0, zoom: 1 };',
+    'var PAN = [0, 0]; var CV = { t: [0.3, 0, 0.9], yaw: 0.28, pitch: 0.95, dist: 60 }, DRG = { yaw: 0, pitch: 0, zoom: 1 };',
+    'hq pan state');
+
+  html = replaceLast(html,
+    '  var yaw = CV.yaw + DRG.yaw, pitch = clamp(CV.pitch + DRG.pitch, 0.06, 1.45), dist = CV.dist * DRG.zoom;\n  var eye = [CV.t[0] + dist * Math.sin(yaw) * Math.cos(pitch), CV.t[1] + dist * Math.sin(pitch), CV.t[2] + dist * Math.cos(yaw) * Math.cos(pitch)];\n  CAMP = eye;\n  VIEWM = m4look(eye, CV.t, Math.abs(Math.cos(pitch)) < 0.02 ? [0, 0, -1] : [0, 1, 0]);',
+    '  var yaw = CV.yaw + DRG.yaw, pitch = clamp(CV.pitch + DRG.pitch, 0.06, 1.45), dist = CV.dist * DRG.zoom;\n  var tx = CV.t[0] + PAN[0], tz = CV.t[2] + PAN[1];\n  var eye = [tx + dist * Math.sin(yaw) * Math.cos(pitch), CV.t[1] + dist * Math.sin(pitch), tz + dist * Math.cos(yaw) * Math.cos(pitch)];\n  CAMP = eye;\n  VIEWM = m4look(eye, [tx, CV.t[1], tz], Math.abs(Math.cos(pitch)) < 0.02 ? [0, 0, -1] : [0, 1, 0]);',
+    'hq pan camera');
+
+  html = replaceLast(html,
+    'function snapCam() { var g = camGoal(); CV = { t: g.t.slice(), yaw: g.yaw, pitch: g.pitch, dist: g.dist }; FLY = null; }\nfunction startFly(hop) {',
+    'function snapCam() { var g = camGoal(); CV = { t: g.t.slice(), yaw: g.yaw, pitch: g.pitch, dist: g.dist }; FLY = null; PAN[0] = PAN[1] = 0; }\nfunction startFly(hop) {\n  PAN[0] = PAN[1] = 0;',
+    'hq pan reset');
+
+  html = replaceOnce(html,
+    'function resetView() { DRG.yaw = 0; DRG.pitch = 0; DRG.zoom = 1; syncButtons(); }',
+    'function resetView() { DRG.yaw = 0; DRG.pitch = 0; DRG.zoom = 1; PAN[0] = PAN[1] = 0; syncButtons(); }\nhost.__panBy = function (dx, dy) {\n  var s = (CV.dist * DRG.zoom) * 0.0014, yaw = CV.yaw + DRG.yaw;\n  PAN[0] += (-dx * Math.cos(yaw) - dy * Math.sin(yaw)) * s;\n  PAN[1] += (dx * Math.sin(yaw) - dy * Math.cos(yaw)) * s;\n};\nhost.__rotateBy = function (da) { DRG.yaw = clamp(DRG.yaw + da, -2.4, 2.4); };',
+    'hq pan api');
+
 
   await mkdir(path.dirname(out), { recursive: true });
   await writeFile(out, html, 'utf8');
