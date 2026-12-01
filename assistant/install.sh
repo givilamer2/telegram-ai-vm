@@ -295,25 +295,8 @@ if [ "$have_secrets" = true ]; then
   chown "$SERVICE_USER:$SERVICE_USER" "$STATE/config.toml"
   chmod 0600 "$STATE/config.toml"
 
-  # Default digests. These are prompt jobs; the deterministic checks live in
-  # telegram-assistant-proactive. Add only when the marker text is absent.
-  zc() {
-    runuser -u "$SERVICE_USER" -- env HOME="$STATE" /usr/local/bin/zeroclaw \
-      --config-dir "$STATE" "$@"
-  }
-  owner_id=$(sed -n 's/^OWNER_ID=//p' "$CONF/secrets.env" | head -1 | tr -d "'\"")
-  if ! zc cron list 2>&1 | grep -qi 'morning brief'; then
-    zc cron add '30 7 * * *' \
-      'Use the calendar-digest skill. Read state/calendar.json, state/t3.json and state/aurora.json, then write the morning brief.' \
-      --agent assistant --prompt --tz Europe/Oslo \
-      --channel telegram --to "$owner_id" >/dev/null 2>&1 || log 'Could not add the morning brief cron job.'
-  fi
-  if ! zc cron list 2>&1 | grep -qi 'weekly review'; then
-    zc cron add '0 18 * * 0' \
-      'Use the calendar-digest skill. Write the weekly review: completed tasks, open loops, next week, watcher health, and three suggested priorities.' \
-      --agent assistant --prompt --tz Europe/Oslo \
-      --channel telegram --to "$owner_id" >/dev/null 2>&1 || log 'Could not add the weekly review cron job.'
-  fi
+  # The scheduled digest jobs were removed with quiet hours. The
+  # calendar-digest skill remains available on demand.
 else
   log 'Secrets are incomplete; config.toml was not rendered.'
   log "Edit $CONF/secrets.env, then rerun this installer."
