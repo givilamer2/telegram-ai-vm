@@ -115,6 +115,52 @@ workspace_only = true
 sandbox_enabled = true
 require_approval_for_medium_risk = false
 block_high_risk_commands = false
+# Local housekeeping roots. Read-only diagnostics may read logs and the bot's
+# own state files; cleanup is limited to temporary files, the apt cache, and
+# the workspace. The state root itself is deliberately not an allowed root:
+# config.toml, its timestamped .bak copies, .secret_key, .ssh and the session
+# databases sit there, so the broad /var deny below keeps them unreadable.
+allowed_roots = [
+  "/var/log",
+  "/var/lib/telegram-assistant/agents",
+  "/var/lib/telegram-assistant/data/state",
+  "/var/cache/apt",
+  "/tmp",
+]
+# ZeroClaw 0.9.0 does not merge its default denylist when this key is set.
+# Keep the pinned release's defaults, minus /tmp (opened for cleanup), plus the
+# assistant's own secret paths. The state root is not an allowed root, so the
+# extra entries are documentation: the broad /var and /etc denies already
+# cover them, including timestamped config.toml backups.
+forbidden_paths = [
+  "/etc",
+  "/root",
+  "/home",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/opt",
+  "/boot",
+  "/dev",
+  "/proc",
+  "/sys",
+  "/var",
+  "~/.ssh",
+  "~/.gnupg",
+  "~/.aws",
+  "~/.config",
+  "/etc/telegram-assistant",
+  "/var/lib/telegram-assistant/.ssh",
+  "/var/lib/telegram-assistant/.secret_key",
+  "/var/lib/telegram-assistant/config.toml",
+  "/var/lib/telegram-assistant/data/gateway-admin.token",
+  "/var/lib/telegram-assistant/data/state/runtime-trace.jsonl",
+]
+# apt-get, systemctl, and docker are allowlisted so diagnostics stop tripping
+# the command gate. The service user is unprivileged (no sudo, no docker group,
+# NoNewPrivileges=yes), so package installs, service lifecycle changes, and
+# docker actions still fail at the OS layer.
 allowed_commands = [
   "assistant-notify",
   "bash",
@@ -142,6 +188,12 @@ allowed_commands = [
   "uname",
   "hostname",
   "free",
+  "ps",
+  "journalctl",
+  "systemctl",
+  "apt-get",
+  "docker",
+  "trash",
   "sed",
   "awk",
   "sort",

@@ -77,3 +77,15 @@ Prefer RSS/JSON/official APIs. If a site needs JS/login/anti-bot, mark it
 - Watches: `state/watches.json`
 - T3 snapshot: `state/t3.json`
 - Aurora: `state/aurora.json`
+
+## Local housekeeping
+
+Read-only diagnostics are allowed: `df`, `du`, `free`, `ps`, `ls`/`cat` on
+`/var/log`, `journalctl`, and `systemctl status`. Cleanup is limited to `/tmp`,
+`/var/cache/apt`, and the bot's own `agents` and `data/state` directories.
+
+The state root itself is blocked, so do not try to read `config.toml`, its
+`.bak` copies, `.secret_key`, `.ssh`, the session databases, or the runtime
+trace. Never install packages, write to `/etc` or `/opt`, or start/stop/restart
+this service; those remain OS-level denials even when the shell policy allows
+the command name.

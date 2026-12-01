@@ -7,6 +7,8 @@ ConditionPathExists=/var/lib/telegram-assistant/config.toml
 [Service]
 User=assistant
 Group=assistant
+# Read-only access to the journal and /var/log files for diagnostics.
+SupplementaryGroups=systemd-journal adm
 WorkingDirectory=/var/lib/telegram-assistant
 Environment=HOME=/var/lib/telegram-assistant
 Environment=ASSISTANT_STATE_DIR=/var/lib/telegram-assistant/agents/assistant/workspace/state
