@@ -23,13 +23,7 @@ import calendar_alerts  # noqa: E402
 import calendar_sync  # noqa: E402
 import t3_sentinel  # noqa: E402
 import watch_run  # noqa: E402
-from assistant_common import (  # noqa: E402
-    STATE_DIR,
-    atomic_write_json,
-    flush_notification_queue,
-    is_quiet,
-    log,
-)
+from assistant_common import STATE_DIR, atomic_write_json, log  # noqa: E402
 
 JOBS = [
     ("sentinel", 60),
@@ -37,7 +31,6 @@ JOBS = [
     ("calendar_alerts", 300),
     ("aurora", 1800),
     ("watches", 900),
-    ("queue", 300),
 ]
 
 
@@ -63,10 +56,6 @@ def run_job(name: str, *, dry_run: bool = False) -> dict:
         return {"alert": state.get("alert"), "reason": state.get("reason")}
     if name == "watches":
         return watch_run.run_once(dry_run=dry_run)
-    if name == "queue":
-        if is_quiet():
-            return {"sent": 0, "quiet": True}
-        return {"sent": flush_notification_queue(dry_run=dry_run), "quiet": False}
     raise ValueError(f"unknown job: {name}")
 
 

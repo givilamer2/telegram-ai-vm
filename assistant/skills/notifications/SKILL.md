@@ -1,6 +1,6 @@
 ---
 name: notifications
-description: Decide whether an update should interrupt the user now, wait for the morning brief, or stay silent. Use for T3 events, reminders, calendar alerts, aurora, watches, and failures.
+description: Decide whether an update should interrupt the user now or stay silent. Use for T3 events, reminders, calendar alerts, aurora, watches, and failures.
 surfaces: zeroclaw
 always: true
 ---
@@ -9,25 +9,23 @@ always: true
 
 ## Interrupt now
 
-- An explicit question from T3.
-- A T3 task that failed, was interrupted, or is blocked on approval.
+- A T3 task completes, asks a question, fails, is interrupted, or is blocked.
 - A PR that is ready to merge, or CI failed on a PR the user cares about.
 - A calendar event starting within 30 minutes.
 - An aurora window that meets the configured Kp/cloud/dark thresholds.
 - A safety, security, or data-loss issue.
 - A deadline less than two hours away.
 
-## Morning brief / digest
+## Stay silent
 
-- Completed T3 tasks that are not time-critical.
-- Non-urgent watch matches.
-- FYI changes, summaries, and open loops.
-- Anything that arrives during quiet hours and is not urgent.
+- FYI changes or summaries with no action and no new information.
+- Duplicate or no-op notices.
 
-## Quiet hours
+## No quiet hours
 
-23:00–07:00 Europe/Oslo. Urgent messages bypass quiet hours. Non-urgent
-messages go to `state/notification-queue.json` and are flushed after 07:00.
+Send every real notification immediately, including overnight. The owner's
+devices handle it. Never queue a completion for a morning brief and never
+suppress a finished task.
 
 ## Format
 

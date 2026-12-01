@@ -77,4 +77,3 @@ Prefer RSS/JSON/official APIs. If a site needs JS/login/anti-bot, mark it
 - Watches: `state/watches.json`
 - T3 snapshot: `state/t3.json`
 - Aurora: `state/aurora.json`
-- Queue: `state/notification-queue.json`

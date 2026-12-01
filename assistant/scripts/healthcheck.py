@@ -79,7 +79,7 @@ def alert_once(failures: list[dict]) -> None:
     text = "Assistant health check failed:\n" + "\n".join(
         f"- {item['name']}: {item['detail']}" for item in failures
     )
-    notify(text, priority="urgent", respect_quiet_hours=False)
+    notify(text, priority="urgent")
     atomic_write_json(path, {"at": now.isoformat()})
 
 

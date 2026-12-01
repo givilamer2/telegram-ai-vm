@@ -17,7 +17,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, time as dt_time, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -169,57 +169,14 @@ def sqlite_connect(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _clock(value: str, fallback: dt_time) -> dt_time:
-    try:
-        hour, minute = value.split(":", 1)
-        return dt_time(int(hour), int(minute))
-    except (ValueError, AttributeError):
-        return fallback
-
-
-def is_quiet(now: datetime | None = None) -> bool:
-    current = (now or utc_now()).astimezone(TIMEZONE)
-    start = _clock(os.environ.get("ASSISTANT_QUIET_START", "23:00"), dt_time(23, 0))
-    end = _clock(os.environ.get("ASSISTANT_QUIET_END", "07:00"), dt_time(7, 0))
-    value = current.time().replace(tzinfo=None)
-    if start <= end:
-        return start <= value < end
-    return value >= start or value < end
-
-
-def queue_path() -> Path:
-    return STATE_DIR / "notification-queue.json"
-
-
-def notify(
-    text: str,
-    *,
-    priority: str = "normal",
-    dry_run: bool = False,
-    respect_quiet_hours: bool = True,
-) -> bool:
+def notify(text: str, *, priority: str = "normal", dry_run: bool = False) -> bool:
     """Send a Telegram message through ZeroClaw's channel sender.
 
-    ``urgent`` bypasses quiet hours. Other priorities are queued for the next
-    morning brief when quiet hours are active.
+    Notifications are always immediate; there are no quiet hours.
     """
     message = (text or "").strip()
     if not message:
         return False
-    if respect_quiet_hours and priority != "urgent" and is_quiet():
-        queue = load_json(queue_path(), [])
-        if not isinstance(queue, list):
-            queue = []
-        queue.append(
-            {
-                "queued_at": utc_now().isoformat(),
-                "priority": priority,
-                "text": message,
-            }
-        )
-        atomic_write_json(queue_path(), queue)
-        log("notification queued for quiet hours")
-        return True
     if dry_run:
         print(f"[dry-run notify:{priority}] {message}")
         return True
@@ -243,24 +200,6 @@ def notify(
             )
         time.sleep(1.5 * (attempt + 1))
     return False
-
-
-def flush_notification_queue(*, dry_run: bool = False) -> int:
-    queue = load_json(queue_path(), [])
-    if not isinstance(queue, list) or not queue:
-        return 0
-    remaining: list[dict] = []
-    sent = 0
-    for item in queue:
-        text = item.get("text", "") if isinstance(item, dict) else str(item)
-        if not text:
-            continue
-        if notify(text, priority="normal", dry_run=dry_run, respect_quiet_hours=False):
-            sent += 1
-        else:
-            remaining.append(item)
-    atomic_write_json(queue_path(), remaining)
-    return sent
 
 
 def split_csv(value: str) -> list[str]:

@@ -1,10 +1,10 @@
 import os
+import shlex
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -32,13 +32,23 @@ class CommonTests(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8").strip(), '{\n  "ok": true\n}')
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
-    def test_quiet_hours_wrap_midnight(self):
-        os.environ["ASSISTANT_QUIET_START"] = "23:00"
-        os.environ["ASSISTANT_QUIET_END"] = "07:00"
-        zone = ZoneInfo("Europe/Oslo")
-        self.assertTrue(common.is_quiet(datetime(2026, 1, 1, 23, 30, tzinfo=zone)))
-        self.assertTrue(common.is_quiet(datetime(2026, 1, 2, 6, 59, tzinfo=zone)))
-        self.assertFalse(common.is_quiet(datetime(2026, 1, 2, 12, 0, tzinfo=zone)))
+    def test_notify_is_immediate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sent = root / "sent.txt"
+            script = root / "notify"
+            script.write_text(
+                f"#!/bin/sh\nprintf '%s' \"$1\" > {shlex.quote(str(sent))}\n",
+                encoding="utf-8",
+            )
+            os.chmod(script, 0o755)
+            old = common.NOTIFY_BIN
+            common.NOTIFY_BIN = str(script)
+            try:
+                self.assertTrue(common.notify("hello", priority="normal"))
+            finally:
+                common.NOTIFY_BIN = old
+            self.assertEqual(sent.read_text(encoding="utf-8"), "hello")
 
     def test_parse_datetime(self):
         self.assertEqual(
