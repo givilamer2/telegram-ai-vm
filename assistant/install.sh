@@ -88,6 +88,7 @@ stop_new() {
   systemctl stop telegram-assistant-health.timer telegram-assistant-backup.timer 2>/dev/null || true
   systemctl stop telegram-assistant-health.service telegram-assistant-backup.service 2>/dev/null || true
   systemctl stop telegram-assistant.service 2>/dev/null || true
+  systemctl stop telegram-assistant-reactions.service 2>/dev/null || true
   systemctl stop telegram-assistant-proactive.service 2>/dev/null || true
   systemctl stop telegram-assistant-tunnel.service 2>/dev/null || true
 }
@@ -96,6 +97,7 @@ rollback() {
   log 'Rolling back to codex-telegram...'
   stop_new
   systemctl disable telegram-assistant.service 2>/dev/null || true
+  systemctl disable telegram-assistant-reactions.service 2>/dev/null || true
   systemctl disable telegram-assistant-proactive.service 2>/dev/null || true
   systemctl disable telegram-assistant-tunnel.service 2>/dev/null || true
   systemctl disable telegram-assistant-health.timer 2>/dev/null || true
@@ -318,9 +320,9 @@ else
 fi
 
 for unit in telegram-assistant.service telegram-assistant-tunnel.service \
-  telegram-assistant-proactive.service telegram-assistant-health.service \
-  telegram-assistant-health.timer telegram-assistant-backup.service \
-  telegram-assistant-backup.timer; do
+  telegram-assistant-proactive.service telegram-assistant-reactions.service \
+  telegram-assistant-health.service telegram-assistant-health.timer \
+  telegram-assistant-backup.service telegram-assistant-backup.timer; do
   install -o root -g root -m 0644 "$PREFIX/systemd/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
@@ -388,9 +390,11 @@ if systemctl cat codex-telegram.service >/dev/null 2>&1 || \
   log 'Stopped and masked codex-telegram.service.'
 fi
 systemctl enable telegram-assistant-tunnel.service telegram-assistant-proactive.service \
-  telegram-assistant.service telegram-assistant-health.timer telegram-assistant-backup.timer >/dev/null
+  telegram-assistant-reactions.service telegram-assistant.service \
+  telegram-assistant-health.timer telegram-assistant-backup.timer >/dev/null
 systemctl restart telegram-assistant-proactive.service
 systemctl restart telegram-assistant.service
+systemctl restart telegram-assistant-reactions.service
 systemctl start telegram-assistant-health.timer telegram-assistant-backup.timer
 
 ready=false

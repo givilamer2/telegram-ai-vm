@@ -3,7 +3,9 @@
 > **New runtime:** the ZeroClaw + T3 Code architecture is implemented under
 > [`assistant/`](assistant/README.md) and planned in [`PLAN.md`](PLAN.md). The
 > legacy Copilot bridge described below remains the default deployment until
-> the `ASSISTANT_DEPLOY` repository variable is set to `true`.
+> the `ASSISTANT_DEPLOY` repository variable is set to `true`. In the new
+> runtime, the acknowledgement reaction stays on the user's Telegram message
+> after the reply; see [`assistant/README.md`](assistant/README.md#telegram-reactions).
 
 The bridge keeps its Telegram bot, pairing, queue, schedules, and UI while using the GitHub Copilot SDK for coding-agent sessions. It supports GitHub Copilot Fusion Standard and configured OpenAI-compatible providers.
 
