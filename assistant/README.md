@@ -66,15 +66,24 @@ sudo bash assistant/t3/install.sh \
 That installs the forced-command wrapper, creates the outbox, and adds
 `authorized_keys` entries with `permitopen` / `command=` restrictions.
 
-Issue the scoped MCP token on T3:
+Issue the full-access MCP token on T3, as the T3 user:
 
 ```bash
-t3 auth session issue \
-  --scope orchestration:read \
-  --scope orchestration:operate \
-  --ttl 90d \
-  --label telegram-assistant \
-  --token-only
+python3 assistant/t3/mint-mcp-token.py --output ~/.assistant/t3-mcp-token
+```
+
+A plain `t3 auth session issue` token is capped at `approval-required`, even
+with `--subject mcp-client`. Tasks launched with it stop for a human in the T3
+UI. The mint script issues the session through the CLI, adds the
+`rtc: "full-access"` ceiling T3 uses for MCP callers, and writes the token
+`0600` without printing it. Revoke the session later with
+`t3 auth session revoke <sessionId>`; the script prints the ID.
+
+Install the token on the Telegram VM as `T3_MCP_TOKEN`, or store it as the
+GitHub Actions secret and use the token workflow:
+
+```bash
+gh secret set T3_MCP_TOKEN < ~/.assistant/t3-mcp-token
 ```
 
 Put it in the bot's secrets file:
