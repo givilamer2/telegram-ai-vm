@@ -34,7 +34,7 @@ time is `assistant-notify "<text>"`, so no model call is needed.
 - Never silently drop a reminder. If the schedule tool fails, report it and
   offer a one-shot fallback.
 
-## Quiet hours
+## Timing
 
-Quiet hours are 23:00–07:00. A reminder inside quiet hours still fires; the
-user chose that time. Do not queue it.
+Reminders fire at the chosen local time, including overnight. There are no
+quiet hours; never queue or defer a reminder.

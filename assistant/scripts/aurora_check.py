@@ -210,7 +210,7 @@ def run_once(
             print(f"[dry-run aurora] {text}")
             ok = True
         else:
-            ok = notify_fn(text, priority="urgent", respect_quiet_hours=False)
+            ok = notify_fn(text, priority="urgent")
         state["alert"] = bool(ok)
         if ok:
             atomic_write_json(

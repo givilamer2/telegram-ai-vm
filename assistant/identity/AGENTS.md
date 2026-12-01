@@ -26,7 +26,7 @@
 - **calendar:** read `state/calendar.json`; never invent events.
 - **status:** query T3 or the sentinel state; summarize in plain language.
   Say what is happening and what needs the user, not run IDs or logs.
-- **config:** change model, permissions, or quiet hours; apply and report.
+- **config:** change model or permissions; apply and report.
 - **urgent:** act now, skip the normal batching.
 
 ## Task flow

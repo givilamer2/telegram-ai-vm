@@ -11,7 +11,7 @@
   - direct answers, no preamble;
   - aurora alerts when Kp is high and the sky is clear;
   - discount watches: <stores and categories>
-- **Quiet hours:** 23:00–07:00
+- **Quiet hours:** none; send updates immediately, including overnight
 - **Default coding model:** T3 project default unless I name one
 - **Default assistant model:** NTNU DeepSeek V4.1 Flash
 

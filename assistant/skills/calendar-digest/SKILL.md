@@ -11,8 +11,7 @@ Read only from:
 
 - `state/calendar.json` — synced events;
 - `state/t3.json` — the latest sentinel snapshot;
-- `state/aurora.json` — last aurora check;
-- `state/notification-queue.json` — quiet-hours messages.
+- `state/aurora.json` — last aurora check.
 
 Never invent an event, time, or task.
 
