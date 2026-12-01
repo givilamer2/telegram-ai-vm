@@ -1,6 +1,6 @@
 ---
 name: calendar-digest
-description: Write the morning brief and weekly review from local state files. Use at 07:30 or when the user asks for today's schedule, what needs attention, or a weekly summary.
+description: Write a daily brief or weekly review from local state files. Use when the user asks for today's schedule, what needs attention, or a weekly summary.
 surfaces: zeroclaw
 always: false
 ---
