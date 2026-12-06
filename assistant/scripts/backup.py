@@ -7,6 +7,7 @@ import argparse
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -46,7 +47,12 @@ def stage_tree(source: Path, stage: Path) -> None:
         target_root.mkdir(parents=True, exist_ok=True)
         for name in files:
             source_file = root_path / name
-            if source_file.is_symlink() or name.endswith(("-wal", "-shm")):
+            if name.endswith(("-wal", "-shm")):
+                continue
+            try:
+                if not stat.S_ISREG(source_file.lstat().st_mode):
+                    continue
+            except OSError:
                 continue
             target_file = target_root / name
             if name.endswith(".db"):
