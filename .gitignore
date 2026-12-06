@@ -7,3 +7,7 @@ assistant/venv/
 assistant/.pytest_cache/
 assistant/**/__pycache__/
 *.tar.gz
+
+# Graphify build state (tracked outputs: graph.json, GRAPH_REPORT.md, graph.html, manifest.json)
+graphify-out/cache/
+graphify-out/.graphify_*
