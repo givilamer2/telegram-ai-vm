@@ -1,0 +1,8 @@
+AI-Family: DeepSeek
+AI-Model: deepseek/DeepSeek-V4.1-Flash-1017
+AI-Harness: t3-code
+AI-Provider-Instance: pi
+AI-Confidence: exact
+AI-Source: t3-run:run:thread:c7eda4a1-e5eb-4d63-996b-9e6098e7be2f:ordinal:5
+AI-Commit-Trailer: yes
+AI-Original-Commit: 19019be1b91af5ddd4fbb36c4cbecf15319852f6
