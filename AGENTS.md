@@ -5,20 +5,14 @@ legacy Copilot bridge.
 
 ## Orientation (read before grepping)
 
-1. Read [`graphify-out/GRAPH_REPORT.md`](./graphify-out/GRAPH_REPORT.md) —
-   architecture map, communities and god nodes — before searching the tree.
-2. Ask the graph structural questions instead of grepping blind:
+Start with this guide and use `rg`/read for specific files. The core
+abstractions are `MessageDispatcher`, `LiveAnalyzer`, `LiveRecorder`,
+`DouyinRoomResolver` and `ProxyHandler`.
 
-   ```bash
-   graphify query "how does a Telegram message reach a coding-agent session?"
-   graphify explain "MessageDispatcher"
-   graphify callers connect
-   ```
-
-   Install with `uv tool install graphifyy` if it is missing.
-3. Only then use `rg`/read on the specific files the graph points at. The core
-   abstractions are `MessageDispatcher`, `LiveAnalyzer`, `LiveRecorder`,
-   `DouyinRoomResolver` and `ProxyHandler`.
+Graphify is optional and local-only on `t3code`: inside this repo run
+`graphify update .` if useful, then `graphify explain <symbol>` /
+`graphify affected <file>`. `graphify-out/` is gitignored; never commit it or
+add CI workflows for it.
 
 ## Layout
 
@@ -43,17 +37,6 @@ legacy Copilot bridge.
   widen triggers, remove the `ASSISTANT_DEPLOY` guard, or add secrets.
 - The legacy bridge is still production for some flows: change `assistant/`
   and root `*.mjs` independently and keep the cutover reversible.
-
-## Graphify
-
-- `graphify-out/` is generated. Never hand-edit `graph.json`,
-  `GRAPH_REPORT.md`, `graph.html` or `manifest.json`.
-- [`.github/workflows/graphify.yml`](./.github/workflows/graphify.yml)
-  refreshes the graph on every push to `main` and commits
-  `chore(graphify): refresh knowledge graph [graphify-auto] [skip ci]`.
-- Locally run `graphify update . --force` (local AST extraction, no API tokens).
-- Only the four tracked outputs are committed; `graphify-out/cache/` and
-  `graphify-out/.graphify_*` are ignored.
 
 ## Fleet context
 
