@@ -1,0 +1,7 @@
+AI-Family: DeepSeek
+AI-Model: deepseek/DeepSeek-V4.1-Flash-1017
+AI-Harness: opencode
+AI-Confidence: exact
+AI-Source: opencode-session:ses_db26002b7ffeNLpV5NadL1ZuCF
+AI-Commit-Trailer: yes
+AI-Original-Commit: d41ee15fa983ded321961d50f02d6a5b6cef7ae1
