@@ -22,6 +22,7 @@ class NotifyFindingTests(unittest.TestCase):
             **os.environ,
             "ASSISTANT_OUTBOX_DIR": str(self.outbox),
             "ASSISTANT_PROJECTS_DIR": str(self.projects_dir),
+            "ASSISTANT_BOUNTIES_FILE": str(self.root / "finding-bounties.json"),
         }
         return subprocess.run(
             [sys.executable, str(SCRIPT), *args],
@@ -40,6 +41,7 @@ class NotifyFindingTests(unittest.TestCase):
             "--summary", "An autologin user can execute a root PAM hook command.",
             "--evidence", "omarchy-recon/pam-env-path-lpe/report.md",
             "--repo", "bug-bounty",
+            "--bounty-estimate", "1500",
         ]
 
     def test_writes_outbox_payload(self):
@@ -57,8 +59,11 @@ class NotifyFindingTests(unittest.TestCase):
             "**High bug — Omarchy (HackerOne)**\n"
             "Local root via PAM PATH\n"
             "[Open report](https://github.com/givilamer2/bug-bounty/blob/main/"
-            "omarchy-recon/pam-env-path-lpe/report.md) · Verified",
+            "omarchy-recon/pam-env-path-lpe/report.md) · Verified\n"
+            "Est. bounty: $1,500 · Cumulative bounty: $1,500",
         )
+        self.assertEqual(payload["bounty_estimate"], 1500)
+        self.assertEqual(payload["cumulative_bounty"], 1500)
         self.assertEqual(
             payload["summary"],
             "An autologin user can execute a root PAM hook command.",
@@ -90,6 +95,46 @@ class NotifyFindingTests(unittest.TestCase):
         self.assertEqual(forced.returncode, 0, forced.stderr)
         self.assertIn("queued:", forced.stdout)
         self.assertEqual(len(list(self.outbox.glob("finding-*.json"))), 1)
+
+    def test_cumulative_adds_distinct_findings(self):
+        self.assertEqual(self.run_script(*self.base_args()).returncode, 0)
+        args = self.base_args()
+        args[args.index("--evidence") + 1] = "hackerone/other_bug/report.md"
+        args[args.index("--title") + 1] = "Second finding"
+        args[args.index("--bounty-estimate") + 1] = "2500"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payloads = [
+            json.loads(path.read_text())
+            for path in self.outbox.glob("finding-*.json")
+        ]
+        second = next(p for p in payloads if p["title"] == "Second finding")
+        self.assertIn("Est. bounty: $2,500 · Cumulative bounty: $4,000", second["text"])
+        ledger = json.loads((self.root / "finding-bounties.json").read_text())
+        self.assertEqual(len(ledger["findings"]), 2)
+
+    def test_force_replaces_estimate_in_cumulative(self):
+        self.assertEqual(self.run_script(*self.base_args()).returncode, 0)
+        args = [*self.base_args(), "--force"]
+        args[args.index("--bounty-estimate") + 1] = "2000"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
+        self.assertIn("Est. bounty: $2,000 · Cumulative bounty: $2,000", payload["text"])
+        ledger = json.loads((self.root / "finding-bounties.json").read_text())
+        self.assertEqual(len(ledger["findings"]), 1)
+
+    def test_bounty_estimate_formats_and_validates(self):
+        args = self.base_args()
+        args[args.index("--bounty-estimate") + 1] = "$2,500"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
+        self.assertEqual(payload["bounty_estimate"], 2500)
+        for bad in ("-1", "lots", ""):
+            args = self.base_args()
+            args[args.index("--bounty-estimate") + 1] = bad
+            self.assertEqual(self.run_script(*args).returncode, 2)
 
     def test_absolute_evidence_normalizes_to_repo_relative(self):
         args = self.base_args()
@@ -170,7 +215,9 @@ class NotifyFindingTests(unittest.TestCase):
         result = self.run_script(*self.base_args(), "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("High bug", result.stdout)
+        self.assertIn("Cumulative bounty: $1,500", result.stdout)
         self.assertFalse(self.outbox.exists())
+        self.assertFalse((self.root / "finding-bounties.json").exists())
 
 
 if __name__ == "__main__":

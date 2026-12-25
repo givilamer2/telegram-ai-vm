@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Queue a Telegram "new bug found" notification through the T3 outbox.
 
-Installed on the T3 VM as /usr/local/bin/assistant-notify-finding. Agents call
-it when they verify a new bug bounty or pentest finding; it writes one atomic
-JSON item to ~/.assistant/outbox, and the Telegram sentinel on the free VM
-forwards it within a minute. Stdlib only, no network access, no secrets.
+Installed on the T3 VM as /usr/local/bin/assistant-notify-finding. Bug-bounty
+agents call it after Gemini Neon review confirms a finding and an estimated
+USD bounty; it tracks estimates in a cumulative ledger and writes one atomic
+JSON item to ~/.assistant/outbox, which the Telegram sentinel forwards within
+a minute. Stdlib only, no network access, no secrets.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -17,13 +19,21 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import quote
 
 OUTBOX_DIR = Path(
     os.environ.get(
         "ASSISTANT_OUTBOX_DIR", str(Path.home() / ".assistant" / "outbox")
+    )
+)
+BOUNTIES_FILE = Path(
+    os.environ.get(
+        "ASSISTANT_BOUNTIES_FILE",
+        str(OUTBOX_DIR.parent / "finding-bounties.json"),
     )
 )
 PROJECTS_DIR = Path(
@@ -102,6 +112,79 @@ def normalize_evidence(evidence: str, repo: str) -> str:
     return clean_flat(str(path), 240)
 
 
+def parse_usd(raw: str) -> int | float:
+    text = clean_flat(raw, 60).replace(",", "").replace("$", "")
+    text = re.sub(r"(?i)\busd\b", "", text).strip()
+    if not text:
+        raise ValueError("empty bounty estimate")
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as error:
+        raise ValueError(f"not a USD amount: {raw!r}") from error
+    if not amount.is_finite() or amount < 0:
+        raise ValueError(f"bounty estimate must be a non-negative number: {raw!r}")
+    amount = amount.quantize(Decimal("0.01"))
+    if amount == amount.to_integral_value():
+        return int(amount)
+    return float(amount)
+
+
+def to_decimal(value) -> Decimal:
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal(0)
+
+
+def format_usd(amount) -> str:
+    value = to_decimal(amount)
+    if value == value.to_integral_value():
+        return f"${int(value):,}"
+    return f"${value:,.2f}"
+
+
+@contextmanager
+def ledger_lock():
+    BOUNTIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = BOUNTIES_FILE.with_name(BOUNTIES_FILE.name + ".lock")
+    with open(lock_path, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def load_ledger() -> dict:
+    try:
+        data = json.loads(BOUNTIES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"version": 1, "findings": {}}
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read bounty ledger {BOUNTIES_FILE}: {error}") from error
+    if not isinstance(data, dict) or not isinstance(data.get("findings"), dict):
+        raise ValueError(f"invalid bounty ledger format: {BOUNTIES_FILE}")
+    return data
+
+
+def atomic_write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
 def report_link(repo: str, evidence: str, explicit: str) -> str:
     if explicit:
         return explicit
@@ -149,13 +232,25 @@ def report_is_pushed(repo: str, evidence: str) -> tuple[bool, str]:
     )
 
 
-def format_text(*, target: str, severity: str, title: str, status: str, link: str) -> str:
+def format_text(
+    *,
+    target: str,
+    severity: str,
+    title: str,
+    status: str,
+    link: str,
+    estimate,
+    cumulative,
+) -> str:
     lines = [f"**{severity} bug — {target}**", title]
     footer = []
     if link:
         footer.append(f"[Open report]({link})")
     footer.append(status)
     lines.append(" · ".join(footer))
+    lines.append(
+        f"Est. bounty: {format_usd(estimate)} · Cumulative bounty: {format_usd(cumulative)}"
+    )
     return "\n".join(lines)
 
 
@@ -193,6 +288,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo",
         default="",
         help="Repository slug (inferred from cwd/path; only bug-bounty is accepted)",
+    )
+    parser.add_argument(
+        "--bounty-estimate",
+        required=True,
+        help="Estimated bounty in USD (e.g. 1500); shown in Telegram and accumulated",
     )
     parser.add_argument(
         "--link",
@@ -252,6 +352,12 @@ def main(argv: list[str] | None = None) -> int:
         print("assistant-notify-finding: evidence must not be empty", file=sys.stderr)
         return 2
 
+    try:
+        estimate = parse_usd(args.bounty_estimate)
+    except ValueError as error:
+        print(f"assistant-notify-finding: {error}", file=sys.stderr)
+        return 2
+
     severity = SEVERITIES[severity_key]
     status = STATUSES[status_key]
     link = report_link(repo, evidence, explicit_link)
@@ -260,14 +366,8 @@ def main(argv: list[str] | None = None) -> int:
         if not pushed:
             print(f"assistant-notify-finding: {error}", file=sys.stderr)
             return 1
-    text = format_text(
-        target=target,
-        severity=severity,
-        title=title,
-        status=status,
-        link=link,
-    )
 
+    dedupe_key = f"{repo}|{evidence}".lower()
     explicit_id = clean_flat(args.id, 80)
     if explicit_id:
         if not ID_RE.match(explicit_id):
@@ -275,53 +375,83 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         slug = explicit_id
     else:
-        dedupe_key = f"{repo}|{evidence}".lower()
         slug = hashlib.sha256(dedupe_key.encode("utf-8")).hexdigest()[:12]
     filename = f"finding-{slug}.json"
 
-    payload = {
-        "kind": "bug_found",
-        "text": text,
-        "priority": "urgent" if severity_key in {"critical", "high"} else "normal",
-        "target": target,
-        "severity": severity,
-        "title": title,
-        "summary": summary,
-        "status": status,
-        "evidence": evidence,
-        "repo": repo,
-        "link": link,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-
-    if args.dry_run:
-        print(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True))
-        return 0
-
-    OUTBOX_DIR.mkdir(parents=True, exist_ok=True)
     pending = OUTBOX_DIR / filename
     sent = OUTBOX_DIR / "sent" / filename
-    if not args.force:
-        for existing in (pending, sent):
-            if existing.exists():
-                print(f"already notified: {filename} ({existing.parent.name})")
+    try:
+        with ledger_lock():
+            ledger = load_ledger()
+            findings = ledger.setdefault("findings", {})
+            if not args.force:
+                for existing in (pending, sent):
+                    if existing.exists():
+                        print(f"already notified: {filename} ({existing.parent.name})")
+                        return 0
+
+            now = datetime.now(timezone.utc).isoformat()
+            current = {
+                "estimate": estimate,
+                "target": target,
+                "title": title,
+                "severity": severity,
+                "status": status,
+                "evidence": evidence,
+                "repo": repo,
+                "updated_at": now,
+            }
+            updated_findings = dict(findings)
+            updated_findings[dedupe_key] = current
+            cumulative = sum(
+                (to_decimal(item.get("estimate")) for item in updated_findings.values()),
+                Decimal(0),
+            )
+            text = format_text(
+                target=target,
+                severity=severity,
+                title=title,
+                status=status,
+                link=link,
+                estimate=estimate,
+                cumulative=cumulative,
+            )
+            payload = {
+                "kind": "bug_found",
+                "text": text,
+                "priority": "urgent" if severity_key in {"critical", "high"} else "normal",
+                "target": target,
+                "severity": severity,
+                "title": title,
+                "summary": summary,
+                "status": status,
+                "evidence": evidence,
+                "repo": repo,
+                "link": link,
+                "bounty_estimate": estimate,
+                "cumulative_bounty": (
+                    int(cumulative)
+                    if cumulative == cumulative.to_integral_value()
+                    else float(cumulative)
+                ),
+                "created_at": now,
+            }
+
+            if args.dry_run:
+                print(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True))
                 return 0
 
-    fd, temporary = tempfile.mkstemp(prefix=f".{filename}.", dir=str(OUTBOX_DIR))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, ensure_ascii=False, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, pending)
-    finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-    print(f"queued: {pending}")
+            ledger["version"] = 1
+            ledger["updated_at"] = now
+            ledger["findings"] = updated_findings
+            atomic_write_json(BOUNTIES_FILE, ledger)
+            atomic_write_json(pending, payload)
+    except ValueError as error:
+        print(f"assistant-notify-finding: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"queued: {pending} (est {format_usd(estimate)}, cumulative {format_usd(cumulative)})"
+    )
     return 0
 
 

@@ -70,10 +70,12 @@ sudo bash assistant/t3/install.sh \
 That installs the forced-command wrapper, creates the outbox, and adds
 `authorized_keys` entries with `permitopen` / `command=` restrictions. It also
 installs `/usr/local/bin/assistant-notify-finding`, which bug-bounty agents
-call to queue a concise Telegram alert (severity, target, one-line title, and a
-GitHub report link) when they verify a new finding; it only accepts
-`--repo bug-bounty`, writes one atomic JSON item to `~/.assistant/outbox/`
-(deduped by evidence path), and the sentinel forwards it within a minute.
+call after Gemini Neon review to queue a concise Telegram alert (severity,
+target, one-line title, GitHub report link, estimated USD bounty, and cumulative
+bounty) when they verify a new finding; it only accepts `--repo bug-bounty`,
+requires `--bounty-estimate`, tracks estimates in `~/.assistant/finding-bounties.json`
+(deduped by evidence path), writes one atomic JSON item to
+`~/.assistant/outbox/`, and the sentinel forwards it within a minute.
 Auto-generated links require the report to be pushed to `main`. T3 thread state
 notifications are off by default (`T3_THREAD_NOTIFICATIONS=0`); only outbox
 alerts are forwarded.
