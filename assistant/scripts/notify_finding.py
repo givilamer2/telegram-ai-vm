@@ -45,7 +45,8 @@ REPO_URLS = {
     "bug-bounty": "https://github.com/givilamer2/bug-bounty/blob/main/",
 }
 LOCATION_RE = re.compile(
-    r"^(hackerone|google-bbp)/(claimable|non-claimable|submitted)/([^/]+)(?:/|$)"
+    r"^(hackerone|google-bbp)/(claimable|to_review|non-claimable|submitted)"
+    r"/([^/]+)(?:/|$)"
 )
 SUBMISSION_URL_RE = re.compile(
     r"https?://(?:issuetracker\.google\.com/issues/\d+|hackerone\.com/reports/\d+)"
@@ -294,6 +295,7 @@ def format_text(
     cumulative,
     claimable: bool,
     reason: str,
+    state: str = "",
 ) -> str:
     emoji = SEVERITY_EMOJI.get(severity, "🔵")
     lines = [
@@ -319,15 +321,21 @@ def format_text(
         )
         footer.append(f"✅ {status}")
     else:
+        if state == "to_review":
+            label = "🔎 **In review:**"
+            footer_label = "🔎 In review"
+        else:
+            label = "⚠️ **Non-claimable:**"
+            footer_label = "❌ Non-claimable"
         lines.extend(
             [
-                f"> ⚠️ **Non-claimable:** {reason}",
+                f"> {label} {reason}",
                 "",
                 f"📈 **Cumulative bounty:** `{format_usd(cumulative)}`",
                 "",
             ]
         )
-        footer.append("❌ Non-claimable")
+        footer.append(footer_label)
         if status not in ("Verified", "Candidate"):
             footer.append(f"📤 {status}")
     lines.append(" · ".join(footer))
@@ -461,17 +469,21 @@ def main(argv: list[str] | None = None) -> int:
     if not location:
         print(
             "assistant-notify-finding: evidence must live under "
-            "<scope>/{claimable,non-claimable,submitted}/; move the finding "
-            "folder with git mv first",
+            "<scope>/{claimable,to_review,non-claimable,submitted}/; move the "
+            "finding folder with git mv first",
             file=sys.stderr,
         )
         return 2
     _scope, state, _bug = location
-    allowed_states = ("claimable", "submitted") if claimable else ("non-claimable", "submitted")
+    allowed_states = (
+        ("claimable", "submitted")
+        if claimable
+        else ("to_review", "non-claimable", "submitted")
+    )
     if state not in allowed_states:
         print(
             f"assistant-notify-finding: --claimable {'yes' if claimable else 'no'} "
-            f"findings must live under <scope>/{allowed_states[0]}/ (or submitted/); "
+            f"findings must live under <scope>/{{{','.join(allowed_states)}}}/; "
             "move the finding folder first",
             file=sys.stderr,
         )
@@ -570,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
                 cumulative=cumulative,
                 claimable=claimable,
                 reason=reason,
+                state=state,
             )
             payload = {
                 "kind": "bug_found",
@@ -607,7 +620,12 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         print(f"assistant-notify-finding: {error}", file=sys.stderr)
         return 1
-    mode = "claimable" if claimable else "non-claimable"
+    if claimable:
+        mode = "claimable"
+    elif state == "to_review":
+        mode = "to-review"
+    else:
+        mode = "non-claimable"
     print(
         f"queued: {pending} ({mode}, cumulative claimable {format_usd(cumulative)})"
     )

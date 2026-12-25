@@ -194,7 +194,28 @@ class NotifyFindingTests(unittest.TestCase):
         args.extend(["--reason", "not claimable"])
         result = self.run_script(*args)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("<scope>/non-claimable/", result.stderr)
+        self.assertIn(
+            "<scope>/{to_review,non-claimable,submitted}/",
+            result.stderr,
+        )
+
+    def test_to_review_alert_renders_in_review(self):
+        args = self.base_args()
+        args[args.index("--evidence") + 1] = (
+            "hackerone/to_review/omarchy-needs-work_bug/report.md"
+        )
+        args[args.index("--claimable") + 1] = "no"
+        args.extend(["--reason", "Needs live repro; re-review scheduled."])
+        args[args.index("--bounty-estimate") + 1] = "0"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
+        self.assertIn("> 🔎 **In review:** Needs live repro; re-review scheduled.", payload["text"])
+        self.assertIn("🔎 In review", payload["text"])
+        self.assertNotIn("❌ Non-claimable", payload["text"])
+        self.assertIn("to-review", result.stdout)
+        ledger = json.loads((self.root / "finding-bounties.json").read_text())
+        self.assertEqual(ledger["findings"], {})
 
     def test_submitted_path_is_allowed_and_keeps_stable_finding_key(self):
         self.assertEqual(self.run_script(*self.base_args()).returncode, 0)
@@ -299,6 +320,7 @@ class NotifyFindingTests(unittest.TestCase):
     def test_rejects_unclassified_or_non_claimable_evidence(self):
         for evidence in (
             "hackerone/omarchy-pam-env-path-lpe_bug/report.md",
+            "hackerone/to_review/omarchy-needs-work_bug/report.md",
             "hackerone/non-claimable/omarchy-migration-path-lpe_bug/report.md",
             "google-bbp/flow-tools-preconnect-exfil_bug/report.md",
         ):

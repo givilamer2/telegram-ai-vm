@@ -75,10 +75,12 @@ target, one-line title, GitHub report link, plus either estimated/cumulative
 bounty or the non-claimable reason) when they verify a new finding; it only
 accepts `--repo bug-bounty`. Claimable alerts need `--claimable yes
 --bounty-estimate >0` with evidence under `<scope>/claimable/` or
-`<scope>/submitted/`; non-claimable alerts need `--claimable no --reason ...`
-with evidence under `<scope>/non-claimable/` or `<scope>/submitted/`. Submitted
-alerts require/auto-detect a submission URL (`--submission-url` or
-`submission.md`/JSON) and show the Submission link plus the Report link. It tracks
+`<scope>/submitted/`; non-claimable/in-review alerts need `--claimable no
+--reason ...` with evidence under `<scope>/to_review/`, `<scope>/non-claimable/`
+or `<scope>/submitted/` (to-review evidence renders `🔎 In review` instead of
+`❌ Non-claimable`). Submitted alerts require/auto-detect a submission URL
+(`--submission-url` or `submission.md`/JSON) and show the Submission link plus
+the Report link. It tracks
 claimable estimates in `~/.assistant/finding-bounties.json` (stable across
 folder moves), writes one atomic JSON item to `~/.assistant/outbox/`, and the
 sentinel forwards it within a minute. Auto-generated links require the report
