@@ -71,16 +71,17 @@ That installs the forced-command wrapper, creates the outbox, and adds
 `authorized_keys` entries with `permitopen` / `command=` restrictions. It also
 installs `/usr/local/bin/assistant-notify-finding`, which bug-bounty agents
 call after Gemini Neon review to queue a concise Telegram alert (severity,
-target, one-line title, GitHub report link, estimated USD bounty, and cumulative
-bounty) when they verify a new finding; it only accepts `--repo bug-bounty`,
-requires `--claimable yes --bounty-estimate >0` with evidence under
-`<scope>/claimable/` (not-claimable findings queue nothing and live under
-`<scope>/non-claimable/`), tracks estimates in `~/.assistant/finding-bounties.json`
-(deduped by evidence path), writes one atomic JSON item to
-`~/.assistant/outbox/`, and the sentinel forwards it within a minute.
-Auto-generated links require the report to be pushed to `main`. T3 thread state
-notifications are off by default (`T3_THREAD_NOTIFICATIONS=0`); only outbox
-alerts are forwarded.
+target, one-line title, GitHub report link, plus either estimated/cumulative
+bounty or the non-claimable reason) when they verify a new finding; it only
+accepts `--repo bug-bounty`. Claimable alerts need `--claimable yes
+--bounty-estimate >0` with evidence under `<scope>/claimable/` or
+`<scope>/submitted/`; non-claimable alerts need `--claimable no --reason ...`
+with evidence under `<scope>/non-claimable/` or `<scope>/submitted/`. It tracks
+claimable estimates in `~/.assistant/finding-bounties.json` (stable across
+folder moves), writes one atomic JSON item to `~/.assistant/outbox/`, and the
+sentinel forwards it within a minute. Auto-generated links require the report
+to be pushed to `main`. T3 thread state notifications are off by default
+(`T3_THREAD_NOTIFICATIONS=0`); only outbox alerts are forwarded.
 
 `t3-projects.json` must list every project the bot launches tasks in, plus
 `~/.t3/scratch` for no-project tasks. The sentinel only polls those paths, so a

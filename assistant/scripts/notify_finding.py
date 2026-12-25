@@ -44,7 +44,9 @@ PROJECTS_DIR = Path(
 REPO_URLS = {
     "bug-bounty": "https://github.com/givilamer2/bug-bounty/blob/main/",
 }
-CLAIMABLE_PREFIXES = ("hackerone/claimable/", "google-bbp/claimable/")
+LOCATION_RE = re.compile(
+    r"^(hackerone|google-bbp)/(claimable|non-claimable|submitted)/([^/]+)(?:/|$)"
+)
 
 SEVERITIES = {
     "critical": "Critical",
@@ -186,6 +188,21 @@ def atomic_write_json(path: Path, data) -> None:
             pass
 
 
+def parse_location(evidence: str) -> tuple[str, str, str] | None:
+    match = LOCATION_RE.match(evidence)
+    if not match:
+        return None
+    return match.group(1), match.group(2), match.group(3)
+
+
+def finding_key(repo: str, evidence: str) -> str:
+    location = parse_location(evidence)
+    if location:
+        scope, _state, bug = location
+        return f"{repo}|{scope}/{bug}".lower()
+    return f"{repo}|{evidence}".lower()
+
+
 def report_link(repo: str, evidence: str, explicit: str) -> str:
     if explicit:
         return explicit
@@ -242,16 +259,26 @@ def format_text(
     link: str,
     estimate,
     cumulative,
+    claimable: bool,
+    reason: str,
 ) -> str:
     lines = [f"**{severity} bug — {target}**", title]
     footer = []
     if link:
         footer.append(f"[Open report]({link})")
-    footer.append(status)
-    lines.append(" · ".join(footer))
-    lines.append(
-        f"Est. bounty: {format_usd(estimate)} · Cumulative bounty: {format_usd(cumulative)}"
-    )
+    if claimable:
+        footer.append(status)
+        lines.append(" · ".join(footer))
+        lines.append(
+            f"Est. bounty: {format_usd(estimate)} · Cumulative bounty: {format_usd(cumulative)}"
+        )
+    else:
+        footer.append("Non-claimable")
+        if status not in ("Verified", "Candidate"):
+            footer.append(status)
+        lines.append(" · ".join(footer))
+        lines.append(f"Reason: {reason}")
+        lines.append(f"Cumulative bounty: {format_usd(cumulative)}")
     return "\n".join(lines)
 
 
@@ -295,12 +322,17 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         type=str.lower,
         choices=["yes", "no"],
-        help="Whether the Gemini Neon reviewer confirmed the bug is claimable; only 'yes' alerts",
+        help="Whether the Gemini Neon reviewer confirmed the bug is claimable",
+    )
+    parser.add_argument(
+        "--reason",
+        default="",
+        help="Why the finding is non-claimable (required for --claimable no)",
     )
     parser.add_argument(
         "--bounty-estimate",
         required=True,
-        help="Estimated bounty in USD (e.g. 1500); must be > 0 when claimable",
+        help="Estimated bounty in USD (e.g. 1500); must be > 0 when claimable yes",
     )
     parser.add_argument(
         "--link",
@@ -333,13 +365,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    if args.claimable != "yes":
-        print("not claimable: no Telegram alert queued")
-        return 0
-
+    claimable = args.claimable == "yes"
     target = clean_flat(args.target, 60)
     title = clean_flat(args.title, 180)
     summary = clean_flat(args.summary, 1200)
+    reason = clean_flat(args.reason, 400)
     explicit_link = clean_flat(args.link, 400)
     if not (target and title):
         print("assistant-notify-finding: target and title must not be empty", file=sys.stderr)
@@ -363,12 +393,28 @@ def main(argv: list[str] | None = None) -> int:
     if not evidence:
         print("assistant-notify-finding: evidence must not be empty", file=sys.stderr)
         return 2
-    if not evidence.startswith(CLAIMABLE_PREFIXES):
+    location = parse_location(evidence)
+    if not location:
         print(
-            "assistant-notify-finding: claimable findings must live under "
-            "hackerone/claimable/ or google-bbp/claimable/; move the finding "
-            "folder there with git mv first (non-claimable findings belong in "
-            "non-claimable/ and are never alerted)",
+            "assistant-notify-finding: evidence must live under "
+            "<scope>/{claimable,non-claimable,submitted}/; move the finding "
+            "folder with git mv first",
+            file=sys.stderr,
+        )
+        return 2
+    _scope, state, _bug = location
+    allowed_states = ("claimable", "submitted") if claimable else ("non-claimable", "submitted")
+    if state not in allowed_states:
+        print(
+            f"assistant-notify-finding: --claimable {'yes' if claimable else 'no'} "
+            f"findings must live under <scope>/{allowed_states[0]}/ (or submitted/); "
+            "move the finding folder first",
+            file=sys.stderr,
+        )
+        return 2
+    if not claimable and not reason:
+        print(
+            "assistant-notify-finding: --reason is required for --claimable no",
             file=sys.stderr,
         )
         return 2
@@ -378,10 +424,10 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         print(f"assistant-notify-finding: {error}", file=sys.stderr)
         return 2
-    if estimate <= 0:
+    if claimable and estimate <= 0:
         print(
             "assistant-notify-finding: bounty estimate must be greater than $0 "
-            "for a claimable finding; not-claimable findings must not be alerted",
+            "for a claimable finding",
             file=sys.stderr,
         )
         return 2
@@ -395,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"assistant-notify-finding: {error}", file=sys.stderr)
             return 1
 
-    dedupe_key = f"{repo}|{evidence}".lower()
+    dedupe_key = finding_key(repo, evidence)
     explicit_id = clean_flat(args.id, 80)
     if explicit_id:
         if not ID_RE.match(explicit_id):
@@ -430,7 +476,10 @@ def main(argv: list[str] | None = None) -> int:
                 "updated_at": now,
             }
             updated_findings = dict(findings)
-            updated_findings[dedupe_key] = current
+            if claimable:
+                updated_findings[dedupe_key] = current
+            else:
+                updated_findings.pop(dedupe_key, None)
             cumulative = sum(
                 (to_decimal(item.get("estimate")) for item in updated_findings.values()),
                 Decimal(0),
@@ -443,6 +492,8 @@ def main(argv: list[str] | None = None) -> int:
                 link=link,
                 estimate=estimate,
                 cumulative=cumulative,
+                claimable=claimable,
+                reason=reason,
             )
             payload = {
                 "kind": "bug_found",
@@ -456,6 +507,8 @@ def main(argv: list[str] | None = None) -> int:
                 "evidence": evidence,
                 "repo": repo,
                 "link": link,
+                "claimable": claimable,
+                "reason": reason,
                 "bounty_estimate": estimate,
                 "cumulative_bounty": (
                     int(cumulative)
@@ -477,8 +530,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         print(f"assistant-notify-finding: {error}", file=sys.stderr)
         return 1
+    mode = "claimable" if claimable else "non-claimable"
     print(
-        f"queued: {pending} (est {format_usd(estimate)}, cumulative {format_usd(cumulative)})"
+        f"queued: {pending} ({mode}, cumulative claimable {format_usd(cumulative)})"
     )
     return 0
 

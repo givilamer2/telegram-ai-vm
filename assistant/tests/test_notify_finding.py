@@ -137,14 +137,79 @@ class NotifyFindingTests(unittest.TestCase):
             args[args.index("--bounty-estimate") + 1] = bad
             self.assertEqual(self.run_script(*args).returncode, 2)
 
-    def test_not_claimable_does_not_alert(self):
+    def test_non_claimable_alert_includes_reason_without_affecting_cumulative(self):
+        self.assertEqual(self.run_script(*self.base_args()).returncode, 0)
         args = self.base_args()
+        args[args.index("--evidence") + 1] = (
+            "hackerone/non-claimable/omarchy-migration-path-lpe_bug/report.md"
+        )
+        args[args.index("--title") + 1] = "Migration sudo env PATH is hardening only"
         args[args.index("--claimable") + 1] = "no"
+        args.extend(["--reason", "Same-user hardening only; no privilege boundary ($0)."])
+        args[args.index("--bounty-estimate") + 1] = "0"
         result = self.run_script(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("no Telegram alert queued", result.stdout)
-        self.assertFalse(self.outbox.exists())
-        self.assertFalse((self.root / "finding-bounties.json").exists())
+        payloads = [
+            json.loads(path.read_text())
+            for path in self.outbox.glob("finding-*.json")
+        ]
+        non = next(p for p in payloads if p["title"].startswith("Migration"))
+        self.assertEqual(non["claimable"], False)
+        self.assertEqual(
+            non["text"],
+            "**High bug — Omarchy (HackerOne)**\n"
+            "Migration sudo env PATH is hardening only\n"
+            "[Open report](https://github.com/givilamer2/bug-bounty/blob/main/"
+            "hackerone/non-claimable/omarchy-migration-path-lpe_bug/report.md) "
+            "· Non-claimable\n"
+            "Reason: Same-user hardening only; no privilege boundary ($0).\n"
+            "Cumulative bounty: $1,500",
+        )
+        ledger = json.loads((self.root / "finding-bounties.json").read_text())
+        self.assertEqual(len(ledger["findings"]), 1)
+
+    def test_non_claimable_requires_reason(self):
+        args = self.base_args()
+        args[args.index("--evidence") + 1] = (
+            "hackerone/non-claimable/omarchy-migration-path-lpe_bug/report.md"
+        )
+        args[args.index("--claimable") + 1] = "no"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--reason is required", result.stderr)
+
+    def test_non_claimable_rejects_claimable_folder(self):
+        args = self.base_args()
+        args[args.index("--claimable") + 1] = "no"
+        args.extend(["--reason", "not claimable"])
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("<scope>/non-claimable/", result.stderr)
+
+    def test_submitted_path_is_allowed_and_keeps_stable_finding_key(self):
+        self.assertEqual(self.run_script(*self.base_args()).returncode, 0)
+        args = [*self.base_args(), "--force"]
+        args[args.index("--evidence") + 1] = (
+            "hackerone/submitted/omarchy-pam-env-path-lpe_bug/report.md"
+        )
+        args[args.index("--bounty-estimate") + 1] = "2000"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ledger = json.loads((self.root / "finding-bounties.json").read_text())
+        self.assertEqual(len(ledger["findings"]), 1)
+        self.assertEqual(list(ledger["findings"].values())[0]["estimate"], 2000)
+
+    def test_non_claimable_submitted_path(self):
+        args = self.base_args()
+        args[args.index("--evidence") + 1] = "google-bbp/submitted/flow_bug/report.md"
+        args[args.index("--claimable") + 1] = "no"
+        args[args.index("--status") + 1] = "submitted"
+        args.extend(["--reason", "Claimable borderline; submitted to Google VRP."])
+        args[args.index("--bounty-estimate") + 1] = "0"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
+        self.assertIn("· Non-claimable · Submitted", payload["text"])
 
     def test_absolute_evidence_normalizes_to_repo_relative(self):
         args = self.base_args()
