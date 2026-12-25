@@ -73,7 +73,8 @@ installs `/usr/local/bin/assistant-notify-finding`, which bug-bounty agents
 call after Gemini Neon review to queue a concise Telegram alert (severity,
 target, one-line title, GitHub report link, estimated USD bounty, and cumulative
 bounty) when they verify a new finding; it only accepts `--repo bug-bounty`,
-requires `--bounty-estimate`, tracks estimates in `~/.assistant/finding-bounties.json`
+requires `--claimable yes --bounty-estimate >0` (not-claimable findings queue
+nothing), tracks estimates in `~/.assistant/finding-bounties.json`
 (deduped by evidence path), writes one atomic JSON item to
 `~/.assistant/outbox/`, and the sentinel forwards it within a minute.
 Auto-generated links require the report to be pushed to `main`. T3 thread state

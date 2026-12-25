@@ -290,9 +290,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repository slug (inferred from cwd/path; only bug-bounty is accepted)",
     )
     parser.add_argument(
+        "--claimable",
+        required=True,
+        type=str.lower,
+        choices=["yes", "no"],
+        help="Whether the Gemini Neon reviewer confirmed the bug is claimable; only 'yes' alerts",
+    )
+    parser.add_argument(
         "--bounty-estimate",
         required=True,
-        help="Estimated bounty in USD (e.g. 1500); shown in Telegram and accumulated",
+        help="Estimated bounty in USD (e.g. 1500); must be > 0 when claimable",
     )
     parser.add_argument(
         "--link",
@@ -356,6 +363,16 @@ def main(argv: list[str] | None = None) -> int:
         estimate = parse_usd(args.bounty_estimate)
     except ValueError as error:
         print(f"assistant-notify-finding: {error}", file=sys.stderr)
+        return 2
+    if args.claimable != "yes":
+        print("not claimable: no Telegram alert queued")
+        return 0
+    if estimate <= 0:
+        print(
+            "assistant-notify-finding: bounty estimate must be greater than $0 "
+            "for a claimable finding; not-claimable findings must not be alerted",
+            file=sys.stderr,
+        )
         return 2
 
     severity = SEVERITIES[severity_key]

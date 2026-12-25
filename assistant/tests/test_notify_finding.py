@@ -41,6 +41,7 @@ class NotifyFindingTests(unittest.TestCase):
             "--summary", "An autologin user can execute a root PAM hook command.",
             "--evidence", "omarchy-recon/pam-env-path-lpe/report.md",
             "--repo", "bug-bounty",
+            "--claimable", "yes",
             "--bounty-estimate", "1500",
         ]
 
@@ -131,10 +132,19 @@ class NotifyFindingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
         self.assertEqual(payload["bounty_estimate"], 2500)
-        for bad in ("-1", "lots", ""):
+        for bad in ("-1", "0", "lots", ""):
             args = self.base_args()
             args[args.index("--bounty-estimate") + 1] = bad
             self.assertEqual(self.run_script(*args).returncode, 2)
+
+    def test_not_claimable_does_not_alert(self):
+        args = self.base_args()
+        args[args.index("--claimable") + 1] = "no"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no Telegram alert queued", result.stdout)
+        self.assertFalse(self.outbox.exists())
+        self.assertFalse((self.root / "finding-bounties.json").exists())
 
     def test_absolute_evidence_normalizes_to_repo_relative(self):
         args = self.base_args()
