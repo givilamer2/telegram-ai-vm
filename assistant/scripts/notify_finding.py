@@ -44,6 +44,7 @@ PROJECTS_DIR = Path(
 REPO_URLS = {
     "bug-bounty": "https://github.com/givilamer2/bug-bounty/blob/main/",
 }
+CLAIMABLE_PREFIXES = ("hackerone/claimable/", "google-bbp/claimable/")
 
 SEVERITIES = {
     "critical": "Critical",
@@ -332,6 +333,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    if args.claimable != "yes":
+        print("not claimable: no Telegram alert queued")
+        return 0
+
     target = clean_flat(args.target, 60)
     title = clean_flat(args.title, 180)
     summary = clean_flat(args.summary, 1200)
@@ -358,15 +363,21 @@ def main(argv: list[str] | None = None) -> int:
     if not evidence:
         print("assistant-notify-finding: evidence must not be empty", file=sys.stderr)
         return 2
+    if not evidence.startswith(CLAIMABLE_PREFIXES):
+        print(
+            "assistant-notify-finding: claimable findings must live under "
+            "hackerone/claimable/ or google-bbp/claimable/; move the finding "
+            "folder there with git mv first (non-claimable findings belong in "
+            "non-claimable/ and are never alerted)",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         estimate = parse_usd(args.bounty_estimate)
     except ValueError as error:
         print(f"assistant-notify-finding: {error}", file=sys.stderr)
         return 2
-    if args.claimable != "yes":
-        print("not claimable: no Telegram alert queued")
-        return 0
     if estimate <= 0:
         print(
             "assistant-notify-finding: bounty estimate must be greater than $0 "

@@ -39,7 +39,7 @@ class NotifyFindingTests(unittest.TestCase):
             "--status", "verified",
             "--title", "Local root via PAM PATH",
             "--summary", "An autologin user can execute a root PAM hook command.",
-            "--evidence", "omarchy-recon/pam-env-path-lpe/report.md",
+            "--evidence", "hackerone/claimable/omarchy-pam-env-path-lpe_bug/report.md",
             "--repo", "bug-bounty",
             "--claimable", "yes",
             "--bounty-estimate", "1500",
@@ -60,7 +60,7 @@ class NotifyFindingTests(unittest.TestCase):
             "**High bug — Omarchy (HackerOne)**\n"
             "Local root via PAM PATH\n"
             "[Open report](https://github.com/givilamer2/bug-bounty/blob/main/"
-            "omarchy-recon/pam-env-path-lpe/report.md) · Verified\n"
+            "hackerone/claimable/omarchy-pam-env-path-lpe_bug/report.md) · Verified\n"
             "Est. bounty: $1,500 · Cumulative bounty: $1,500",
         )
         self.assertEqual(payload["bounty_estimate"], 1500)
@@ -100,7 +100,7 @@ class NotifyFindingTests(unittest.TestCase):
     def test_cumulative_adds_distinct_findings(self):
         self.assertEqual(self.run_script(*self.base_args()).returncode, 0)
         args = self.base_args()
-        args[args.index("--evidence") + 1] = "hackerone/other_bug/report.md"
+        args[args.index("--evidence") + 1] = "hackerone/claimable/other_bug/report.md"
         args[args.index("--title") + 1] = "Second finding"
         args[args.index("--bounty-estimate") + 1] = "2500"
         result = self.run_script(*args)
@@ -150,13 +150,17 @@ class NotifyFindingTests(unittest.TestCase):
         args = self.base_args()
         args[args.index("--repo") + 1] = "bug-bounty"
         args[args.index("--evidence") + 1] = str(
-            self.projects_dir / "bug-bounty/omarchy-recon/pam-env-path-lpe/report.md"
+            self.projects_dir
+            / "bug-bounty/hackerone/claimable/omarchy-pam-env-path-lpe_bug/report.md"
         )
         # Dedupe key is stable regardless of relative vs absolute evidence.
         result = self.run_script(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
-        self.assertEqual(payload["evidence"], "omarchy-recon/pam-env-path-lpe/report.md")
+        self.assertEqual(
+            payload["evidence"],
+            "hackerone/claimable/omarchy-pam-env-path-lpe_bug/report.md",
+        )
         again = self.run_script(*self.base_args())
         self.assertIn("already notified", again.stdout)
 
@@ -166,6 +170,30 @@ class NotifyFindingTests(unittest.TestCase):
         result = self.run_script(*args)
         self.assertEqual(result.returncode, 2)
         self.assertIn("only for the bug-bounty repository", result.stderr)
+
+    def test_rejects_unclassified_or_non_claimable_evidence(self):
+        for evidence in (
+            "hackerone/omarchy-pam-env-path-lpe_bug/report.md",
+            "hackerone/non-claimable/omarchy-migration-path-lpe_bug/report.md",
+            "google-bbp/flow-tools-preconnect-exfil_bug/report.md",
+        ):
+            args = self.base_args()
+            args[args.index("--evidence") + 1] = evidence
+            result = self.run_script(*args)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("must live under", result.stderr)
+
+    def test_accepts_google_claimable_path(self):
+        args = self.base_args()
+        args[args.index("--evidence") + 1] = "google-bbp/claimable/flow_bug/report.md"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
+        self.assertIn(
+            "https://github.com/givilamer2/bug-bounty/blob/main/"
+            "google-bbp/claimable/flow_bug/report.md",
+            payload["text"],
+        )
 
     def test_rejects_unknown_severity_and_status(self):
         args = self.base_args()
@@ -183,7 +211,7 @@ class NotifyFindingTests(unittest.TestCase):
         repo_dir = self.projects_dir / "bug-bounty"
         repo_dir.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", "-b", "main", str(repo_dir)], check=True)
-        report = repo_dir / "omarchy-recon/pam-env-path-lpe/report.md"
+        report = repo_dir / "hackerone/claimable/omarchy-pam-env-path-lpe_bug/report.md"
         report.parent.mkdir(parents=True)
         report.write_text("# report\n", encoding="utf-8")
         result = self.run_script(*self.base_args())
