@@ -11,6 +11,7 @@ Environment=HOME=/var/lib/telegram-assistant
 Environment=ASSISTANT_STATE_DIR=/var/lib/telegram-assistant/agents/assistant/workspace/state
 Environment=ASSISTANT_CONFIG_DIR=/var/lib/telegram-assistant
 Environment=ASSISTANT_SECRETS_FILE=/etc/telegram-assistant/secrets.env
+Environment=T3_THREAD_NOTIFICATIONS=0
 EnvironmentFile=-/etc/telegram-assistant/secrets.env
 ExecStart=/opt/telegram-assistant/venv/bin/python /opt/telegram-assistant/scripts/proactive.py
 Restart=always

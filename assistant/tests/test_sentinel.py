@@ -1,7 +1,9 @@
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -54,7 +56,11 @@ class SentinelTests(unittest.TestCase):
 
     def test_baseline_then_waiting_then_completed(self):
         stats = t3_sentinel.run_once(
-            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=True
+            db=self.db,
+            query_fn=self.query,
+            notify_fn=self.notify,
+            baseline=True,
+            thread_notifications=True,
         )
         self.assertEqual(stats["notified"], 0)
         self.assertTrue((self.root / "t3.json").exists())
@@ -63,7 +69,11 @@ class SentinelTests(unittest.TestCase):
         self.threads[0]["updatedAt"] = "2026-01-01T10:05:00Z"
         self.threads[0]["blockedOnThreadWait"] = True
         stats = t3_sentinel.run_once(
-            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+            db=self.db,
+            query_fn=self.query,
+            notify_fn=self.notify,
+            baseline=False,
+            thread_notifications=True,
         )
         self.assertEqual(stats["notified"], 1)
         self.assertIn("waiting", self.sent[-1][0])
@@ -73,7 +83,11 @@ class SentinelTests(unittest.TestCase):
         self.threads[0]["blockedOnThreadWait"] = False
         self.threads[0]["updatedAt"] = "2026-01-01T10:10:00Z"
         stats = t3_sentinel.run_once(
-            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+            db=self.db,
+            query_fn=self.query,
+            notify_fn=self.notify,
+            baseline=False,
+            thread_notifications=True,
         )
         self.assertEqual(stats["notified"], 1)
         self.assertIn("Done", self.sent[-1][0])
@@ -82,23 +96,58 @@ class SentinelTests(unittest.TestCase):
 
     def test_metadata_update_does_not_renotify_completed_run(self):
         stats = t3_sentinel.run_once(
-            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+            db=self.db,
+            query_fn=self.query,
+            notify_fn=self.notify,
+            baseline=False,
+            thread_notifications=True,
         )
         self.assertEqual(stats["notified"], 1)
 
         # Opening or editing the thread changes updatedAt, not the run: no spam.
         self.threads[0]["updatedAt"] = "2026-01-01T11:00:00Z"
         stats = t3_sentinel.run_once(
-            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+            db=self.db,
+            query_fn=self.query,
+            notify_fn=self.notify,
+            baseline=False,
+            thread_notifications=True,
         )
         self.assertEqual(stats["notified"], 0)
 
         # A genuinely new run is a new completion and should notify once.
         self.threads[0]["latestRunId"] = "run-2"
         stats = t3_sentinel.run_once(
-            db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+            db=self.db,
+            query_fn=self.query,
+            notify_fn=self.notify,
+            baseline=False,
+            thread_notifications=True,
         )
         self.assertEqual(stats["notified"], 1)
+
+    def test_thread_notifications_are_disabled_by_default(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("T3_THREAD_NOTIFICATIONS", None)
+            stats = t3_sentinel.run_once(
+                db=self.db, query_fn=self.query, notify_fn=self.notify, baseline=False
+            )
+        self.assertEqual(stats["notified"], 0)
+        self.assertEqual(self.sent, [])
+        self.assertFalse((self.root / "t3.json").exists())
+
+    def test_disabled_thread_updates_still_forward_outbox(self):
+        self.outbox = [{"name": "finding.json", "payload": {"text": "New bug found"}}]
+        stats = t3_sentinel.run_once(
+            db=self.db,
+            query_fn=self.query,
+            notify_fn=self.notify,
+            baseline=False,
+            thread_notifications=False,
+        )
+        self.assertEqual(stats["notified"], 1)
+        self.assertEqual(self.sent[0][0], "New bug found")
+        self.assertEqual(self.acked, ["outbox-ack finding.json"])
 
     def test_outbox_is_acked_after_send(self):
         self.outbox = [

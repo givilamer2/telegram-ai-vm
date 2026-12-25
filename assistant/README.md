@@ -73,7 +73,8 @@ installs `/usr/local/bin/assistant-notify-finding`, which bug-bounty and pentest
 agents call to queue a Telegram alert with the target, severity, impact, status,
 and evidence path when they verify a new finding; it writes one atomic JSON item
 to `~/.assistant/outbox/` (deduped by repo + evidence path) and the sentinel
-forwards it within a minute.
+forwards it within a minute. T3 thread state notifications are off by default
+(`T3_THREAD_NOTIFICATIONS=0`); only outbox alerts are forwarded.
 
 `t3-projects.json` must list every project the bot launches tasks in, plus
 `~/.t3/scratch` for no-project tasks. The sentinel only polls those paths, so a

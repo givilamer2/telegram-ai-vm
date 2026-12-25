@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Deterministic T3 task sentinel and outbox forwarder.
+"""Deterministic T3 outbox forwarder and optional thread sentinel.
 
-Runs on the free VM, polls the T3 VM through the restricted SSH query key, and
-sends Telegram messages only when a thread changes state. No LLM is involved.
+Runs on the free VM and polls the T3 VM through the restricted SSH query key.
+Outbox alerts (for example verified bug findings) are always forwarded; T3
+thread state messages are opt-in via T3_THREAD_NOTIFICATIONS=1. No LLM is involved.
 """
 
 from __future__ import annotations
@@ -178,6 +179,16 @@ def key_for(thread: dict, pending: int) -> str:
     )
 
 
+def thread_notifications_enabled() -> bool:
+    """T3 thread state messages are opt-in; outbox forwarding is always on."""
+    return os.environ.get("T3_THREAD_NOTIFICATIONS", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def run_once(
     *,
     db: sqlite3.Connection,
@@ -185,15 +196,25 @@ def run_once(
     query_fn=query,
     baseline: bool | None = None,
     dry_run: bool = False,
+    thread_notifications: bool | None = None,
 ) -> dict:
-    threads = query_fn("threads")
-    if not isinstance(threads, list):
-        raise RuntimeError("threads query did not return a list")
+    if thread_notifications is None:
+        thread_notifications = thread_notifications_enabled()
+    stats = {"seen": 0, "notified": 0, "baselined": 0, "errors": 0}
+    threads = []
+    if thread_notifications:
+        try:
+            threads = query_fn("threads")
+            if not isinstance(threads, list):
+                raise RuntimeError("threads query did not return a list")
+        except RuntimeError as error:
+            log(f"threads query failed: {error}")
+            stats["errors"] += 1
+            threads = []
     existing_count = db.execute("SELECT COUNT(*) FROM threads").fetchone()[0]
     if baseline is None:
         baseline = existing_count == 0
 
-    stats = {"seen": 0, "notified": 0, "baselined": 0, "errors": 0}
     for thread in threads:
         if not isinstance(thread, dict) or not thread.get("threadId"):
             continue
@@ -283,14 +304,15 @@ def run_once(
         db.commit()
 
     # Keep a compact snapshot for the morning brief and status questions.
-    atomic_write_json(
-        STATE_DIR / "t3.json",
-        {
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-            "threads": threads,
-            "stats": stats,
-        },
-    )
+    if threads:
+        atomic_write_json(
+            STATE_DIR / "t3.json",
+            {
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "threads": threads,
+                "stats": stats,
+            },
+        )
 
     # Outbox items are results from T3-built tools. Ack only after a send.
     try:
