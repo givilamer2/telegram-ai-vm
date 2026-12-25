@@ -47,6 +47,10 @@ REPO_URLS = {
 LOCATION_RE = re.compile(
     r"^(hackerone|google-bbp)/(claimable|non-claimable|submitted)/([^/]+)(?:/|$)"
 )
+SUBMISSION_URL_RE = re.compile(
+    r"https?://(?:issuetracker\.google\.com/issues/\d+|hackerone\.com/reports/\d+)"
+    r"(?:[/?#][^\s)\]>\"']*)?"
+)
 
 SEVERITIES = {
     "critical": "Critical",
@@ -212,6 +216,25 @@ def report_link(repo: str, evidence: str, explicit: str) -> str:
     return base + quote(evidence.lstrip("/"), safe="/")
 
 
+def discover_submission_url(repo: str, evidence: str) -> str:
+    finding_dir = (PROJECTS_DIR / repo / evidence).parent
+    if not finding_dir.is_dir():
+        return ""
+    candidates = [finding_dir / "submission.md", finding_dir / "README.md"]
+    candidates.extend(sorted(finding_dir.glob("*.json")))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")[:200000]
+        except OSError:
+            continue
+        match = SUBMISSION_URL_RE.search(text)
+        if match:
+            return match.group(0).rstrip(".,;)]")
+    return ""
+
+
 def report_is_pushed(repo: str, evidence: str) -> tuple[bool, str]:
     """Require auto-generated report links to exist on GitHub's main branch."""
     root = PROJECTS_DIR / repo
@@ -266,6 +289,7 @@ def format_text(
     title: str,
     status: str,
     link: str,
+    submission_url: str,
     estimate,
     cumulative,
     claimable: bool,
@@ -279,7 +303,11 @@ def format_text(
         "",
     ]
     footer = []
-    if link:
+    if submission_url:
+        footer.append(f"🔗 [Submission]({submission_url})")
+        if link:
+            footer.append(f"📄 [Report]({link})")
+    elif link:
         footer.append(f"🔗 [Open report]({link})")
     if claimable:
         lines.extend(
@@ -363,6 +391,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional https link override (defaults to the GitHub report URL)",
     )
+    parser.add_argument(
+        "--submission-url",
+        default="",
+        help="Submission URL for submitted findings (auto-detected from submission.md/json if omitted)",
+    )
     parser.add_argument("--id", default="", help="Optional stable id for deduplication")
     parser.add_argument("--force", action="store_true", help="Notify even if already queued/sent")
     parser.add_argument("--dry-run", action="store_true", help="Print the message without writing")
@@ -395,11 +428,18 @@ def main(argv: list[str] | None = None) -> int:
     summary = clean_flat(args.summary, 1200)
     reason = clean_flat(args.reason, 400)
     explicit_link = clean_flat(args.link, 400)
+    explicit_submission = clean_flat(args.submission_url, 400)
     if not (target and title):
         print("assistant-notify-finding: target and title must not be empty", file=sys.stderr)
         return 2
     if explicit_link and not explicit_link.startswith(("https://", "http://")):
         print("assistant-notify-finding: --link must be an http(s) URL", file=sys.stderr)
+        return 2
+    if explicit_submission and not explicit_submission.startswith(("https://", "http://")):
+        print(
+            "assistant-notify-finding: --submission-url must be an http(s) URL",
+            file=sys.stderr,
+        )
         return 2
 
     repo = clean_flat(args.repo, 80)
@@ -464,6 +504,17 @@ def main(argv: list[str] | None = None) -> int:
         if not pushed:
             print(f"assistant-notify-finding: {error}", file=sys.stderr)
             return 1
+    submission_url = ""
+    if state == "submitted":
+        submission_url = explicit_submission or discover_submission_url(repo, evidence)
+        if not submission_url:
+            print(
+                "assistant-notify-finding: submitted findings require a submission "
+                "URL; pass --submission-url <url> or record the HackerOne report / "
+                "Google IssueTracker URL in submission.md",
+                file=sys.stderr,
+            )
+            return 2
 
     dedupe_key = finding_key(repo, evidence)
     explicit_id = clean_flat(args.id, 80)
@@ -514,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
                 title=title,
                 status=status,
                 link=link,
+                submission_url=submission_url,
                 estimate=estimate,
                 cumulative=cumulative,
                 claimable=claimable,
@@ -531,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
                 "evidence": evidence,
                 "repo": repo,
                 "link": link,
+                "submission_url": submission_url,
                 "claimable": claimable,
                 "reason": reason,
                 "bounty_estimate": estimate,

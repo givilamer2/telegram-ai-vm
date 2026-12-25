@@ -198,7 +198,12 @@ class NotifyFindingTests(unittest.TestCase):
 
     def test_submitted_path_is_allowed_and_keeps_stable_finding_key(self):
         self.assertEqual(self.run_script(*self.base_args()).returncode, 0)
-        args = [*self.base_args(), "--force"]
+        args = [
+            *self.base_args(),
+            "--force",
+            "--submission-url",
+            "https://hackerone.com/reports/12345",
+        ]
         args[args.index("--evidence") + 1] = (
             "hackerone/submitted/omarchy-pam-env-path-lpe_bug/report.md"
         )
@@ -208,18 +213,63 @@ class NotifyFindingTests(unittest.TestCase):
         ledger = json.loads((self.root / "finding-bounties.json").read_text())
         self.assertEqual(len(ledger["findings"]), 1)
         self.assertEqual(list(ledger["findings"].values())[0]["estimate"], 2000)
+        payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
+        self.assertEqual(payload["submission_url"], "https://hackerone.com/reports/12345")
+        self.assertIn("🔗 [Submission](https://hackerone.com/reports/12345)", payload["text"])
+        self.assertIn("📄 [Report](", payload["text"])
 
     def test_non_claimable_submitted_path(self):
         args = self.base_args()
         args[args.index("--evidence") + 1] = "google-bbp/submitted/flow_bug/report.md"
         args[args.index("--claimable") + 1] = "no"
         args[args.index("--status") + 1] = "submitted"
-        args.extend(["--reason", "Claimable borderline; submitted to Google VRP."])
+        args.extend(
+            [
+                "--reason",
+                "Claimable borderline; submitted to Google VRP.",
+                "--submission-url",
+                "https://issuetracker.google.com/issues/123",
+            ]
+        )
         args[args.index("--bounty-estimate") + 1] = "0"
         result = self.run_script(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
-        self.assertIn("❌ Non-claimable · 📤 Submitted", payload["text"])
+        self.assertIn(
+            "🔗 [Submission](https://issuetracker.google.com/issues/123) · "
+            "📄 [Report](https://github.com/givilamer2/bug-bounty/blob/main/"
+            "google-bbp/submitted/flow_bug/report.md) · ❌ Non-claimable · 📤 Submitted",
+            payload["text"],
+        )
+
+    def test_submission_url_auto_detected_from_submission_md(self):
+        finding_dir = self.projects_dir / "bug-bounty/google-bbp/submitted/flow_bug"
+        finding_dir.mkdir(parents=True)
+        (finding_dir / "submission.md").write_text(
+            "- Bug Hunters report issue: https://issuetracker.google.com/issues/600636620\n",
+            encoding="utf-8",
+        )
+        args = self.base_args()
+        args[args.index("--evidence") + 1] = "google-bbp/submitted/flow_bug/report.md"
+        args[args.index("--claimable") + 1] = "no"
+        args[args.index("--status") + 1] = "submitted"
+        args.extend(["--reason", "Borderline."])
+        args[args.index("--bounty-estimate") + 1] = "0"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
+        self.assertEqual(
+            payload["submission_url"],
+            "https://issuetracker.google.com/issues/600636620",
+        )
+        self.assertIn("[Submission](https://issuetracker.google.com/issues/600636620)", payload["text"])
+
+    def test_submitted_requires_submission_url(self):
+        args = self.base_args()
+        args[args.index("--evidence") + 1] = "hackerone/submitted/new_bug/report.md"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("require a submission URL", result.stderr)
 
     def test_absolute_evidence_normalizes_to_repo_relative(self):
         args = self.base_args()
