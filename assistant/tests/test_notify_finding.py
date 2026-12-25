@@ -57,11 +57,15 @@ class NotifyFindingTests(unittest.TestCase):
         self.assertEqual(payload["repo"], "bug-bounty")
         self.assertEqual(
             payload["text"],
-            "**High bug — Omarchy (HackerOne)**\n"
-            "Local root via PAM PATH\n"
-            "[Open report](https://github.com/givilamer2/bug-bounty/blob/main/"
-            "hackerone/claimable/omarchy-pam-env-path-lpe_bug/report.md) · Verified\n"
-            "Est. bounty: $1,500 · Cumulative bounty: $1,500",
+            "🔴 **HIGH — Omarchy (HackerOne)**\n"
+            "\n"
+            "**Local root via PAM PATH**\n"
+            "\n"
+            "💰 **Est. bounty:** `$1,500`\n"
+            "📈 **Cumulative bounty:** `$1,500`\n"
+            "\n"
+            "🔗 [Open report](https://github.com/givilamer2/bug-bounty/blob/main/"
+            "hackerone/claimable/omarchy-pam-env-path-lpe_bug/report.md) · ✅ Verified",
         )
         self.assertEqual(payload["bounty_estimate"], 1500)
         self.assertEqual(payload["cumulative_bounty"], 1500)
@@ -110,7 +114,8 @@ class NotifyFindingTests(unittest.TestCase):
             for path in self.outbox.glob("finding-*.json")
         ]
         second = next(p for p in payloads if p["title"] == "Second finding")
-        self.assertIn("Est. bounty: $2,500 · Cumulative bounty: $4,000", second["text"])
+        self.assertIn("💰 **Est. bounty:** `$2,500`", second["text"])
+        self.assertIn("📈 **Cumulative bounty:** `$4,000`", second["text"])
         ledger = json.loads((self.root / "finding-bounties.json").read_text())
         self.assertEqual(len(ledger["findings"]), 2)
 
@@ -121,7 +126,8 @@ class NotifyFindingTests(unittest.TestCase):
         result = self.run_script(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
-        self.assertIn("Est. bounty: $2,000 · Cumulative bounty: $2,000", payload["text"])
+        self.assertIn("💰 **Est. bounty:** `$2,000`", payload["text"])
+        self.assertIn("📈 **Cumulative bounty:** `$2,000`", payload["text"])
         ledger = json.loads((self.root / "finding-bounties.json").read_text())
         self.assertEqual(len(ledger["findings"]), 1)
 
@@ -157,13 +163,17 @@ class NotifyFindingTests(unittest.TestCase):
         self.assertEqual(non["claimable"], False)
         self.assertEqual(
             non["text"],
-            "**High bug — Omarchy (HackerOne)**\n"
-            "Migration sudo env PATH is hardening only\n"
-            "[Open report](https://github.com/givilamer2/bug-bounty/blob/main/"
+            "🔴 **HIGH — Omarchy (HackerOne)**\n"
+            "\n"
+            "**Migration sudo env PATH is hardening only**\n"
+            "\n"
+            "> ⚠️ **Non-claimable:** Same-user hardening only; no privilege boundary ($0).\n"
+            "\n"
+            "📈 **Cumulative bounty:** `$1,500`\n"
+            "\n"
+            "🔗 [Open report](https://github.com/givilamer2/bug-bounty/blob/main/"
             "hackerone/non-claimable/omarchy-migration-path-lpe_bug/report.md) "
-            "· Non-claimable\n"
-            "Reason: Same-user hardening only; no privilege boundary ($0).\n"
-            "Cumulative bounty: $1,500",
+            "· ❌ Non-claimable",
         )
         ledger = json.loads((self.root / "finding-bounties.json").read_text())
         self.assertEqual(len(ledger["findings"]), 1)
@@ -209,7 +219,7 @@ class NotifyFindingTests(unittest.TestCase):
         result = self.run_script(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
-        self.assertIn("· Non-claimable · Submitted", payload["text"])
+        self.assertIn("❌ Non-claimable · 📤 Submitted", payload["text"])
 
     def test_absolute_evidence_normalizes_to_repo_relative(self):
         args = self.base_args()
@@ -304,7 +314,7 @@ class NotifyFindingTests(unittest.TestCase):
         args = [*self.base_args(), "--link", "https://example.com/bug", "--status", "candidate"]
         self.assertEqual(self.run_script(*args).returncode, 0)
         payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
-        self.assertIn("[Open report](https://example.com/bug) · Candidate", payload["text"])
+        self.assertIn("🔗 [Open report](https://example.com/bug) · ✅ Candidate", payload["text"])
 
     def test_summary_is_optional(self):
         args = self.base_args()
@@ -317,8 +327,8 @@ class NotifyFindingTests(unittest.TestCase):
     def test_dry_run_does_not_write(self):
         result = self.run_script(*self.base_args(), "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("High bug", result.stdout)
-        self.assertIn("Cumulative bounty: $1,500", result.stdout)
+        self.assertIn("🔴 **HIGH — Omarchy", result.stdout)
+        self.assertIn("📈 **Cumulative bounty:** `$1,500`", result.stdout)
         self.assertFalse(self.outbox.exists())
         self.assertFalse((self.root / "finding-bounties.json").exists())
 

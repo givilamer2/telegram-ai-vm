@@ -250,6 +250,15 @@ def report_is_pushed(repo: str, evidence: str) -> tuple[bool, str]:
     )
 
 
+SEVERITY_EMOJI = {
+    "Critical": "🚨",
+    "High": "🔴",
+    "Medium": "🟠",
+    "Low": "🟡",
+    "Info": "🔵",
+}
+
+
 def format_text(
     *,
     target: str,
@@ -262,23 +271,38 @@ def format_text(
     claimable: bool,
     reason: str,
 ) -> str:
-    lines = [f"**{severity} bug — {target}**", title]
+    emoji = SEVERITY_EMOJI.get(severity, "🔵")
+    lines = [
+        f"{emoji} **{severity.upper()} — {target}**",
+        "",
+        f"**{title}**",
+        "",
+    ]
     footer = []
     if link:
-        footer.append(f"[Open report]({link})")
+        footer.append(f"🔗 [Open report]({link})")
     if claimable:
-        footer.append(status)
-        lines.append(" · ".join(footer))
-        lines.append(
-            f"Est. bounty: {format_usd(estimate)} · Cumulative bounty: {format_usd(cumulative)}"
+        lines.extend(
+            [
+                f"💰 **Est. bounty:** `{format_usd(estimate)}`",
+                f"📈 **Cumulative bounty:** `{format_usd(cumulative)}`",
+                "",
+            ]
         )
+        footer.append(f"✅ {status}")
     else:
-        footer.append("Non-claimable")
+        lines.extend(
+            [
+                f"> ⚠️ **Non-claimable:** {reason}",
+                "",
+                f"📈 **Cumulative bounty:** `{format_usd(cumulative)}`",
+                "",
+            ]
+        )
+        footer.append("❌ Non-claimable")
         if status not in ("Verified", "Candidate"):
-            footer.append(status)
-        lines.append(" · ".join(footer))
-        lines.append(f"Reason: {reason}")
-        lines.append(f"Cumulative bounty: {format_usd(cumulative)}")
+            footer.append(f"📤 {status}")
+    lines.append(" · ".join(footer))
     return "\n".join(lines)
 
 
