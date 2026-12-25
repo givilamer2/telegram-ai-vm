@@ -15,9 +15,14 @@ class NotifyFindingTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.outbox = self.root / "outbox"
+        self.projects_dir = self.root / "projects"
 
     def run_script(self, *args):
-        env = {**os.environ, "ASSISTANT_OUTBOX_DIR": str(self.outbox)}
+        env = {
+            **os.environ,
+            "ASSISTANT_OUTBOX_DIR": str(self.outbox),
+            "ASSISTANT_PROJECTS_DIR": str(self.projects_dir),
+        }
         return subprocess.run(
             [sys.executable, str(SCRIPT), *args],
             env=env,
@@ -47,10 +52,17 @@ class NotifyFindingTests(unittest.TestCase):
         self.assertEqual(payload["severity"], "High")
         self.assertEqual(payload["status"], "Verified")
         self.assertEqual(payload["repo"], "bug-bounty")
-        self.assertIn("**New bug found — Omarchy (HackerOne)** · High", payload["text"])
-        self.assertIn("Local root via PAM PATH", payload["text"])
-        self.assertIn("Status: Verified", payload["text"])
-        self.assertIn("Evidence: omarchy-recon/pam-env-path-lpe/report.md", payload["text"])
+        self.assertEqual(
+            payload["text"],
+            "**High bug — Omarchy (HackerOne)**\n"
+            "Local root via PAM PATH\n"
+            "[Open report](https://github.com/givilamer2/bug-bounty/blob/main/"
+            "omarchy-recon/pam-env-path-lpe/report.md) · Verified",
+        )
+        self.assertEqual(
+            payload["summary"],
+            "An autologin user can execute a root PAM hook command.",
+        )
 
     def test_dedupes_same_evidence(self):
         first = self.run_script(*self.base_args())
@@ -83,7 +95,7 @@ class NotifyFindingTests(unittest.TestCase):
         args = self.base_args()
         args[args.index("--repo") + 1] = "bug-bounty"
         args[args.index("--evidence") + 1] = str(
-            Path.home() / ".t3/projects/bug-bounty/omarchy-recon/pam-env-path-lpe/report.md"
+            self.projects_dir / "bug-bounty/omarchy-recon/pam-env-path-lpe/report.md"
         )
         # Dedupe key is stable regardless of relative vs absolute evidence.
         result = self.run_script(*args)
@@ -105,10 +117,52 @@ class NotifyFindingTests(unittest.TestCase):
         args = [*self.base_args(), "--link", "t3-thread://abc"]
         self.assertEqual(self.run_script(*args).returncode, 2)
 
+    def test_requires_report_on_github_main(self):
+        repo_dir = self.projects_dir / "bug-bounty"
+        repo_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo_dir)], check=True)
+        report = repo_dir / "omarchy-recon/pam-env-path-lpe/report.md"
+        report.parent.mkdir(parents=True)
+        report.write_text("# report\n", encoding="utf-8")
+        result = self.run_script(*self.base_args())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not pushed to GitHub main", result.stderr)
+        self.assertFalse(self.outbox.exists())
+
+        subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True)
+        subprocess.run(
+            [
+                "git", "-C", str(repo_dir),
+                "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "-q", "-m", "report",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "update-ref", "refs/remotes/origin/main", "HEAD"],
+            check=True,
+        )
+        result = self.run_script(*self.base_args())
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_link_override_and_candidate_status(self):
+        args = [*self.base_args(), "--link", "https://example.com/bug", "--status", "candidate"]
+        self.assertEqual(self.run_script(*args).returncode, 0)
+        payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
+        self.assertIn("[Open report](https://example.com/bug) · Candidate", payload["text"])
+
+    def test_summary_is_optional(self):
+        args = self.base_args()
+        del args[args.index("--summary") : args.index("--summary") + 2]
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(next(self.outbox.glob("finding-*.json")).read_text())
+        self.assertNotIn("An autologin", payload["text"])
+
     def test_dry_run_does_not_write(self):
         result = self.run_script(*self.base_args(), "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("New bug found", result.stdout)
+        self.assertIn("High bug", result.stdout)
         self.assertFalse(self.outbox.exists())
 
 

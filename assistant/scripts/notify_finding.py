@@ -14,17 +14,27 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 OUTBOX_DIR = Path(
     os.environ.get(
         "ASSISTANT_OUTBOX_DIR", str(Path.home() / ".assistant" / "outbox")
     )
 )
-PROJECTS_DIR = Path.home() / ".t3" / "projects"
+PROJECTS_DIR = Path(
+    os.environ.get(
+        "ASSISTANT_PROJECTS_DIR", str(Path.home() / ".t3" / "projects")
+    )
+)
+REPO_URLS = {
+    "bug-bounty": "https://github.com/givilamer2/bug-bounty/blob/main/",
+    "penetration-test": "https://github.com/givilamer2/penetration-test/blob/main/",
+}
 
 SEVERITIES = {
     "critical": "Critical",
@@ -72,33 +82,81 @@ def infer_repo(evidence: str) -> str:
 
 def normalize_evidence(evidence: str, repo: str) -> str:
     path = Path(evidence).expanduser()
-    if repo and path.is_absolute():
+    if repo:
         root = (PROJECTS_DIR / repo).resolve()
-        try:
-            path = path.resolve().relative_to(root)
-        except (OSError, ValueError):
-            pass
+        if path.is_absolute():
+            try:
+                path = path.resolve().relative_to(root)
+            except (OSError, ValueError):
+                pass
+        else:
+            candidate = root / path
+            if candidate.is_dir():
+                for name in ("report.md", "REPORT.md", "README.md"):
+                    if (candidate / name).is_file():
+                        path = path / name
+                        break
+            try:
+                path = path.resolve().relative_to(root) if path.is_absolute() else path
+            except (OSError, ValueError):
+                pass
     return clean_flat(str(path), 240)
 
 
-def format_text(
-    *,
-    target: str,
-    severity: str,
-    title: str,
-    summary: str,
-    status: str,
-    evidence: str,
-    link: str,
-) -> str:
-    lines = [
-        f"**New bug found — {target}** · {severity}",
-        f"**{title}**",
-        summary,
-        f"• Status: {status} · Evidence: {evidence}",
-    ]
+def report_link(repo: str, evidence: str, explicit: str) -> str:
+    if explicit:
+        return explicit
+    base = REPO_URLS.get(repo.strip().lower())
+    if not base:
+        return ""
+    return base + quote(evidence.lstrip("/"), safe="/")
+
+
+def report_is_pushed(repo: str, evidence: str) -> tuple[bool, str]:
+    """Require auto-generated report links to exist on GitHub's main branch."""
+    root = PROJECTS_DIR / repo
+    if not (root / ".git").exists():
+        return True, ""
+
+    def in_origin_main() -> bool:
+        return subprocess.run(
+            ["git", "-C", str(root), "cat-file", "-e", f"origin/main:{evidence}"],
+            check=False,
+            capture_output=True,
+        ).returncode == 0
+
+    if in_origin_main():
+        return True, ""
+    if subprocess.run(
+        ["git", "-C", str(root), "remote", "get-url", "origin"],
+        check=False,
+        capture_output=True,
+    ).returncode == 0:
+        try:
+            subprocess.run(
+                ["git", "-C", str(root), "fetch", "-q", "origin", "main"],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if in_origin_main():
+            return True, ""
+    return (
+        False,
+        f"report not pushed to GitHub main yet: {repo}/{evidence}; "
+        "commit and push it first, then rerun",
+    )
+
+
+def format_text(*, target: str, severity: str, title: str, status: str, link: str) -> str:
+    lines = [f"**{severity} bug — {target}**", title]
+    footer = []
     if link:
-        lines[-1] += f" · [Open]({link})"
+        footer.append(f"[Open report]({link})")
+    footer.append(status)
+    lines.append(" · ".join(footer))
     return "\n".join(lines)
 
 
@@ -117,23 +175,31 @@ def build_parser() -> argparse.ArgumentParser:
         default="verified",
         help="verified (default), candidate, submitted, triaged, accepted",
     )
-    parser.add_argument("--title", required=True, help="Short finding title")
+    parser.add_argument(
+        "--title",
+        required=True,
+        help="Short plain-language one-liner shown in Telegram",
+    )
     parser.add_argument(
         "--summary",
-        required=True,
-        help="1-2 sentence impact/description shown in Telegram",
+        default="",
+        help="Optional longer context stored in metadata (not shown in Telegram)",
     )
     parser.add_argument(
         "--evidence",
         required=True,
-        help="Report path or finding directory, relative to the repo root",
+        help="Report file or finding directory, relative to the repo root",
     )
     parser.add_argument(
         "--repo",
         default="",
         help="bug-bounty or penetration-test (inferred from cwd/path when omitted)",
     )
-    parser.add_argument("--link", default="", help="Optional https link to the report/submission")
+    parser.add_argument(
+        "--link",
+        default="",
+        help="Optional https link override (defaults to the GitHub report URL)",
+    )
     parser.add_argument("--id", default="", help="Optional stable id for deduplication")
     parser.add_argument("--force", action="store_true", help="Notify even if already queued/sent")
     parser.add_argument("--dry-run", action="store_true", help="Print the message without writing")
@@ -160,14 +226,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    target = clean_flat(args.target, 80)
-    title = clean_flat(args.title, 200)
+    target = clean_flat(args.target, 60)
+    title = clean_flat(args.title, 180)
     summary = clean_flat(args.summary, 1200)
-    link = clean_flat(args.link, 400)
-    if not (target and title and summary):
-        print("assistant-notify-finding: target, title and summary must not be empty", file=sys.stderr)
+    explicit_link = clean_flat(args.link, 400)
+    if not (target and title):
+        print("assistant-notify-finding: target and title must not be empty", file=sys.stderr)
         return 2
-    if link and not link.startswith(("https://", "http://")):
+    if explicit_link and not explicit_link.startswith(("https://", "http://")):
         print("assistant-notify-finding: --link must be an http(s) URL", file=sys.stderr)
         return 2
 
@@ -181,13 +247,17 @@ def main(argv: list[str] | None = None) -> int:
 
     severity = SEVERITIES[severity_key]
     status = STATUSES[status_key]
+    link = report_link(repo, evidence, explicit_link)
+    if not explicit_link and link:
+        pushed, error = report_is_pushed(repo, evidence)
+        if not pushed:
+            print(f"assistant-notify-finding: {error}", file=sys.stderr)
+            return 1
     text = format_text(
         target=target,
         severity=severity,
         title=title,
-        summary=summary,
         status=status,
-        evidence=evidence,
         link=link,
     )
 
