@@ -33,7 +33,6 @@ PROJECTS_DIR = Path(
 )
 REPO_URLS = {
     "bug-bounty": "https://github.com/givilamer2/bug-bounty/blob/main/",
-    "penetration-test": "https://github.com/givilamer2/penetration-test/blob/main/",
 }
 
 SEVERITIES = {
@@ -193,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo",
         default="",
-        help="bug-bounty or penetration-test (inferred from cwd/path when omitted)",
+        help="Repository slug (inferred from cwd/path; only bug-bounty is accepted)",
     )
     parser.add_argument(
         "--link",
@@ -240,6 +239,14 @@ def main(argv: list[str] | None = None) -> int:
     repo = clean_flat(args.repo, 80)
     if not repo:
         repo = infer_repo(args.evidence)
+    if repo.strip().lower() != "bug-bounty":
+        print(
+            "assistant-notify-finding: Telegram bug alerts are only for the "
+            "bug-bounty repository (pass --repo bug-bounty)",
+            file=sys.stderr,
+        )
+        return 2
+    repo = "bug-bounty"
     evidence = normalize_evidence(args.evidence, repo)
     if not evidence:
         print("assistant-notify-finding: evidence must not be empty", file=sys.stderr)

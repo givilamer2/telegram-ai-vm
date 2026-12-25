@@ -69,13 +69,14 @@ sudo bash assistant/t3/install.sh \
 
 That installs the forced-command wrapper, creates the outbox, and adds
 `authorized_keys` entries with `permitopen` / `command=` restrictions. It also
-installs `/usr/local/bin/assistant-notify-finding`, which bug-bounty and pentest
-agents call to queue a concise Telegram alert (severity, target, one-line title,
-and a GitHub report link) when they verify a new finding; it writes one atomic
-JSON item to `~/.assistant/outbox/` (deduped by repo + evidence path) and the
-sentinel forwards it within a minute. Auto-generated links require the report to
-be pushed to `main`. T3 thread state notifications are off by default
-(`T3_THREAD_NOTIFICATIONS=0`); only outbox alerts are forwarded.
+installs `/usr/local/bin/assistant-notify-finding`, which bug-bounty agents
+call to queue a concise Telegram alert (severity, target, one-line title, and a
+GitHub report link) when they verify a new finding; it only accepts
+`--repo bug-bounty`, writes one atomic JSON item to `~/.assistant/outbox/`
+(deduped by evidence path), and the sentinel forwards it within a minute.
+Auto-generated links require the report to be pushed to `main`. T3 thread state
+notifications are off by default (`T3_THREAD_NOTIFICATIONS=0`); only outbox
+alerts are forwarded.
 
 `t3-projects.json` must list every project the bot launches tasks in, plus
 `~/.t3/scratch` for no-project tasks. The sentinel only polls those paths, so a

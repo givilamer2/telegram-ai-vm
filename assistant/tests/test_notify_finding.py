@@ -105,6 +105,13 @@ class NotifyFindingTests(unittest.TestCase):
         again = self.run_script(*self.base_args())
         self.assertIn("already notified", again.stdout)
 
+    def test_rejects_non_bug_bounty_repo(self):
+        args = self.base_args()
+        args[args.index("--repo") + 1] = "penetration-test"
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("only for the bug-bounty repository", result.stderr)
+
     def test_rejects_unknown_severity_and_status(self):
         args = self.base_args()
         args[args.index("--severity") + 1] = "catastrophic"
