@@ -15,9 +15,11 @@ keeps the original goal and constraints as background.
   display name is `telegram-vm`; GCP instance names are immutable, so the
   actual rename requires recreating the instance. See
   `docs/rename-telegram-vm.md`.
-- **T3 VM**: `t3code`, `c4a-standard-2`, public IP `34.90.179.150`. T3 Code
-  itself runs here, not on the Telegram VM. The Telegram VM forwards to
-  `127.0.0.1:3773` (T3 MCP) and `llm.hpc.ntnu.no:443` through the tunnel.
+- **T3 VM**: `t3code`, `n4a-standard-8`, same-VPC internal DNS
+  `t3code.europe-west1-c.c.robust-helix-466315-c6.internal` (`10.132.0.2`; its
+  external IP is ephemeral). T3 Code itself runs here, not on the Telegram VM.
+  The Telegram VM forwards to `127.0.0.1:3773` (T3 MCP) and
+  `llm.hpc.ntnu.no:443` through the tunnel.
 - **External IP**: ephemeral. Never copy it into docs or scripts; look it up:
   `gcloud compute instances describe douyin-youtube-compute-daily --project=robust-helix-466315-c6 --zone=us-central1-a --format='value(networkInterfaces[0].accessConfigs[0].natIP)'`.
   The value previously recorded in `docs/rename-telegram-vm.md`

@@ -11,7 +11,7 @@ PREFIX=${ASSISTANT_PREFIX:-/opt/telegram-assistant}
 STATE=${ASSISTANT_STATE:-/var/lib/telegram-assistant}
 CONF=${ASSISTANT_CONF:-/etc/telegram-assistant}
 SERVICE_USER=${ASSISTANT_USER:-assistant}
-T3_HOST=${T3_HOST:-34.90.179.150}
+T3_HOST=${T3_HOST:-t3code.europe-west1-c.c.robust-helix-466315-c6.internal}
 T3_USER=${T3_USER:-givilamer2}
 OLD_STATE=${OLD_BRIDGE_STATE:-/var/lib/codex-telegram}
 RELEASE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -149,7 +149,9 @@ for dir in scripts skills identity config systemd t3; do
   mv "$PREFIX/$dir.new" "$PREFIX/$dir"
 done
 install -o root -g root -m 0644 "$RELEASE_ROOT/assistant/requirements.txt" "$PREFIX/requirements.txt"
-install -o root -g root -m 0755 "$ZEROCLAW_BIN" /usr/local/bin/zeroclaw
+if [ "$(readlink -f "$ZEROCLAW_BIN")" != /usr/local/bin/zeroclaw ]; then
+  install -o root -g root -m 0755 "$ZEROCLAW_BIN" /usr/local/bin/zeroclaw
+fi
 install -o root -g root -m 0755 "$PREFIX/scripts/assistant-notify" /usr/local/bin/assistant-notify
 install -o root -g root -m 0755 "$PREFIX/scripts/reap_chromium.py" /usr/local/bin/assistant-reap-chromium
 
@@ -239,7 +241,7 @@ make_key() {
 }
 make_key "$STATE/.ssh/t3_tunnel" assistant-tunnel@free-vm
 make_key "$STATE/.ssh/t3_query" assistant-query@free-vm
-if [ ! -s "$STATE/.ssh/known_hosts" ]; then
+if [ ! -s "$STATE/.ssh/known_hosts" ] || ! ssh-keygen -F "$T3_HOST" -f "$STATE/.ssh/known_hosts" >/dev/null 2>&1; then
   ssh-keyscan -H "$T3_HOST" >> "$STATE/.ssh/known_hosts" 2>/dev/null || true
   chown "$SERVICE_USER:$SERVICE_USER" "$STATE/.ssh/known_hosts"
   chmod 0600 "$STATE/.ssh/known_hosts"
@@ -367,7 +369,7 @@ if [ ! -s "$STATE/.ssh/t3_tunnel" ] || [ ! -s "$STATE/.ssh/t3_query" ]; then
   exit 1
 fi
 
-systemctl start telegram-assistant-tunnel.service
+systemctl restart telegram-assistant-tunnel.service
 sleep 3
 if ! ssh -i "$STATE/.ssh/t3_query" -o IdentitiesOnly=yes -o BatchMode=yes \
   -o ConnectTimeout=10 -o StrictHostKeyChecking=yes \

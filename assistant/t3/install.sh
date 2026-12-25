@@ -10,6 +10,7 @@ if [ -z "${T3_HOME:-}" ] || [ ! -d "$T3_HOME" ]; then
   exit 1
 fi
 QUERY_SCRIPT=${QUERY_SCRIPT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)/assistant_t3_query.py}
+NOTIFY_FINDING_SCRIPT=${NOTIFY_FINDING_SCRIPT:-$(dirname "$QUERY_SCRIPT")/notify_finding.py}
 REAPER_SCRIPT=${REAPER_SCRIPT:-$(dirname "$QUERY_SCRIPT")/reap_chromium.py}
 PROJECTS_JSON=${PROJECTS_JSON:-/etc/telegram-assistant/t3-projects.json}
 PROJECTS=${T3_PROJECTS:-"$T3_HOME/telegram-ai-vm $T3_HOME/ntnu-campus-ai-studio $T3_HOME/.t3/scratch"}
@@ -53,8 +54,13 @@ if [ ! -f "$REAPER_SCRIPT" ]; then
   echo "Chromium reaper not found: $REAPER_SCRIPT" >&2
   exit 1
 fi
+if [ ! -f "$NOTIFY_FINDING_SCRIPT" ]; then
+  echo "Finding notifier not found: $NOTIFY_FINDING_SCRIPT" >&2
+  exit 1
+fi
 
 install -o root -g root -m 0755 "$QUERY_SCRIPT" /usr/local/bin/assistant-t3-query
+install -o root -g root -m 0755 "$NOTIFY_FINDING_SCRIPT" /usr/local/bin/assistant-notify-finding
 install -o root -g root -m 0755 "$REAPER_SCRIPT" /usr/local/bin/assistant-reap-chromium
 install -d -o root -g root -m 0755 /etc/telegram-assistant
 

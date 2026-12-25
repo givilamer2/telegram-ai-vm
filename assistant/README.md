@@ -24,7 +24,9 @@ runtime. The T3 VM's existing NTNU VPN is the network path.
 ## Prerequisites
 
 - The free VM is Debian/Ubuntu with `systemd`, `python3`, and `ssh`.
-- The T3 VM is reachable at `34.90.179.150` and has T3 Code running.
+- The T3 VM is reachable at `t3code.europe-west1-c.c.robust-helix-466315-c6.internal`
+  (same-VPC internal DNS, `10.132.0.2`; its external IP is ephemeral) and has
+  T3 Code running.
 - A personal NTNU API key from `https://ai.hpc.ntnu.no/api-key`.
 - A scoped T3 MCP bearer token (command below).
 - The old bridge's Telegram token, owner ID, and NTNU key can be migrated from
@@ -66,7 +68,12 @@ sudo bash assistant/t3/install.sh \
 ```
 
 That installs the forced-command wrapper, creates the outbox, and adds
-`authorized_keys` entries with `permitopen` / `command=` restrictions.
+`authorized_keys` entries with `permitopen` / `command=` restrictions. It also
+installs `/usr/local/bin/assistant-notify-finding`, which bug-bounty and pentest
+agents call to queue a Telegram alert with the target, severity, impact, status,
+and evidence path when they verify a new finding; it writes one atomic JSON item
+to `~/.assistant/outbox/` (deduped by repo + evidence path) and the sentinel
+forwards it within a minute.
 
 `t3-projects.json` must list every project the bot launches tasks in, plus
 `~/.t3/scratch` for no-project tasks. The sentinel only polls those paths, so a

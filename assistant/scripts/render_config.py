@@ -68,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--secrets", type=Path)
     parser.add_argument("--t3-policy", required=True, type=Path)
     parser.add_argument("--timezone", default="Europe/Oslo")
-    parser.add_argument("--t3-host", default="34.90.179.150")
+    parser.add_argument("--t3-host", default="t3code.europe-west1-c.c.robust-helix-466315-c6.internal")
     parser.add_argument("--t3-user", default="givilamer2")
     parser.add_argument("--gateway-port", default="7788")
     args = parser.parse_args(argv)

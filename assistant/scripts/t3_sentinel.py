@@ -27,7 +27,7 @@ from assistant_common import STATE_DIR, atomic_write_json, log, notify, sqlite_c
 DEFAULT_QUERY = (
     "ssh -i /var/lib/telegram-assistant/.ssh/t3_query "
     "-o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 "
-    "-o ServerAliveInterval=15 givilamer2@34.90.179.150"
+    "-o ServerAliveInterval=15 givilamer2@t3code.europe-west1-c.c.robust-helix-466315-c6.internal"
 )
 THREAD_STATUSES = {
     "preparing",
