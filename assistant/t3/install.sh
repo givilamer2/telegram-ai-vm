@@ -127,7 +127,7 @@ append_key() {
 }
 
 append_key "$TUNNEL_PUB" \
-  'restrict,port-forwarding,permitopen="127.0.0.1:3773",permitopen="llm.hpc.ntnu.no:443"' \
+  'restrict,port-forwarding,permitopen="127.0.0.1:3773"' \
   'Tunnel'
 append_key "$QUERY_PUB" \
   'command="/usr/local/bin/assistant-t3-query",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding' \

@@ -99,7 +99,6 @@ jobs:
         run: |
           printf '%s\n' \
             "TELEGRAM_BOT_TOKEN='123456789:AAFakeTokenForValidation'" \
-            "NTNU_API_KEY='sk-fake'" \
             "T3_MCP_TOKEN='fake-token'" \
             "OWNER_ID='123456789'" > /tmp/assistant-secrets.env
           python assistant/scripts/render_config.py \
@@ -110,7 +109,7 @@ jobs:
           python -c 'import tomllib; tomllib.load(open("/tmp/assistant-config.toml", "rb"))'
           mkdir -p /tmp/assistant-config
           cp /tmp/assistant-config.toml /tmp/assistant-config/config.toml
-          ./zeroclaw --config-dir /tmp/assistant-config config list --filter agents >/dev/null
+          ./zeroclaw --config-dir /tmp/assistant-config config list --filter providers >/dev/null
       - name: Package release
         run: |
           rm -rf release

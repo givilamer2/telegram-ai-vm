@@ -13,6 +13,42 @@ import render_config  # noqa: E402
 
 
 class RenderConfigTests(unittest.TestCase):
+    def test_copilot_config_renders_without_ntnu_key(self):
+        repository = Path(__file__).resolve().parents[2]
+        template = repository / "assistant" / "config" / "config.toml.template"
+        policy = repository / "assistant" / "config" / "tools-policy.json"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            secrets = root / "secrets.env"
+            secrets.write_text(
+                "TELEGRAM_BOT_TOKEN='123:abc'\n"
+                "T3_MCP_TOKEN='tok'\n"
+                "OWNER_ID='42'\n",
+                encoding="utf-8",
+            )
+            output = root / "config.toml"
+            render_config.main(
+                [
+                    "--template",
+                    str(template),
+                    "--output",
+                    str(output),
+                    "--secrets",
+                    str(secrets),
+                    "--t3-policy",
+                    str(policy),
+                ]
+            )
+            data = tomllib.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(data["default_provider"], "copilot.github")
+            self.assertEqual(data["default_model"], "gpt-4.1")
+            self.assertEqual(
+                data["providers"]["models"]["copilot"]["github"]["kind"], "copilot"
+            )
+            self.assertEqual(
+                data["agents"]["assistant"]["model_provider"], "copilot.github"
+            )
+
     def test_renders_valid_toml_and_curates_t3_tools(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -44,7 +80,6 @@ class RenderConfigTests(unittest.TestCase):
             secrets = root / "secrets.env"
             secrets.write_text(
                 "TELEGRAM_BOT_TOKEN='123:abc'\n"
-                "NTNU_API_KEY=ntnu\n"
                 "T3_MCP_TOKEN='tok'\n"
                 "OWNER_ID='42'\n",
                 encoding="utf-8",

@@ -60,7 +60,7 @@ def check() -> list[dict]:
     add("zeroclaw", process_running(), "zeroclaw daemon")
     add("stream_proxy", port_open("127.0.0.1", 8082), "127.0.0.1:8082")
     add("t3_mcp", port_open("127.0.0.1", 3773), "127.0.0.1:3773")
-    add("ntnu_forward", port_open("127.0.0.1", 8443), "127.0.0.1:8443")
+    add("copilot_api", port_open("api.githubcopilot.com", 443), "api.githubcopilot.com:443")
     add("disk", shutil.disk_usage("/").free > 512 * 1024 * 1024, ">512 MB free")
     return checks
 
