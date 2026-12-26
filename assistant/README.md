@@ -257,12 +257,21 @@ source. The helper is installed by `assistant/t3/install.sh`; rerun that on T3
 after pulling changes.
 
 The check sums active credits in the billing currency (SGD), records the result
-in `state/gcp-credits.json`, and sends one urgent Telegram warning when the
-total drops below **$50**, then at most one reminder every **12 hours** while
-it stays below. It re-arms when the total returns above $50. Tune with
-`GCP_CREDITS_THRESHOLD` and `GCP_CREDITS_COOLDOWN_MINUTES` in the proactive
-service environment. The bot can also check on demand with
+in `state/gcp-credits.json`, appends each hourly balance to
+`state/gcp-credits-history.json` (14 days), and sends one urgent Telegram
+warning when the total drops below **$50**, then at most one reminder every
+**12 hours** while it stays below. It re-arms when the total returns above $50.
+Tune with `GCP_CREDITS_THRESHOLD` and `GCP_CREDITS_COOLDOWN_MINUTES` in the
+proactive service environment. The bot can also check on demand with
 `assistant-gcp-credits` on the free VM; it prints the raw JSON.
+
+At the first check at or after **09:00 Europe/Oslo**, once per local day, it
+also sends a daily report with the current balance, each credit's remaining
+value, and the **previous day's drain** (current total compared with the
+history sample nearest 24 hours earlier). The first daily report is sent once
+24h of history exists, so after a fresh install it starts the next morning.
+Tune the hour with `GCP_CREDITS_REPORT_HOUR` and keep more history with
+`GCP_CREDITS_HISTORY_DAYS`.
 
 If the Google session expires, the check fails and logs to
 `journalctl -u telegram-assistant-proactive`, without sending a false warning.

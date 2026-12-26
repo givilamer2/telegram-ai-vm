@@ -81,9 +81,10 @@ Prefer RSS/JSON/official APIs. If a site needs JS/login/anti-bot, mark it
 
 ## GCP credits
 
-The proactive daemon checks remaining Google Cloud credits hourly and sends an
+The proactive daemon checks remaining Google Cloud credits hourly, sends an
 urgent warning when the total falls below $50 (then at most one reminder every
-12 hours while still below). To check on demand, run
+12 hours while still below), and sends a daily report around 09:00 Oslo with
+the current balance and previous day's drain. To check on demand, run
 `assistant-gcp-credits`: it returns JSON with `total_remaining`, `currency`,
 and the individual `credits`.
 

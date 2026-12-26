@@ -176,6 +176,97 @@ class GcpCreditsTests(unittest.TestCase):
         )
         self.assertIn("[Open billing credits](https://console.cloud.google.com/", text)
 
+    def test_daily_report_uses_24h_baseline_once_per_day(self):
+        t0 = datetime(2026, 12, 25, 8, tzinfo=timezone.utc)  # 09:00 Oslo
+        state = gcp_credits.run_once(
+            now=t0,
+            query_fn=lambda verb, **kw: payload(total=120.0),
+            notify_fn=self.notify,
+            threshold=50.0,
+        )
+        self.assertFalse(state["report_sent"])
+        self.assertEqual(self.sent, [])
+        self.assertTrue((self.root / "gcp-credits-history.json").exists())
+
+        t1 = t0 + timedelta(hours=24)
+        state = gcp_credits.run_once(
+            now=t1,
+            query_fn=lambda verb, **kw: payload(total=100.0),
+            notify_fn=self.notify,
+            threshold=50.0,
+        )
+        self.assertTrue(state["report_sent"])
+        self.assertEqual(len(self.sent), 1)
+        text, kwargs = self.sent[0]
+        self.assertIn("**GCP credits daily report** — 26 Dec 2026", text)
+        self.assertIn("Remaining: **$100.00 SGD**", text)
+        self.assertIn(
+            "Previous day drain: **$20.00 SGD** (from $120.00 SGD 24h ago)",
+            text,
+        )
+        self.assertEqual(kwargs["priority"], "normal")
+        self.assertEqual(state["last_report_date"], "2026-12-26")
+        self.assertEqual(state["last_report_drain"], 20.0)
+
+        state = gcp_credits.run_once(
+            now=t1 + timedelta(hours=1),
+            query_fn=lambda verb, **kw: payload(total=99.0),
+            notify_fn=self.notify,
+            threshold=50.0,
+        )
+        self.assertFalse(state["report_sent"])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_daily_report_formatting_and_threshold_warning(self):
+        now = datetime(2026, 12, 27, 8, tzinfo=timezone.utc)  # 09:00 Oslo
+        text = gcp_credits.build_daily_report(
+            payload(total=48.0), 50.0, now, 60.0
+        )
+        self.assertIn("**GCP credits daily report** — 27 Dec 2026", text)
+        self.assertIn("Remaining: **$48.00 SGD**", text)
+        self.assertIn(
+            "Previous day drain: **$12.00 SGD** (from $60.00 SGD 24h ago)",
+            text,
+        )
+        self.assertIn("- Welcome credit: $31.65 SGD", text)
+        self.assertIn("Below the $50 alert threshold", text)
+
+        text = gcp_credits.build_daily_report(
+            payload(total=75.0), 50.0, now, 60.0
+        )
+        self.assertIn("Credits increased: **$15.00 SGD**", text)
+        self.assertNotIn("Below the $50 alert threshold", text)
+
+    def test_daily_report_not_sent_before_report_hour(self):
+        t0 = datetime(2026, 12, 25, 7, tzinfo=timezone.utc)  # 08:00 Oslo
+        gcp_credits.atomic_write_json(
+            self.root / "gcp-credits-history.json",
+            [
+                {
+                    "at": (t0 - timedelta(hours=24)).isoformat(),
+                    "total": 120.0,
+                    "currency": "SGD",
+                }
+            ],
+        )
+        state = gcp_credits.run_once(
+            now=t0,
+            query_fn=lambda verb, **kw: payload(total=100.0),
+            notify_fn=self.notify,
+            threshold=50.0,
+        )
+        self.assertFalse(state["report_sent"])
+        self.assertEqual(self.sent, [])
+        # Same baseline at 09:00 Oslo sends the report.
+        state = gcp_credits.run_once(
+            now=t0 + timedelta(hours=1),
+            query_fn=lambda verb, **kw: payload(total=100.0),
+            notify_fn=self.notify,
+            threshold=50.0,
+        )
+        self.assertTrue(state["report_sent"])
+        self.assertEqual(len(self.sent), 1)
+
     def test_fetch_credits_rejects_error_payload(self):
         with self.assertRaisesRegex(RuntimeError, "denied"):
             gcp_credits.fetch_credits(lambda verb, **kw: {"error": "denied"})
