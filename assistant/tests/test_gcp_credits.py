@@ -1,0 +1,187 @@
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import gcp_credits  # noqa: E402
+
+
+def payload(total=40.0, **overrides):
+    data = {
+        "ok": True,
+        "checked_at": "2026-12-26T01:00:00Z",
+        "currency": "SGD",
+        "total_remaining": total,
+        "credits": [
+            {
+                "display_name": "GCP Free Credit",
+                "remaining": 31.65,
+                "value": 384.83,
+                "currency": "SGD",
+                "end_time": "2027-02-03T11:54:24Z",
+                "active": True,
+            },
+            {
+                "display_name": "Google Developer Program premium benefit - CREDIT_TYPE_MONTHLY",
+                "remaining": 8.35,
+                "value": 12.83,
+                "currency": "SGD",
+                "end_time": "2027-11-29T13:35:19Z",
+                "active": True,
+            },
+        ],
+        "console_url": "https://console.cloud.google.com/billing/x/credits?project=y",
+    }
+    data.update(overrides)
+    return data
+
+
+class GcpCreditsTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.old_state = gcp_credits.STATE_DIR
+        gcp_credits.STATE_DIR = self.root
+        self.addCleanup(setattr, gcp_credits, "STATE_DIR", self.old_state)
+        self.sent = []
+
+    def notify(self, text, **kwargs):
+        self.sent.append((text, kwargs))
+        return True
+
+    def test_above_threshold_does_not_alert(self):
+        now = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
+        state = gcp_credits.run_once(
+            now=now,
+            query_fn=lambda verb, **kw: payload(total=195.42),
+            notify_fn=self.notify,
+        )
+        self.assertFalse(state["alert"])
+        self.assertFalse(state["below_threshold"])
+        self.assertIn("at or above 50", state["reason"])
+        self.assertEqual(self.sent, [])
+        saved = gcp_credits.load_json(self.root / "gcp-credits.json", {})
+        self.assertEqual(saved["total_remaining"], 195.42)
+        self.assertIsNone(saved["last_alert_at"])
+
+    def test_alerts_once_then_cooldown_then_reminder_and_rearms(self):
+        now = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
+        query = lambda verb, **kw: payload(total=40.0)
+        state = gcp_credits.run_once(
+            now=now, query_fn=query, notify_fn=self.notify, cooldown_minutes=720
+        )
+        self.assertTrue(state["alert"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("GCP credits low", self.sent[0][0])
+        self.assertEqual(self.sent[0][1]["priority"], "urgent")
+
+        state = gcp_credits.run_once(
+            now=now + timedelta(hours=1),
+            query_fn=query,
+            notify_fn=self.notify,
+            cooldown_minutes=720,
+        )
+        self.assertFalse(state["alert"])
+        self.assertIn("cooldown", state["reason"])
+        self.assertEqual(len(self.sent), 1)
+
+        state = gcp_credits.run_once(
+            now=now + timedelta(hours=13),
+            query_fn=query,
+            notify_fn=self.notify,
+            cooldown_minutes=720,
+        )
+        self.assertTrue(state["alert"])
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("reminder", state["reason"])
+
+        state = gcp_credits.run_once(
+            now=now + timedelta(hours=14),
+            query_fn=lambda verb, **kw: payload(total=75.0),
+            notify_fn=self.notify,
+            cooldown_minutes=720,
+        )
+        self.assertFalse(state["alert"])
+        self.assertFalse(state["below_threshold"])
+
+        state = gcp_credits.run_once(
+            now=now + timedelta(hours=15),
+            query_fn=query,
+            notify_fn=self.notify,
+            cooldown_minutes=720,
+        )
+        self.assertTrue(state["alert"])
+        self.assertEqual(len(self.sent), 3)
+
+    def test_threshold_is_configurable(self):
+        now = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
+        state = gcp_credits.run_once(
+            now=now,
+            query_fn=lambda verb, **kw: payload(total=40.0),
+            notify_fn=self.notify,
+            threshold=20.0,
+        )
+        self.assertFalse(state["alert"])
+        self.assertEqual(self.sent, [])
+
+    def test_check_failure_keeps_previous_alert_state(self):
+        now = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
+        gcp_credits.atomic_write_json(
+            self.root / "gcp-credits.json",
+            {
+                "below_threshold": True,
+                "last_alert_at": "2026-12-25T20:00:00+00:00",
+                "last_alert_total": 41.0,
+                "currency": "SGD",
+            },
+        )
+
+        def failing(verb, **kw):
+            raise RuntimeError("t3 query failed")
+
+        state = gcp_credits.run_once(
+            now=now, query_fn=failing, notify_fn=self.notify
+        )
+        self.assertFalse(state["alert"])
+        self.assertEqual(state["reason"], "credit check failed")
+        self.assertTrue(state["errors"])
+        self.assertEqual(state["last_alert_at"], "2026-12-25T20:00:00+00:00")
+        self.assertTrue(state["below_threshold"])
+        self.assertEqual(self.sent, [])
+
+    def test_dry_run_is_side_effect_free(self):
+        now = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
+        state = gcp_credits.run_once(
+            now=now,
+            query_fn=lambda verb, **kw: payload(total=40.0),
+            notify_fn=self.notify,
+            dry_run=True,
+        )
+        self.assertTrue(state["alert"])
+        self.assertEqual(self.sent, [])
+        self.assertFalse((self.root / "gcp-credits.json").exists())
+
+    def test_build_alert_formatting(self):
+        text = gcp_credits.build_alert(payload(total=40.0), 50.0)
+        self.assertIn("$40.00 SGD left", text)
+        self.assertIn("below the $50 threshold", text)
+        self.assertIn("- Welcome credit: $31.65 SGD of $384.83 SGD (expires 3 Feb 2027)", text)
+        self.assertIn(
+            "- Google Developer Program: $8.35 SGD of $12.83 SGD (expires 29 Nov 2027)",
+            text,
+        )
+        self.assertIn("[Open billing credits](https://console.cloud.google.com/", text)
+
+    def test_fetch_credits_rejects_error_payload(self):
+        with self.assertRaisesRegex(RuntimeError, "denied"):
+            gcp_credits.fetch_credits(lambda verb, **kw: {"error": "denied"})
+        with self.assertRaisesRegex(RuntimeError, "total_remaining"):
+            gcp_credits.fetch_credits(lambda verb, **kw: {"ok": True})
+
+
+if __name__ == "__main__":
+    unittest.main()

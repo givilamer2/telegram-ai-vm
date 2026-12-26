@@ -77,6 +77,15 @@ Prefer RSS/JSON/official APIs. If a site needs JS/login/anti-bot, mark it
 - Watches: `state/watches.json`
 - T3 snapshot: `state/t3.json`
 - Aurora: `state/aurora.json`
+- GCP credits: `state/gcp-credits.json`
+
+## GCP credits
+
+The proactive daemon checks remaining Google Cloud credits hourly and sends an
+urgent warning when the total falls below $50 (then at most one reminder every
+12 hours while still below). To check on demand, run
+`assistant-gcp-credits`: it returns JSON with `total_remaining`, `currency`,
+and the individual `credits`.
 
 ## Local housekeeping
 

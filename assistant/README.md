@@ -17,6 +17,7 @@ to `true`.
 | Free VM | health/backup timers | 5-minute health check, nightly state backup |
 | T3 VM | T3 Code | Projects, threads, coding agents, PRs, browser scrapers |
 | T3 VM | `assistant-t3-query` | Forced-command SSH helper for the sentinel |
+| T3 VM | `assistant-gcp-credits.mjs` | Reads the Cloud Console credit balance for the hourly GCP credit watch |
 
 The free VM does not run a VPN client, a browser, Docker, or the Copilot
 runtime. The T3 VM's existing NTNU VPN is the network path.
@@ -243,6 +244,30 @@ Telegram model switches:
 T3 coding models are chosen per task via `modelSelection`; otherwise T3 uses the
 project default.
 
+## GCP trial credits watch
+
+`telegram-assistant-proactive` runs `gcp_credits.py` hourly. It calls the T3
+query key with `gcp-credits`; on T3, `/usr/local/bin/assistant-gcp-credits.mjs`
+opens the Cloud Console Billing Credits page in the signed-in Chrome session
+(CDP `127.0.0.1:9319`; it starts Chrome on the `songgen-xvfb` display `:99` if
+the endpoint is down), captures the page's `creditsQuery` response, closes the
+tab, and returns the active credits. The public Cloud Billing API does not
+expose remaining credit balances, so the signed-in browser session is the data
+source. The helper is installed by `assistant/t3/install.sh`; rerun that on T3
+after pulling changes.
+
+The check sums active credits in the billing currency (SGD), records the result
+in `state/gcp-credits.json`, and sends one urgent Telegram warning when the
+total drops below **$50**, then at most one reminder every **12 hours** while
+it stays below. It re-arms when the total returns above $50. Tune with
+`GCP_CREDITS_THRESHOLD` and `GCP_CREDITS_COOLDOWN_MINUTES` in the proactive
+service environment. The bot can also check on demand with
+`assistant-gcp-credits` on the free VM; it prints the raw JSON.
+
+If the Google session expires, the check fails and logs to
+`journalctl -u telegram-assistant-proactive`, without sending a false warning.
+Sign the Chrome profile on T3 back into Google Cloud to restore it.
+
 ## Skills
 
 `assistant/skills/<name>/SKILL.md` is the shared source. On the free VM it is
@@ -278,6 +303,9 @@ Common failures:
 - **T3 MCP 401**: regenerate the token and re-render config.
 - **T3 query denied**: the query public key is missing or lacks the forced
   command; rerun `assistant/t3/install.sh`.
+- **GCP credit check failed**: the signed-in Chrome at `127.0.0.1:9319` on T3
+  is missing or its Google session expired; open the Cloud Console credits page
+  in that profile, or check `journalctl -u telegram-assistant-proactive`.
 - **NTNU 000**: the T3 VM's VPN is down, the `:8443` forward is not up, or
   `getent hosts llm.hpc.ntnu.no` on the bot does not return `127.0.0.1`. The
   installer adds that `/etc/hosts` mapping; reinstall if it is missing.

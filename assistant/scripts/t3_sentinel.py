@@ -89,8 +89,9 @@ def query(verb: str, *, timeout: int = 60):
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"T3 query failed: {error}") from error
     if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
         raise RuntimeError(
-            f"T3 query returned {result.returncode}: {result.stderr.strip()[:300]}"
+            f"T3 query returned {result.returncode}: {detail[:300]}"
         )
     try:
         payload = json.loads(result.stdout)

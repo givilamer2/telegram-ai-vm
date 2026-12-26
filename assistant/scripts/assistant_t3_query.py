@@ -7,7 +7,7 @@ authorized_keys with:
     command="/usr/local/bin/assistant-t3-query",no-pty,no-port-forwarding,...
 
 It accepts only: threads, thread <uuid>, outbox, outbox-ack <file>,
-reap-chromium [--kill] [--all] [--json], ping.
+gcp-credits, reap-chromium [--kill] [--all] [--json], ping.
 """
 
 from __future__ import annotations
@@ -36,6 +36,9 @@ REAPER_BIN = os.environ.get(
     "T3_REAPER_BIN", "/usr/local/bin/assistant-reap-chromium"
 )
 REAPER_FLAGS = {"--kill", "--all", "--json"}
+GCP_CREDITS_BIN = os.environ.get(
+    "T3_GCP_CREDITS_BIN", "/usr/local/bin/assistant-gcp-credits.mjs"
+)
 
 
 def emit(payload) -> None:
@@ -170,6 +173,29 @@ def outbox_ack(name: str) -> None:
     emit({"ok": True, "name": name})
 
 
+def gcp_credits() -> None:
+    try:
+        result = subprocess.run(
+            [GCP_CREDITS_BIN],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        fail(f"gcp credits check failed: {error}")
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()[:300]
+        fail(f"gcp credits check failed: {detail or f'exit {result.returncode}'}")
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        fail(f"gcp credits returned invalid JSON: {error}")
+    if not isinstance(payload, dict):
+        fail("gcp credits returned invalid payload")
+    emit(payload)
+
+
 def reap_chromium(args: list[str]) -> int:
     if any(argument not in REAPER_FLAGS for argument in args):
         fail("denied", 2)
@@ -210,6 +236,9 @@ def main() -> int:
         return 0
     if len(parts) == 2 and parts[0] == "outbox-ack":
         outbox_ack(parts[1])
+        return 0
+    if parts == ["gcp-credits"]:
+        gcp_credits()
         return 0
     if parts and parts[0] == "reap-chromium":
         return reap_chromium(parts[1:])

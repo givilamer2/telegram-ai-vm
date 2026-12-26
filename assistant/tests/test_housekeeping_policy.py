@@ -99,6 +99,7 @@ class HousekeepingPolicyTests(unittest.TestCase):
                 "du",
                 "free",
                 "ps",
+                "assistant-gcp-credits",
                 "assistant-reap-chromium",
                 "assistant-t3-housekeeping",
                 "ls",
