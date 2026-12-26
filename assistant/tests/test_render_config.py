@@ -13,7 +13,7 @@ import render_config  # noqa: E402
 
 
 class RenderConfigTests(unittest.TestCase):
-    def test_copilot_config_renders_without_ntnu_key(self):
+    def test_copilot_config_renders(self):
         repository = Path(__file__).resolve().parents[2]
         template = repository / "assistant" / "config" / "config.toml.template"
         policy = repository / "assistant" / "config" / "tools-policy.json"

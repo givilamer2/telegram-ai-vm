@@ -24,7 +24,6 @@ on:
           - format-test
           - stage
           - token
-          - ntnu
           - secrets
           - resync
           - cutover
@@ -126,7 +125,7 @@ jobs:
           retention-days: 2
 
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BRIDGE_DEPLOY != 'false' && vars.ASSISTANT_DEPLOY != 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BRIDGE_DEPLOY == 'true' && vars.ASSISTANT_DEPLOY != 'true'
     needs: build
     runs-on: ubuntu-latest
     concurrency:
@@ -423,29 +422,11 @@ jobs:
           systemctl is-active telegram-assistant.service telegram-assistant-tunnel.service telegram-assistant-proactive.service
           echo "=== tunnel ==="
           systemctl status telegram-assistant-tunnel.service --no-pager | head -18
-          ss -tnp 2>/dev/null | grep -E '8443|3773' | head -10 || true
+          ss -tnp 2>/dev/null | grep -E '3773' | head -10 || true
           echo "=== config ==="
           sudo -u assistant env HOME=/var/lib/telegram-assistant /usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant config get channels.telegram.home.stream_mode 2>&1 || true
           sudo -u assistant env HOME=/var/lib/telegram-assistant /usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant config get risk_profiles.assistant.level 2>&1 || true
           sudo -u assistant env HOME=/var/lib/telegram-assistant /usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant config list --filter providers 2>&1 | head -45 || true
-          echo "=== NTNU through tunnel ==="
-          set -a
-          . /etc/telegram-assistant/secrets.env
-          set +a
-          curl -sS -o /tmp/ntnu-diag.json -w 'ntnu dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total} code=%{http_code}\n' \
-            https://llm.hpc.ntnu.no:8443/v1/chat/completions \
-            -H "Authorization: Bearer $NTNU_API_KEY" \
-            -H 'Content-Type: application/json' \
-            -d '{"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"Say OK"}],"max_tokens":8}' || true
-          python3 - <<'PY'
-          import json
-          try:
-              d=json.load(open('/tmp/ntnu-diag.json'))
-              print('ntnu content:', d.get('choices',[{}])[0].get('message',{}).get('content'))
-              print('ntnu usage:', d.get('usage'))
-          except Exception as exc:
-              print('ntnu parse:', exc)
-          PY
           echo "=== T3 MCP through tunnel ==="
           curl -sS -o /dev/null -w 'mcp code=%{http_code} first=%{time_starttransfer} total=%{time_total}\n' \
             -X POST http://127.0.0.1:3773/mcp \
@@ -573,7 +554,7 @@ jobs:
           cat > /tmp/check-secrets.py <<'PY'
           from pathlib import Path
           path = Path('/etc/telegram-assistant/secrets.env')
-          wanted = ['TELEGRAM_BOT_TOKEN', 'NTNU_API_KEY', 'T3_MCP_TOKEN', 'OWNER_ID']
+          wanted = ['TELEGRAM_BOT_TOKEN', 'T3_MCP_TOKEN', 'OWNER_ID']
           values = {}
           for line in path.read_text().splitlines():
               if '=' in line and not line.startswith('#'):
@@ -615,17 +596,7 @@ jobs:
               values['TELEGRAM_BOT_TOKEN'] = str(credentials.get('token', ''))
           if not values.get('OWNER_ID'):
               values['OWNER_ID'] = str(state.get('owner') or '')
-          providers = {}
-          try:
-              for line in (old / 'providers.env').read_text().splitlines():
-                  if '=' in line and not line.startswith('#'):
-                      key, value = line.split('=', 1)
-                      providers[key] = value.strip().strip("'\"")
-          except Exception:
-              pass
-          if not values.get('NTNU_API_KEY'):
-              values['NTNU_API_KEY'] = providers.get('NTNU_API_KEY', '')
-          order = ['TELEGRAM_BOT_TOKEN', 'NTNU_API_KEY', 'T3_MCP_TOKEN', 'OWNER_ID', 'CALENDAR_ICS_URLS', 'ASSISTANT_BACKUP_BUCKET']
+          order = ['TELEGRAM_BOT_TOKEN', 'T3_MCP_TOKEN', 'OWNER_ID', 'CALENDAR_ICS_URLS', 'ASSISTANT_BACKUP_BUCKET']
           output = [f'{key}={shlex.quote(values.get(key, ""))}' for key in order]
           for line in lines:
               if '=' in line and not line.startswith('#'):
@@ -636,7 +607,7 @@ jobs:
           os.chmod(secrets, 0o600)
           user = pwd.getpwnam('assistant')
           os.chown(secrets, user.pw_uid, user.pw_gid)
-          print({key: bool(values.get(key)) for key in order[:4]})
+          print({key: bool(values.get(key)) for key in ('TELEGRAM_BOT_TOKEN', 'T3_MCP_TOKEN', 'OWNER_ID')})
           print('state_keys', sorted(state.keys()))
           PY
           gcloud compute scp /tmp/resync-secrets.py "${GCP_VM}:/tmp/" \
@@ -646,36 +617,6 @@ jobs:
             --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
             --ssh-key-expire-after=10m --ssh-flag=-oStrictHostKeyChecking=accept-new \
             --command="sudo python3 /tmp/resync-secrets.py; result=\$?; rm -f /tmp/resync-secrets.py; exit \$result"
-      - name: Write NTNU API key
-        if: inputs.mode == 'ntnu'
-        env:
-          NTNU_API_KEY: ${{ secrets.NTNU_API_KEY }}
-        run: |
-          test -n "$NTNU_API_KEY"
-          printf '%s' "$NTNU_API_KEY" > /tmp/ntnu-key
-          cat > /tmp/update-ntnu.py <<'PY'
-          import os, pwd, shlex, sys
-          from pathlib import Path
-          target = Path('/etc/telegram-assistant/secrets.env')
-          value = Path(sys.argv[1]).read_text().strip()
-          if not value:
-              raise SystemExit('empty value')
-          lines = [line for line in target.read_text().splitlines() if not line.startswith('NTNU_API_KEY=')]
-          lines.append('NTNU_API_KEY=' + shlex.quote(value))
-          target.write_text('\n'.join(lines) + '\n')
-          os.chmod(target, 0o600)
-          user = pwd.getpwnam('assistant')
-          os.chown(target, user.pw_uid, user.pw_gid)
-          print('NTNU_API_KEY updated')
-          PY
-          gcloud compute scp /tmp/ntnu-key /tmp/update-ntnu.py \
-            "${GCP_VM}:/tmp/" \
-            --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
-            --ssh-key-expire-after=10m --scp-flag=-oStrictHostKeyChecking=accept-new
-          gcloud compute ssh "${GCP_VM}" \
-            --project="${GCP_PROJECT_ID}" --zone="${GCP_ZONE}" --tunnel-through-iap --quiet \
-            --ssh-key-expire-after=10m --ssh-flag=-oStrictHostKeyChecking=accept-new \
-            --command="sudo python3 /tmp/update-ntnu.py /tmp/ntnu-key; result=\$?; rm -f /tmp/ntnu-key /tmp/update-ntnu.py; exit \$result"
       - name: Cut over
         if: inputs.mode == 'cutover'
         run: |

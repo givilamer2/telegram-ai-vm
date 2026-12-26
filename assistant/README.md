@@ -1,9 +1,9 @@
 # ZeroClaw assistant runtime
 
 This is the Oracle front desk: ZeroClaw in k3s, T3 Code on the fast VM, and one
-outbound SSH tunnel between them. The legacy Copilot bridge remains
-the default deployment until the `ASSISTANT_DEPLOY` repository variable is set
-to `true`.
+outbound SSH tunnel between them. The deployment manifests live in
+`givilamer2/oracle-vm`; the legacy Copilot bridge and GCP deploy jobs remain
+disabled in this repository.
 
 ## What runs where
 
@@ -223,7 +223,7 @@ GitHub OAuth device flow. On first use, the pod logs a GitHub verification URL
 and one-time code; authorize it with an account that has Copilot access. The
 provider caches short-lived API credentials under the persistent assistant
 state, so authorization survives pod restarts. Copilot also handles vision
-requests; no NTNU key or VPN tunnel is needed.
+requests; no extra provider key or VPN tunnel is needed.
 
 T3 coding models are chosen per task via `modelSelection`; otherwise T3 uses the
 project default.

@@ -62,7 +62,6 @@ class HousekeepingPolicyTests(unittest.TestCase):
         secrets = root / "secrets.env"
         secrets.write_text(
             "TELEGRAM_BOT_TOKEN='123:abc'\n"
-            "NTNU_API_KEY=ntnu\n"
             "T3_MCP_TOKEN='tok'\n"
             "OWNER_ID='42'\n",
             encoding="utf-8",

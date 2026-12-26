@@ -2,15 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { configuredModels, createSessionOptions } from '../copilot.mjs';
 
-test('NTNU model is available only when its key is provided', () => {
-  const config = {};
-  assert.deepEqual(configuredModels(config, {}), []);
-  const models = configuredModels(config, { NTNU_API_KEY: 'test-key' });
-  assert.equal(models.length, 3);
-  assert.equal(models[0].id, 'ntnu/mistralai/Mistral-Medium-3.5-128B');
-  assert.equal(models[0].wireModel, 'mistralai/Mistral-Medium-3.5-128B');
-});
-
 test('custom providers require credentials and explicitly supported tool calls', () => {
   const config = {
     providers: [{

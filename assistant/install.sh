@@ -1,9 +1,9 @@
 #!/bin/bash
-# Install the ZeroClaw Telegram assistant on the free VM.
+# Install the ZeroClaw Telegram assistant on the Oracle VM.
 #
 # Default: install files, render config if secrets are complete, enable units,
 # but do not touch the running bridge.
-# --cutover: preflight the tunnel/T3/NTNU, stop codex-telegram, start the new
+# --cutover: preflight the tunnel and T3, stop codex-telegram, start the new
 #            service, verify, and roll back on failure.
 set -euo pipefail
 

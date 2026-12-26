@@ -1,10 +1,9 @@
 # Telegram AI bridge
 
-> **New runtime:** the ZeroClaw + T3 Code architecture is implemented under
-> [`assistant/`](assistant/README.md) and planned in [`PLAN.md`](PLAN.md). The
-> legacy Copilot bridge described below remains the default deployment until
-> the `ASSISTANT_DEPLOY` repository variable is set to `true`. In the new
-> runtime, the acknowledgement reaction stays on the user's Telegram message
+> **Active runtime:** the ZeroClaw + T3 Code assistant runs on Oracle in k3s
+> and is deployed from [`givilamer2/oracle-vm`](https://github.com/givilamer2/oracle-vm).
+> The legacy Copilot bridge and GCP deploy jobs in this repository remain
+> disabled. The acknowledgement reaction stays on the user's Telegram message
 > after the reply; see [`assistant/README.md`](assistant/README.md#telegram-reactions).
 
 The bridge keeps its Telegram bot, pairing, queue, schedules, and UI while using the GitHub Copilot SDK for coding-agent sessions. It supports GitHub Copilot Fusion Standard and configured OpenAI-compatible providers.
@@ -29,22 +28,21 @@ Projects are discovered under `projectRoot` in `config.json` (defaults to `works
   sudo -u codex-telegram env HOME=/var/lib/codex-telegram gh auth login
   ```
 
-  Complete GitHub's device-code flow and confirm the account has Copilot access. For an NTNU-only setup, select an NTNU model with `/model` before sending coding tasks; it does not require GitHub Copilot sign-in.
-- **NTNU** is offered automatically when `NTNU_API_KEY` is present in the bridge process environment. It uses `https://llm.hpc.ntnu.no/v1` and offers the currently documented tool-calling models Mistral Medium 3.5, Kimi K2.6, and GLM 5.3 NVFP4; choose one with `/model`. NTNU's service is only reachable from its network or VPN. NTNU documents Cisco AnyConnect for Linux; OpenConnect is explicitly unsupported and may break after VPN updates. Keep the key out of Telegram, `config.json`, and source control.
-- Linux reads provider secrets from `/var/lib/codex-telegram/providers.env`, which the installer creates with owner-only permissions. Add `NTNU_API_KEY=...` there, ensure the VM has the required NTNU network/VPN route, then restart the service. Custom provider definitions belong in `config.json`; put only environment-variable *names* such as `apiKeyEnv` in that file. A model must declare `toolCalls: true` to appear in the coding-agent picker.
+  Complete GitHub's device-code flow and confirm the account has Copilot access.
+- Linux reads provider secrets from `/var/lib/codex-telegram/providers.env`, which the installer creates with owner-only permissions. Add custom provider keys there, then restart the service. Custom provider definitions belong in `config.json`; put only environment-variable *names* such as `apiKeyEnv` in that file. A model must declare `toolCalls: true` to appear in the coding-agent picker. Keep keys out of Telegram, `config.json`, and source control.
 
 Example custom provider:
 
 ```json
 {
   "providers": [{
-    "name": "ntnu",
+    "name": "custom",
     "type": "openai",
-    "baseUrl": "https://llm.hpc.ntnu.no/v1",
-    "apiKeyEnv": "NTNU_API_KEY",
+    "baseUrl": "https://example.invalid/v1",
+    "apiKeyEnv": "CUSTOM_API_KEY",
     "models": [{
-      "id": "mistralai/Mistral-Medium-3.5-128B",
-      "name": "NTNU Mistral Medium 3.5 128B",
+      "id": "tool-model",
+      "name": "Custom tool model",
       "toolCalls": true
     }]
   }]
@@ -57,7 +55,7 @@ The SDK requires Node.js `^20.19.0 || >=22.12.0` at `/usr/bin/node`; install a s
 
 ## Docker deployment
 
-The GitHub Actions workflow tests the bridge, builds a Docker image, and deploys pushes to `main` through IAP. The container runs the Copilot SDK and needs:
+The GitHub Actions workflow tests the bridge and builds a Docker image; Oracle runtime deployment is managed by `givilamer2/oracle-vm`. The container runs the Copilot SDK and needs:
 
 - a writable `/var/lib/codex-telegram` mount for Telegram state, Copilot sessions, and the workspace;
 - `gh auth login` credentials for the service account, or a `GH_TOKEN`/`GITHUB_TOKEN` environment variable;
@@ -76,8 +74,8 @@ The image installs the Linux Copilot runtime package during `npm ci`. The contai
 
 The Copilot SDK was retained because it exposes Fusion while allowing the bridge's Telegram UX and persistent state to remain in place.
 
-Cloudflare Tunnel is free, but this polling bridge does not need an inbound tunnel; a tunnel also does not remove a GCP VM's external IPv4 charge. Workers Free has a 10 ms CPU limit per invocation and is not a persistent Linux shell/workspace for this bridge. Cloudflare Containers require the Workers Paid plan, which starts at $5/month. Google's listed in-use external IPv4 price is $0.005/hour (about $3.65/month at 730 hours). A no-public-IPv4 GCP setup may save that fee, but test Telegram and NTNU/VPN connectivity over IPv6 before removing IPv4.
+Cloudflare Tunnel is free, but this polling bridge does not need an inbound tunnel; a tunnel also does not remove a GCP VM's external IPv4 charge. Workers Free has a 10 ms CPU limit per invocation and is not a persistent Linux shell/workspace for this bridge. Cloudflare Containers require the Workers Paid plan, which starts at $5/month. Google's listed in-use external IPv4 price is $0.005/hour (about $3.65/month at 730 hours). A no-public-IPv4 GCP setup may save that fee, but test Telegram connectivity over IPv6 before removing IPv4.
 
 Check the exact Compute Engine machine type before right-sizing. For example, `m2-ultramem-208` has 208 vCPUs and 5,888 GB of RAM; that is far beyond what this remote-inference bridge needs by itself. Measure actual memory/CPU use first, especially if other workloads share the VM.
 
-References: [NTNU IDUN LLM API and network access](https://www.hpc.ntnu.no/idun/documentation/ai-coding-assistant-and-large-language-models-llms-on-idun/), [NTNU VPN on Linux](https://i.ntnu.no/wiki/-/wiki/English/VPN%20on%20Linux), [Copilot SDK BYOK](https://docs.github.com/copilot/how-tos/copilot-sdk/auth/byok), [Pi](https://github.com/earendil-works/pi), [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw), [PicoClaw](https://github.com/sipeed/picoclaw), [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), [Cloudflare Workers pricing and limits](https://developers.cloudflare.com/workers/platform/pricing/), [Google Cloud network pricing](https://cloud.google.com/vpc/network-pricing), and [Compute Engine memory-optimized machine series](https://cloud.google.com/compute/docs/memory-optimized-machines).
+References: [Copilot SDK BYOK](https://docs.github.com/copilot/how-tos/copilot-sdk/auth/byok), [Pi](https://github.com/earendil-works/pi), [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw), [PicoClaw](https://github.com/sipeed/picoclaw), [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), [Cloudflare Workers pricing and limits](https://developers.cloudflare.com/workers/platform/pricing/), [Google Cloud network pricing](https://cloud.google.com/vpc/network-pricing), and [Compute Engine memory-optimized machine series](https://cloud.google.com/compute/docs/memory-optimized-machines).
