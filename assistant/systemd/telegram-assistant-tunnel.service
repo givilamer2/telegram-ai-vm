@@ -18,7 +18,6 @@ ExecStart=/usr/bin/ssh -N \
   -o UserKnownHostsFile=/var/lib/telegram-assistant/.ssh/known_hosts \
   -i /var/lib/telegram-assistant/.ssh/t3_tunnel \
   -L 127.0.0.1:3773:127.0.0.1:3773 \
-  -L 127.0.0.1:8443:llm.hpc.ntnu.no:443 \
   givilamer2@t3code.europe-west1-c.c.robust-helix-466315-c6.internal
 Restart=always
 RestartSec=5

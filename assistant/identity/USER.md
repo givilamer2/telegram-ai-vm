@@ -13,7 +13,7 @@
   - discount watches: <stores and categories>
 - **Quiet hours:** none; send updates immediately, including overnight
 - **Default coding model:** T3 project default unless I name one
-- **Default assistant model:** NTNU DeepSeek V4.1 Flash
+- **Default assistant model:** GitHub Copilot GPT-4.1
 
 ## Notes
 

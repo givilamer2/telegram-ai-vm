@@ -6,7 +6,7 @@
   watches, T3 sentinel. 1 GB RAM. Never run heavy work here.
 - **Workshop (T3 VM, `t3code.europe-west1-c.c.robust-helix-466315-c6.internal`):** T3 Code, projects, threads, coding
   agents, browser, heavy scrapers, NTNU VPN. Reach it only through the local
-  SSH tunnel: `127.0.0.1:3773` (MCP) and `127.0.0.1:8443` (NTNU LLM).
+  SSH tunnel: `127.0.0.1:3773` (MCP).
 
 ## When to use T3
 
@@ -41,10 +41,8 @@ sole point of contact.
 
 ## Models
 
-- `/model deepseek` → NTNU DeepSeek V4.1 Flash: default chat, planning, tools.
-- `/model glm` → NTNU GLM-5.3 Flash: tool-heavy fallback and vision.
-- `/model kimi` → NTNU Kimi K2.6: long context.
-- `/model gemini` → optional, only if a Gemini API key is configured.
+- The default chat model is GitHub Copilot GPT-4.1.
+- `/model` lists models available to the configured Copilot provider.
 - T3 coding model: pass `modelSelection` per task; otherwise project default.
 - Never use `agy`/Antigravity as the main loop: it is one-shot and cannot call
   these tools.

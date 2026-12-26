@@ -202,16 +202,15 @@ fi
 "$PREFIX/venv/bin/pip" install --disable-pip-version-check --no-cache-dir -q \
   -r "$PREFIX/requirements.txt"
 
-# Secrets: migrate the old bridge's token/owner/NTNU key once, then leave the
-# file alone. It is the only place runtime secrets live.
+# Secrets: migrate the old bridge's token/owner once, then leave the file
+# alone. It is the only place runtime secrets live.
 if [ ! -f "$CONF/secrets.env" ]; then
   python3 - "$OLD_STATE/credentials.json" "$OLD_STATE/state.json" \
-    "$OLD_STATE/providers.env" "$CONF/secrets.env" <<'PY'
+    "$CONF/secrets.env" <<'PY'
 import json, os, shlex, sys
-credentials, state, providers, target = sys.argv[1:5]
+credentials, state, target = sys.argv[1:4]
 values = {
     "TELEGRAM_BOT_TOKEN": "",
-    "NTNU_API_KEY": "",
     "T3_MCP_TOKEN": "",
     "OWNER_ID": "",
     "CALENDAR_ICS_URLS": "",
@@ -225,12 +224,6 @@ try:
     values["OWNER_ID"] = str(json.load(open(state)).get("owner") or "")
 except Exception:
     pass
-try:
-    for line in open(providers, encoding="utf-8"):
-        if line.startswith("NTNU_API_KEY="):
-            values["NTNU_API_KEY"] = line.split("=", 1)[1].strip().strip("'\"")
-except Exception:
-    pass
 lines = [
     "# Telegram assistant secrets. Mode 0600, owner assistant.",
     "# Fill the empty values, then rerun install.sh --cutover.",
@@ -240,7 +233,7 @@ for key, value in values.items():
 with open(target, "w", encoding="utf-8") as handle:
     handle.write("\n".join(lines) + "\n")
 os.chmod(target, 0o600)
-print("secrets file created (migrated token/owner/NTNU key where available)")
+print("secrets file created (migrated Telegram token and owner where available)")
 PY
 fi
 # Keep ownership correct even after a root editor rewrote the file.
@@ -263,12 +256,6 @@ if [ ! -s "$STATE/.ssh/known_hosts" ] || ! ssh-keygen -F "$T3_HOST" -f "$STATE/.
   ssh-keyscan -H "$T3_HOST" >> "$STATE/.ssh/known_hosts" 2>/dev/null || true
   chown "$SERVICE_USER:$SERVICE_USER" "$STATE/.ssh/known_hosts"
   chmod 0600 "$STATE/.ssh/known_hosts"
-fi
-
-# The NTNU URL keeps the hostname for TLS SNI, but must resolve to the local
-# SSH forward (127.0.0.1:8443), not the public NTNU address.
-if ! grep -qE '^[[:space:]]*127\.0\.0\.1[[:space:]]+llm\.hpc\.ntnu\.no([[:space:]]|$)' /etc/hosts; then
-  printf '\n# Telegram assistant: route NTNU through the T3 SSH tunnel\n127.0.0.1 llm.hpc.ntnu.no\n' >> /etc/hosts
 fi
 
 # Identity and the shared skills mount. Code-owned prompt files are refreshed on
@@ -322,7 +309,7 @@ secret_present() {
   [ -n "$value" ]
 }
 have_secrets=true
-for key in TELEGRAM_BOT_TOKEN NTNU_API_KEY T3_MCP_TOKEN OWNER_ID; do
+for key in TELEGRAM_BOT_TOKEN T3_MCP_TOKEN OWNER_ID; do
   if ! secret_present "$key"; then
     have_secrets=false
   fi
@@ -411,14 +398,7 @@ if [ "$mcp_code" != '200' ]; then
   exit 1
 fi
 
-ntnu_code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
-  https://llm.hpc.ntnu.no:8443/v1/models || true)
-if [ "$ntnu_code" != '401' ] && [ "$ntnu_code" != '200' ]; then
-  echo "Cannot cut over: NTNU forward returned $ntnu_code." >&2
-  systemctl stop telegram-assistant-tunnel.service || true
-  exit 1
-fi
-log 'Preflight passed: T3 query, T3 MCP, NTNU forward.'
+log 'Preflight passed: T3 query and T3 MCP.'
 
 # --- cutover ------------------------------------------------------------------
 if systemctl cat codex-telegram.service >/dev/null 2>&1 || \

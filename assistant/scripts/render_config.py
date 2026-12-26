@@ -9,7 +9,7 @@ import os
 import tempfile
 from pathlib import Path
 
-REQUIRED = ("TELEGRAM_BOT_TOKEN", "NTNU_API_KEY", "T3_MCP_TOKEN", "OWNER_ID")
+REQUIRED = ("TELEGRAM_BOT_TOKEN", "T3_MCP_TOKEN", "OWNER_ID")
 
 
 def load_env(path: Path | None) -> dict[str, str]:
@@ -85,7 +85,6 @@ def main(argv: list[str] | None = None) -> int:
 
     values = {
         "TELEGRAM_BOT_TOKEN": toml_string(env["TELEGRAM_BOT_TOKEN"]),
-        "NTNU_API_KEY": toml_string(env["NTNU_API_KEY"]),
         "T3_MCP_TOKEN": toml_string(env["T3_MCP_TOKEN"]),
         "T3_MCP_AUTH": toml_string("Bearer " + env["T3_MCP_TOKEN"]),
         "OWNER_ID": toml_string(env["OWNER_ID"]),

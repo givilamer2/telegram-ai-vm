@@ -1,7 +1,7 @@
 # ZeroClaw assistant runtime
 
-This is the new front desk: ZeroClaw on the 1 GB free VM, T3 Code on the fast
-VM, and one outbound SSH tunnel between them. The legacy Copilot bridge remains
+This is the Oracle front desk: ZeroClaw in k3s, T3 Code on the fast VM, and one
+outbound SSH tunnel between them. The legacy Copilot bridge remains
 the default deployment until the `ASSISTANT_DEPLOY` repository variable is set
 to `true`.
 
@@ -9,18 +9,19 @@ to `true`.
 
 | Host | Process | Purpose |
 |---|---|---|
-| Free VM | `telegram-assistant.service` | ZeroClaw daemon, Telegram, memory, tools, MCP client |
-| Free VM | `telegram-assistant-stream.service` | Paces streamed Telegram draft edits (throttle, cap, 429 stop) |
-| Free VM | `telegram-assistant-reactions.service` | Keeps the acknowledgement reaction on inbound Telegram messages |
-| Free VM | `telegram-assistant-proactive.service` | T3 sentinel, calendar sync/alerts, aurora, watches |
-| Free VM | `telegram-assistant-tunnel.service` | SSH forwards `127.0.0.1:3773` (T3 MCP) and `127.0.0.1:8443` (NTNU LLM) |
-| Free VM | health/backup timers | 5-minute health check, nightly state backup |
+| Oracle VM | `telegram-assistant` pod | ZeroClaw daemon, Telegram, memory, tools, MCP client |
+| Oracle VM | `stream` sidecar | Paces streamed Telegram draft edits (throttle, cap, 429 stop) |
+| Oracle VM | `reactions` sidecar | Keeps the acknowledgement reaction on inbound Telegram messages |
+| Oracle VM | `proactive` sidecar | T3 sentinel, calendar sync/alerts, aurora, watches |
+| Oracle VM | `tunnel` sidecar | SSH forwards `127.0.0.1:3773` (T3 MCP) |
+| Oracle VM | backup CronJob | Nightly state backup |
 | T3 VM | T3 Code | Projects, threads, coding agents, PRs, browser scrapers |
 | T3 VM | `assistant-t3-query` | Forced-command SSH helper for the sentinel |
 | T3 VM | `assistant-gcp-credits.mjs` | Reads the Cloud Console credit balance for the hourly GCP credit watch |
 
-The free VM does not run a VPN client, a browser, Docker, or the Copilot
-runtime. The T3 VM's existing NTNU VPN is the network path.
+The Oracle VM does not run a VPN client, browser, or Docker. GitHub Copilot
+authentication uses the provider's device flow and its credentials are cached
+on the assistant's persistent state volume.
 
 ## Prerequisites
 
@@ -28,9 +29,8 @@ runtime. The T3 VM's existing NTNU VPN is the network path.
 - The T3 VM is reachable at `t3code.europe-west1-c.c.robust-helix-466315-c6.internal`
   (same-VPC internal DNS, `10.132.0.2`; its external IP is ephemeral) and has
   T3 Code running.
-- A personal NTNU API key from `https://ai.hpc.ntnu.no/api-key`.
 - A scoped T3 MCP bearer token (command below).
-- The old bridge's Telegram token, owner ID, and NTNU key can be migrated from
+- The old bridge's Telegram token and owner ID can be migrated from
   `/var/lib/codex-telegram/` on the first install.
 
 ## First install, without cutover
@@ -125,7 +125,6 @@ Required values:
 
 ```sh
 TELEGRAM_BOT_TOKEN='...'
-NTNU_API_KEY='...'
 T3_MCP_TOKEN='...'
 OWNER_ID='123456789'
 CALENDAR_ICS_URLS=''          # optional; or use calendars.json
@@ -151,7 +150,7 @@ Then cut over:
 sudo bash assistant/install.sh --cutover
 ```
 
-The installer preflights the T3 query key, T3 MCP, and NTNU forward before it
+The installer preflights the T3 query key and T3 MCP before it
 stops `codex-telegram.service`. It then masks the legacy unit: the VM's stale
 GCP `startup-script` otherwise tries to re-enable and restart the old bridge on
 every boot. On failure the installer restores and unmasks the old bridge.
@@ -219,27 +218,12 @@ forward every edit without pacing. The proxy binds to `127.0.0.1:8082` only.
 
 ## Models
 
-Default: NTNU `deepseek-ai/DeepSeek-V4.1-Flash-1017`, reached through
-`https://llm.hpc.ntnu.no:8443/v1` (SSH forward to the T3 VM's VPN).
-
-Fallbacks: `zai-org/GLM-5.3-Flash`, `moonshotai/Kimi-K2.6`,
-`Inferact/GLM-5.3-NVFP4`. Vision routes to `zai-org/GLM-5.3-Flash`.
-
-Both provider entries set `kind = "openai-compatible"`. ZeroClaw 0.9.0's
-strict `openai` adapter serializes a tool result without a top-level
-`tool_call_id` when the runtime loses the call id, and LiteLLM rejects the
-whole request with `missing field tool_call_id`. The compatible adapter
-borrows the preceding assistant call id instead, so one malformed tool
-result cannot poison the rest of the session.
-
-Telegram model switches:
-
-```text
-/model deepseek
-/model glm
-/model kimi
-/model gemini       # only if you added an optional Gemini API key
-```
+Default: GitHub Copilot GPT-4.1, using ZeroClaw's native Copilot provider and
+GitHub OAuth device flow. On first use, the pod logs a GitHub verification URL
+and one-time code; authorize it with an account that has Copilot access. The
+provider caches short-lived API credentials under the persistent assistant
+state, so authorization survives pod restarts. Copilot also handles vision
+requests; no NTNU key or VPN tunnel is needed.
 
 T3 coding models are chosen per task via `modelSelection`; otherwise T3 uses the
 project default.
@@ -315,9 +299,10 @@ Common failures:
 - **GCP credit check failed**: the signed-in Chrome at `127.0.0.1:9319` on T3
   is missing or its Google session expired; open the Cloud Console credits page
   in that profile, or check `journalctl -u telegram-assistant-proactive`.
-- **NTNU 000**: the T3 VM's VPN is down, the `:8443` forward is not up, or
-  `getent hosts llm.hpc.ntnu.no` on the bot does not return `127.0.0.1`. The
-  installer adds that `/etc/hosts` mapping; reinstall if it is missing.
+- **Copilot authentication required**: inspect
+  `kubectl -n telegram-assistant logs deploy/telegram-assistant -c zeroclaw`
+  for the GitHub device verification URL/code, then complete authorization
+  with an account that has Copilot access.
 - **Telegram conflict**: the old container is still polling; stop
   `codex-telegram.service` before cutover.
 - **Free VM OOM**: check `systemd-analyze` / `journalctl -k`; the bot is capped
