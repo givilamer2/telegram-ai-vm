@@ -48,6 +48,9 @@ LOCATION_RE = re.compile(
     r"^(hackerone|google-bbp)/(claimable|to_review|non-claimable|submitted)"
     r"/([^/]+)(?:/|$)"
 )
+BUG_FOLDER_RE = re.compile(r"^(\d{1,6})-(.+)$")
+BUG_SCOPES = ("hackerone", "google-bbp")
+BUG_STATES = ("claimable", "to_review", "non-claimable", "submitted")
 SUBMISSION_URL_RE = re.compile(
     r"https?://(?:issuetracker\.google\.com/issues/\d+|hackerone\.com/reports/\d+)"
     r"(?:[/?#][^\s)\]>\"']*)?"
@@ -200,11 +203,43 @@ def parse_location(evidence: str) -> tuple[str, str, str] | None:
     return match.group(1), match.group(2), match.group(3)
 
 
+def parse_bug_id(folder: str) -> int | None:
+    match = BUG_FOLDER_RE.match(folder)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def bug_id_conflict(repo: str, evidence: str, bug_id: int) -> str:
+    root = PROJECTS_DIR / repo
+    if not root.is_dir():
+        return ""
+    current = (root / evidence).parent.resolve()
+    conflicts = []
+    for scope in BUG_SCOPES:
+        for state in BUG_STATES:
+            directory = root / scope / state
+            if not directory.is_dir():
+                continue
+            try:
+                entries = list(directory.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                if parse_bug_id(entry.name) == bug_id and entry.resolve() != current:
+                    conflicts.append(str(entry.relative_to(root)))
+    return ", ".join(sorted(conflicts))
+
+
 def finding_key(repo: str, evidence: str) -> str:
     location = parse_location(evidence)
     if location:
-        scope, _state, bug = location
-        return f"{repo}|{scope}/{bug}".lower()
+        scope, _state, folder = location
+        bug_id = parse_bug_id(folder)
+        if bug_id is not None:
+            return f"{repo}|{scope}/bug-{bug_id}".lower()
     return f"{repo}|{evidence}".lower()
 
 
@@ -285,6 +320,7 @@ SEVERITY_EMOJI = {
 
 def format_text(
     *,
+    bug_id: int,
     target: str,
     severity: str,
     title: str,
@@ -299,7 +335,7 @@ def format_text(
 ) -> str:
     emoji = SEVERITY_EMOJI.get(severity, "🔵")
     lines = [
-        f"{emoji} **{severity.upper()} — {target}**",
+        f"🐛 **Bug #{bug_id}** · {emoji} **{severity.upper()} — {target}**",
         "",
         f"**{title}**",
         "",
@@ -474,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    _scope, state, _bug = location
+    _scope, state, folder = location
     allowed_states = (
         ("claimable", "submitted")
         if claimable
@@ -485,6 +521,23 @@ def main(argv: list[str] | None = None) -> int:
             f"assistant-notify-finding: --claimable {'yes' if claimable else 'no'} "
             f"findings must live under <scope>/{{{','.join(allowed_states)}}}/; "
             "move the finding folder first",
+            file=sys.stderr,
+        )
+        return 2
+    bug_id = parse_bug_id(folder)
+    if bug_id is None or bug_id <= 0:
+        print(
+            "assistant-notify-finding: finding folder must start with a positive "
+            "unique integer bug ID (e.g. 0007-<target>-<bug>_bug); rename the "
+            "folder with git mv first",
+            file=sys.stderr,
+        )
+        return 2
+    conflict = bug_id_conflict(repo, evidence, bug_id)
+    if conflict:
+        print(
+            f"assistant-notify-finding: bug ID #{bug_id} is already used by "
+            f"{conflict}; bug IDs must be unique across bug-bounty findings",
             file=sys.stderr,
         )
         return 2
@@ -553,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
 
             now = datetime.now(timezone.utc).isoformat()
             current = {
+                "bug_id": bug_id,
                 "estimate": estimate,
                 "target": target,
                 "title": title,
@@ -572,6 +626,7 @@ def main(argv: list[str] | None = None) -> int:
                 Decimal(0),
             )
             text = format_text(
+                bug_id=bug_id,
                 target=target,
                 severity=severity,
                 title=title,
@@ -586,6 +641,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             payload = {
                 "kind": "bug_found",
+                "bug_id": bug_id,
                 "text": text,
                 "priority": "urgent" if severity_key in {"critical", "high"} else "normal",
                 "target": target,
@@ -627,7 +683,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         mode = "non-claimable"
     print(
-        f"queued: {pending} ({mode}, cumulative claimable {format_usd(cumulative)})"
+        f"queued: {pending} (Bug #{bug_id}, {mode}, cumulative claimable {format_usd(cumulative)})"
     )
     return 0
 

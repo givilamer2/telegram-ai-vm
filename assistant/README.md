@@ -78,7 +78,10 @@ accepts `--repo bug-bounty`. Claimable alerts need `--claimable yes
 `<scope>/submitted/`; non-claimable/in-review alerts need `--claimable no
 --reason ...` with evidence under `<scope>/to_review/`, `<scope>/non-claimable/`
 or `<scope>/submitted/` (to-review evidence renders `🔎 In review` instead of
-`❌ Non-claimable`). Submitted alerts require/auto-detect a submission URL
+`❌ Non-claimable`). Finding folders must start with a unique positive integer
+bug ID (`0007-...`); the helper rejects unnumbered folders and duplicate IDs,
+stores the integer `bug_id`, and renders `🐛 **Bug #N**` at the top of every
+alert. Submitted alerts require/auto-detect a submission URL
 (`--submission-url` or `submission.md`/JSON) and show the Submission link plus
 the Report link. It tracks
 claimable estimates in `~/.assistant/finding-bounties.json` (stable across
