@@ -14,21 +14,7 @@ function permissionMode(value) {
 }
 
 function providersFor(config, env) {
-  const providers = Array.isArray(config.providers) ? [...config.providers] : [];
-  if (env.NTNU_API_KEY && !providers.some(provider => provider?.name === 'ntnu')) {
-    providers.push({
-      name: 'ntnu',
-      type: 'openai',
-      baseUrl: 'https://llm.hpc.ntnu.no/v1',
-      apiKeyEnv: 'NTNU_API_KEY',
-      models: [
-        { id: 'mistralai/Mistral-Medium-3.5-128B', name: 'NTNU · Mistral Medium 3.5 128B', toolCalls: true },
-        { id: 'moonshotai/Kimi-K2.6', name: 'NTNU · Kimi K2.6', toolCalls: true },
-        { id: 'Inferact/GLM-5.3-NVFP4', name: 'NTNU · GLM 5.3 NVFP4', toolCalls: true },
-      ],
-    });
-  }
-  return providers;
+  return Array.isArray(config.providers) ? [...config.providers] : [];
 }
 
 export function configuredModels(config, env = process.env) {

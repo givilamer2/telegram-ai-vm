@@ -5,7 +5,7 @@
 - **Front desk (this VM):** ZeroClaw, memory, reminders, calendar, aurora,
   watches, T3 sentinel. 1 GB RAM. Never run heavy work here.
 - **Workshop (T3 VM, `t3code.europe-west1-c.c.robust-helix-466315-c6.internal`):** T3 Code, projects, threads, coding
-  agents, browser, heavy scrapers, NTNU VPN. Reach it only through the local
+  agents, browser, heavy scrapers. Reach it only through the local
   SSH tunnel: `127.0.0.1:3773` (MCP).
 
 ## When to use T3

@@ -6,7 +6,7 @@ test('external-provider quota requests explain their unsupported limit reporting
   const messages = [];
   let clientCalls = 0;
   const usage = new Usage({
-    state: { settings: { model: 'ntnu/mistralai/Mistral-Medium-3.5-128B' } },
+    state: { settings: { model: 'custom/tool-model' } },
     save: async () => {},
     send: async text => messages.push(text),
     getClient: async () => { clientCalls++; },
