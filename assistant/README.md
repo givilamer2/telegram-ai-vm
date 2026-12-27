@@ -281,6 +281,26 @@ needs `GITHUB_TOKEN` (or `GH_TOKEN`) in `secrets.env` with read access to the
 account's private repositories. Tune with `GITHUB_ISSUES_DAYS`,
 `GITHUB_ISSUES_LIMIT`, and `GITHUB_ISSUES_LOGIN`.
 
+## Horizon news briefing and public frontend
+
+`horizon_news.py` runs inside `proactive` every five minutes and looks for the
+latest English digest in `HORIZON_SUMMARY_DIR` (default
+`/var/lib/horizon/summaries`). Once per digest date it sends one Telegram message
+with the linked headlines and a footer line `See more...` pointing at
+`HORIZON_SITE_URL` (default `https://telegram.jiaqiz.duckdns.org/news`). The
+message is rendered with the open-source
+[`telegramify-markdown`](https://github.com/sudoskys/telegramify-markdown)
+library, which emits plain text plus Telegram `MessageEntity` offsets instead of
+fragile `parse_mode` escaping. Sent dates are tracked in
+`state/horizon-news.json`, so restarts and overlapping ticks do not duplicate
+messages.
+
+The web sidecar serves the full digest at `/news` and keeps an archive at
+`/news/YYYY-MM-DD`; both are public read-only routes on the existing
+`telegram.jiaqiz.duckdns.org` host. The deployment mounts the Horizon summaries
+directory read-only into the `proactive` and `web` containers, and Horizon
+chmods each new summary file readable after its daily run.
+
 ## Container images
 
 - `assistant/Dockerfile` builds the Python + ZeroClaw assistant image

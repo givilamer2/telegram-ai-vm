@@ -7,6 +7,7 @@ import argparse
 import html
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +26,9 @@ DEFAULT_BACKUPS_DIR = Path(
 )
 DEFAULT_CALENDARS_FILE = Path(
     os.environ.get("CALENDAR_CONFIG", "/etc/telegram-assistant/calendars.json")
+)
+DEFAULT_HORIZON_SUMMARY_DIR = Path(
+    os.environ.get("HORIZON_SUMMARY_DIR", "/var/lib/horizon/summaries")
 )
 DASHBOARD_CSS = Path(__file__).resolve().parents[1] / "web" / "dashboard.css"
 
@@ -70,6 +74,12 @@ JOBS = [
         "title": "Completed issues",
         "interval_seconds": 900,
         "description": "Fetches recently completed GitHub issues.",
+    },
+    {
+        "id": "horizon_news",
+        "title": "Horizon news",
+        "interval_seconds": 300,
+        "description": "Sends the daily Horizon headline links and site link.",
     },
 ]
 
@@ -558,6 +568,15 @@ def _job_summary(
         login = completed.get("login", "") if isinstance(completed, dict) else ""
         suffix = f" for {login}" if login else ""
         return f"{count} completed recently{suffix}", True
+    if job_id == "horizon_news":
+        if result.get("sent"):
+            return f"Sent {int(result.get('items') or 0)} headlines · {result.get('date') or 'today'}", True
+        reason = str(result.get("reason") or "").strip()
+        if reason == "already sent":
+            return f"Already sent {result.get('date') or 'today'}", True
+        if reason in {"stale", "no digest"} or not reason:
+            return "No new briefing", True
+        return reason, True
     return "Checked", True
 
 
@@ -623,6 +642,7 @@ def collect_status(
         "watches": None,
         "gcp_credits": gcp.get("checked_at"),
         "github_issues": completed_issues.get("checked_at"),
+        "horizon_news": None,
     }
     schedule = schedule_store.load_schedule(state_path)
     jobs = []
@@ -815,6 +835,122 @@ def _render_credit_list(credits: list[dict], default_currency: str) -> str:
     if not rows:
         return '<p class="empty">No active credits recorded.</p>'
     return '<div class="credit-list">' + "".join(rows) + '</div>'
+
+
+HORIZON_DIGEST_RE = re.compile(r"^horizon-(\d{4}-\d{2}-\d{2})-([a-z]{2})\.md$")
+HORIZON_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _horizon_digests(summary_dir: Path | str | None = None) -> list[tuple[str, Path]]:
+    root = Path(summary_dir or DEFAULT_HORIZON_SUMMARY_DIR)
+    by_date: dict[str, tuple[str, Path]] = {}
+    try:
+        paths = list(root.glob("horizon-*.md"))
+    except OSError:
+        return []
+    for path in paths:
+        match = HORIZON_DIGEST_RE.match(path.name)
+        if not match:
+            continue
+        date, language = match.groups()
+        current = by_date.get(date)
+        if current is None or (language == "en" and current[0] != "en"):
+            by_date[date] = (language, path)
+    return sorted(
+        ((date, item[1]) for date, item in by_date.items()),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+
+
+def _render_horizon_markdown(markdown_text: str) -> str:
+    import markdown
+
+    text = re.sub(
+        r"<(script|style)\b[^>]*>.*?</\1>",
+        "",
+        markdown_text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    text = re.sub(r"^# .*\n", "", text, count=1)
+    return markdown.markdown(text, extensions=["extra", "sane_lists"])
+
+
+def render_horizon_news(
+    summary_dir: Path | str | None = None,
+    date: str | None = None,
+) -> str:
+    digests = _horizon_digests(summary_dir)
+    by_date = dict(digests)
+    selected_date = date or (digests[0][0] if digests else None)
+    path = by_date.get(selected_date) if selected_date else None
+    if path is not None:
+        try:
+            source = path.read_text(encoding="utf-8")
+        except OSError:
+            source = ""
+        body = _render_horizon_markdown(source) if source else '<p class="empty">Briefing is empty.</p>'
+    else:
+        selected_date = selected_date if date else None
+        body = '<p class="empty">No briefings yet.</p>' if date is None else '<p class="empty">Briefing not found.</p>'
+
+    archive = []
+    for digest_date, _ in digests[:30]:
+        active = ' class="active"' if digest_date == selected_date else ""
+        archive.append(
+            f'<li><a{active} href="/news/{_e(digest_date)}">{_e(digest_date)}</a></li>'
+        )
+    archive_html = (
+        '<ul class="news-archive">' + "".join(archive) + "</ul>"
+        if archive
+        else '<p class="empty">No archived briefings.</p>'
+    )
+    title = f"Horizon Daily · {selected_date}" if selected_date else "Horizon Daily"
+    lede = (
+        f"AI-selected technology news for {selected_date}."
+        if selected_date
+        else "AI-selected technology news."
+    )
+    return f'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{_e(title)}</title>
+<link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+<div class="wrap">
+<header class="top">
+  <div>
+    <h1>Horizon Daily</h1>
+    <p class="lede">{_e(lede)}</p>
+  </div>
+  <div class="meta">
+    <a class="button button-secondary" href="/">Assistant</a>
+    <a class="button" href="/news">Latest</a>
+  </div>
+</header>
+<div class="news-layout">
+  <main>
+    <section class="section news-section">
+      <div class="news-prose">{body}</div>
+    </section>
+  </main>
+  <aside class="rail">
+    <section class="section">
+      <div class="section-head"><h2>Archive</h2><span class="section-note">{len(digests)} issues</span></div>
+      {archive_html}
+    </section>
+  </aside>
+</div>
+<footer class="footer">
+  <span>Horizon Daily news radar · public read-only view.</span>
+  <span><a href="/">Back to Telegram assistant</a></span>
+</footer>
+</div>
+</body>
+</html>'''
 
 
 def render_dashboard(status: dict) -> str:
@@ -1160,6 +1296,7 @@ def render_dashboard(status: dict) -> str:
   </div>
   <div class="meta">
     <span class="updated">Updated {_e(now_local.strftime("%d %b, %H:%M"))} Oslo</span>
+    <a class="button button-secondary" href="/news">Horizon news</a>
     <a class="button button-secondary" href="https://tracker.jiaqiz.duckdns.org/">Bug tracker</a>
     <a class="button" href="/">Refresh</a>
   </div>
@@ -1288,6 +1425,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     state_dir = STATE_DIR
     calendars_file = DEFAULT_CALENDARS_FILE
     backups_dir = DEFAULT_BACKUPS_DIR
+    horizon_summary_dir = DEFAULT_HORIZON_SUMMARY_DIR
 
     def log_message(self, fmt: str, *args) -> None:
         # Keep request logs quiet; startup/shutdown logs are enough.
@@ -1347,6 +1485,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "Admin sign-in required"})
                 return
             self._send_json(200, schedule_store.load_schedule(self.state_dir))
+            return
+        if path in ("/news", "/news/"):
+            body = render_horizon_news(self.horizon_summary_dir).encode("utf-8")
+            self._send(200, "text/html; charset=utf-8", body)
+            return
+        if path.startswith("/news/"):
+            date = path[len("/news/"):].strip("/")
+            if HORIZON_DATE_RE.fullmatch(date) and dict(_horizon_digests(self.horizon_summary_dir)).get(date):
+                body = render_horizon_news(self.horizon_summary_dir, date).encode("utf-8")
+                self._send(200, "text/html; charset=utf-8", body)
+                return
+            self._send(404, "text/plain; charset=utf-8", b"Briefing not found\n")
             return
         if path == "/":
             payload = collect_status(
@@ -1455,10 +1605,16 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_CALENDARS_FILE,
     )
     parser.add_argument("--backups-dir", type=Path, default=DEFAULT_BACKUPS_DIR)
+    parser.add_argument(
+        "--horizon-summary-dir",
+        type=Path,
+        default=DEFAULT_HORIZON_SUMMARY_DIR,
+    )
     args = parser.parse_args(argv)
     DashboardHandler.state_dir = args.state_dir
     DashboardHandler.calendars_file = args.calendars_file
     DashboardHandler.backups_dir = args.backups_dir
+    DashboardHandler.horizon_summary_dir = args.horizon_summary_dir
     server = ThreadingHTTPServer((args.bind, args.port), DashboardHandler)
     print(f"web dashboard listening on http://{args.bind}:{args.port}", flush=True)
     try:

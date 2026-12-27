@@ -1,2 +1,4 @@
 icalendar>=6.1,<7
 recurring-ical-events>=3.3,<4
+markdown>=3.10.2,<4
+telegramify-markdown==1.4.4

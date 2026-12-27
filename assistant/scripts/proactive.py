@@ -23,6 +23,7 @@ import calendar_alerts  # noqa: E402
 import calendar_sync  # noqa: E402
 import completed_issues  # noqa: E402
 import gcp_credits  # noqa: E402
+import horizon_news  # noqa: E402
 import schedule_store  # noqa: E402
 import t3_sentinel  # noqa: E402
 import watch_run  # noqa: E402
@@ -38,6 +39,7 @@ JOBS = [
     ("watches", 900),
     ("gcp_credits", 3600),
     ("github_issues", 900),
+    ("horizon_news", 300),
 ]
 
 
@@ -75,6 +77,14 @@ def run_job(name: str, *, dry_run: bool = False) -> dict:
         return {
             "count": len(state.get("issues") or []),
             "login": state.get("login"),
+        }
+    if name == "horizon_news":
+        state = horizon_news.run_once(dry_run=dry_run)
+        return {
+            "sent": bool(state.get("sent")),
+            "date": state.get("date"),
+            "items": state.get("items"),
+            "reason": state.get("reason"),
         }
     raise ValueError(f"unknown job: {name}")
 
