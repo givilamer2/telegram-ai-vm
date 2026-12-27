@@ -1,14 +1,18 @@
 :root {
-  --bg: #f4f6f4;
-  --surface: #ffffff;
-  --text: #17211b;
-  --muted: #5d6b62;
-  --line: #d7dfd9;
-  --line-soft: #e8ede9;
-  --accent: #0b5d4a;
-  --accent-ink: #ffffff;
-  --bad: #a62626;
-  --warn: #8a5a00;
+  color-scheme: dark;
+  --bg: #0e1410;
+  --surface: #151d17;
+  --text: #e8efe9;
+  --muted: #9aa99e;
+  --line: #2a382f;
+  --line-soft: #202c24;
+  --track: #24332a;
+  --accent: #64d7b0;
+  --accent-ink: #07120d;
+  --accent-hover: #53c49b;
+  --focus: rgba(100, 215, 176, 0.35);
+  --bad: #f28b82;
+  --warn: #f1c46b;
 }
 
 * {
@@ -48,7 +52,7 @@ a:hover {
 
 a:focus-visible,
 .button:focus-visible {
-  outline: 3px solid rgba(11, 93, 74, 0.35);
+  outline: 3px solid var(--focus);
   outline-offset: 2px;
 }
 
@@ -101,7 +105,7 @@ h1 {
 }
 
 .button:hover {
-  background: #084b3b;
+  background: var(--accent-hover);
 }
 
 .facts {
@@ -378,7 +382,7 @@ h2 {
 .bar {
   height: 5px;
   border-radius: 3px;
-  background: #e4eae5;
+  background: var(--track);
   overflow: hidden;
   margin: 8px 0 6px;
 }

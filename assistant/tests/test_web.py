@@ -333,6 +333,12 @@ class WebDashboardTests(unittest.TestCase):
         jobs = {job["id"]: job for job in payload["jobs"]}
         self.assertIn("€279.55 EUR", jobs["gcp_credits"]["summary"])
 
+    def test_dashboard_uses_dark_theme(self):
+        css = web.DASHBOARD_CSS.read_text(encoding="utf-8")
+        self.assertIn("color-scheme: dark", css)
+        self.assertIn("--bg: #0e1410", css)
+        self.assertIn("--accent: #64d7b0", css)
+
     def test_missing_state_renders_cleanly(self):
         empty = self.root / "empty"
         empty.mkdir()
