@@ -80,9 +80,11 @@ class TelegramReactionTests(unittest.TestCase):
         self.assertEqual(reactions.ACK_EMOJI_POOL, ("⚡️", "👌", "👀", "🔥", "👍"))
         self.assertIn(reactions.choose_emoji(), reactions.ACK_EMOJI_POOL)
 
-    def test_config_template_disables_builtin_ack_reactions(self):
+    def test_config_template_has_no_inbound_ack_reactions(self):
         template = Path(__file__).resolve().parents[1] / "config" / "config.toml.template"
-        self.assertIn("ack_reactions = false", template.read_text(encoding="utf-8"))
+        text = template.read_text(encoding="utf-8")
+        self.assertNotIn("ack_reactions = false", text)
+        self.assertIn("[channels.telegram.home]\nenabled = false", text)
 
 
 if __name__ == "__main__":

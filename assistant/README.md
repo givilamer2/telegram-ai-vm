@@ -1,19 +1,15 @@
-# ZeroClaw assistant runtime
+# Outbound-only Telegram relay runtime
 
-This is the Oracle front desk: ZeroClaw in k3s, T3 Code on the fast VM, and one
-outbound SSH tunnel between them. The deployment manifests live in
-`givilamer2/oracle-vm`; the legacy Copilot bridge and GCP deploy jobs remain
-disabled in this repository.
+This is the Oracle outbound Telegram relay: the deterministic proactive worker
+in k3s sends one-way alerts and watches; T3 Code runs on the fast VM. The
+deployment manifests live in `givilamer2/oracle-vm`; the legacy Copilot bridge
+and GCP deploy jobs remain disabled in this repository.
 
 ## What runs where
 
 | Host | Process | Purpose |
 |---|---|---|
-| Oracle VM | `telegram-assistant` pod | ZeroClaw daemon, Telegram, memory, tools, MCP client |
-| Oracle VM | `stream` sidecar | Paces streamed Telegram draft edits (throttle, cap, 429 stop) |
-| Oracle VM | `reactions` sidecar | Keeps the acknowledgement reaction on inbound Telegram messages |
-| Oracle VM | `proactive` sidecar | T3 sentinel, calendar sync/alerts, aurora, watches |
-| Oracle VM | `tunnel` sidecar | SSH forwards `127.0.0.1:3773` (T3 MCP) |
+| Oracle VM | `telegram-assistant` pod | `proactive` worker only: T3 sentinel/outbox, calendar sync/alerts, aurora, watches, GCP credits; no Telegram listener or agent |
 | Oracle VM | backup CronJob | Nightly state backup |
 | T3 VM | T3 Code | Projects, threads, coding agents, PRs, browser scrapers |
 | T3 VM | `assistant-t3-query` | Forced-command SSH helper for the sentinel |
@@ -182,39 +178,20 @@ when `ASSISTANT_DEPLOY=true`.
 Set `ASSISTANT_DEPLOY=true` only after the keys and secrets above are in place.
 The deploy rolls back to `codex-telegram` if the new service is unhealthy.
 
-## Telegram reactions
+## Outbound-only Telegram relay
 
-ZeroClaw 0.9.0 adds one of its fixed acknowledgement emoji (⚡️ 👌 👀 🔥 👍) to
-an incoming Telegram message, then clears it when the turn finishes. The pinned
-config schema exposes only `ack_reactions` (on/off); there is no retention or
-emoji setting. To keep the reaction, the rendered config sets
-`ack_reactions = false`, and `telegram-assistant-reactions.service` tails
-ZeroClaw's structured runtime trace and calls the Bot API `setMessageReaction`
-with the same emoji pool. Nothing clears it after the reply, so the reaction
-stays on the user's message.
+The active k3s deployment runs only the `proactive` container. The rendered
+Telegram channel keeps `enabled = false`, so ZeroClaw never starts a Telegram
+listener, never polls `getUpdates`, and never replies to inbound messages.
+There is no interactive agent, stream proxy, or reaction watcher in the pod.
 
-The watcher reads the trace from
-`/var/lib/telegram-assistant/data/state/runtime-trace.jsonl` and the bot token
-from the existing `/etc/telegram-assistant/secrets.env`. Override the trace path
-with `ASSISTANT_RUNTIME_TRACE` in the service environment if the ZeroClaw data
-directory changes. No new secret or user-facing setting is required.
+Outbound alerts are still sent by `assistant-notify` through
+`zeroclaw channel send` (using the configured `telegram.home` block and the
+official Bot API). `proactive` runs the deterministic T3 outbox sentinel,
+calendar sync/alerts, aurora checks, watches, and the GCP credit watch.
 
-## Streaming replies
-
-ZeroClaw's `stream_mode = "partial"` sends the first draft immediately and
-edits it as model text arrives. The rendered config routes Telegram Bot API
-calls through `telegram-assistant-stream.service`
-(`assistant/scripts/telegram_stream_proxy.py`) so a long reply cannot flood
-Telegram with edits. The filter allows one interim edit per chat every 1.5
-seconds, caps interim edits at 20 per message, and stops interim edits after a
-429. Final edits always pass unchanged, including ZeroClaw's HTML parse mode,
-so the last visible text is the complete reply; error paths replace the draft
-with ZeroClaw's error message instead of leaving it truncated.
-
-Settings live in `/etc/telegram-assistant/telegram-stream.json`, seeded from
-`config/telegram-stream.example.json` on first install and preserved on later
-upgrades. Set `"enabled": false` there and restart the stream service to
-forward every edit without pacing. The proxy binds to `127.0.0.1:8082` only.
+The legacy `telegram_stream_proxy.py` and `telegram_reactions.py` scripts remain
+for reference but are not part of the active relay deployment.
 
 ## Models
 
@@ -282,13 +259,10 @@ Rules:
 ## Troubleshooting
 
 ```bash
-systemctl status telegram-assistant telegram-assistant-reactions \
-  telegram-assistant-tunnel telegram-assistant-proactive
-journalctl -u telegram-assistant -n 100 --no-pager
+kubectl -n telegram-assistant logs deploy/telegram-assistant -c proactive --tail=100
+kubectl -n telegram-assistant get pods
 /opt/telegram-assistant/venv/bin/python \
-  /opt/telegram-assistant/scripts/healthcheck.py
-/usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant channel doctor
-/usr/local/bin/zeroclaw --config-dir /var/lib/telegram-assistant doctor
+  /opt/telegram-assistant/scripts/proactive.py --once --dry-run
 ```
 
 Common failures:
@@ -315,7 +289,8 @@ Common failures:
 
 ## Security
 
-- No public inbound ports. Telegram long polling; gateway on `127.0.0.1:7788`.
+- No public inbound ports. Outbound-only Telegram relay; no Telegram polling or
+  inbound agent listener.
 - T3 tunnel key: forwarding only, `permitopen` to two destinations.
 - T3 query key: forced command only.
 - MCP token: orchestration scopes, 90-day expiry.

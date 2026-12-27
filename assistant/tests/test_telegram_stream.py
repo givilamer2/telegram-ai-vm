@@ -167,17 +167,15 @@ class ProxyHelperTests(unittest.TestCase):
 
 
 class ConfigTemplateTests(unittest.TestCase):
-    def test_template_routes_telegram_through_stream_filter(self):
+    def test_template_disables_inbound_telegram_listener(self):
         template = (
             Path(__file__).resolve().parents[1]
             / "config"
             / "config.toml.template"
         ).read_text(encoding="utf-8")
-        self.assertIn("stream_mode = \"partial\"", template)
-        self.assertIn(
-            'api_base_url = "http://127.0.0.1:8082"',
-            template,
-        )
+        self.assertIn("[channels.telegram.home]\nenabled = false", template)
+        self.assertNotIn("stream_mode = \"partial\"", template)
+        self.assertNotIn("127.0.0.1:8082", template)
 
 
 if __name__ == "__main__":
