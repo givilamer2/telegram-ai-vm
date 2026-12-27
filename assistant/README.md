@@ -12,7 +12,7 @@ and GCP deploy jobs remain disabled in this repository.
 | Oracle VM | `telegram-assistant` pod (`proactive`) | T3 sentinel/outbox, calendar sync/alerts, aurora, watches, GCP credit alerts; no Telegram listener or agent |
 | Oracle VM | `telegram-assistant` pod (`gcp-credits` sidecar) | Headless Chromium + signed-in Cloud Console session for the primary account; serves `GET /credits` on pod loopback `127.0.0.1:9320` |
 | Oracle VM | `telegram-assistant` pod (`gcp-credits-secondary` sidecar) | Headless Chromium + signed-in Cloud Console session for the second account; serves `GET /credits` on pod loopback `127.0.0.1:9322` |
-| Oracle VM | `telegram-assistant` pod (`web`) | Read-only status dashboard on port `8080` (`/healthz`, `/api/status`); no secrets mounted |
+| Oracle VM | `telegram-assistant` pod (`web`) | Public dark status dashboard + admin-only schedule controls on port `8080` (`/`, `/healthz`, `/api/status`, `/manage`); no secrets mounted |
 | Oracle VM | backup CronJob | Nightly state backup |
 | T3 VM | T3 Code | Projects, threads, coding agents, PRs, browser scrapers |
 | T3 VM | `assistant-t3-query` | Forced-command SSH helper for T3 thread/outbox state only |
@@ -255,14 +255,19 @@ restore it.
 
 ## Status dashboard
 
-`web.py` serves a read-only dashboard from the pod's `web` container on port
-`8080` (`GET /`, `GET /api/status`, `GET /healthz`). It shows the proactive
-schedule and last result of each job (`state/job-status.json`, written by
+`web.py` serves a dark dashboard from the pod's `web` container on port `8080`
+(`GET /`, `GET /api/status`, `GET /healthz`). It shows the proactive schedule
+and last result of each job (`state/job-status.json`, written by
 `proactive.py`), GCP credit balance and history, upcoming calendar events,
 configured watches, aurora conditions, the last T3 thread snapshot, and the
 latest backup. It never mounts the secrets file and only exposes safe summary
-fields for watchers and calendar feeds. `oracle-vm` exposes it through Caddy
-behind Google SSO.
+fields for watchers and calendar feeds. The public site is read-only; each
+check can be paused/resumed from the admin-only `/manage` page (uses
+`GET/POST /api/schedules` and stores flags in `state/schedule.json`).
+`oracle-vm` exposes the public page directly and puts `/manage` and
+`/api/schedules` behind Portal Google SSO (`Remote-Email` required). The
+`proactive` daemon and `--once` skip disabled jobs; an explicit `--job NAME`
+remains available for a manual run.
 
 ## Container images
 

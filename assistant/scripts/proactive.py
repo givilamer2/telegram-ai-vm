@@ -22,6 +22,7 @@ import aurora_check  # noqa: E402
 import calendar_alerts  # noqa: E402
 import calendar_sync  # noqa: E402
 import gcp_credits  # noqa: E402
+import schedule_store  # noqa: E402
 import t3_sentinel  # noqa: E402
 import watch_run  # noqa: E402
 from assistant_common import STATE_DIR, atomic_write_json, log, utc_now  # noqa: E402
@@ -121,6 +122,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.once:
         results = {}
         for name, _ in JOBS:
+            if not schedule_store.job_enabled(name):
+                results[name] = {"skipped": "disabled"}
+                continue
             started = time.monotonic()
             try:
                 result = run_job(name, dry_run=args.dry_run)
@@ -145,10 +149,20 @@ def main(argv: list[str] | None = None) -> int:
 
     intervals = dict(JOBS)
     next_run = {name: 0.0 for name, _ in JOBS}
+    logged_disabled: set[str] = set()
     log("proactive daemon starting")
     while True:
         now = time.monotonic()
         for name, _ in JOBS:
+            if not schedule_store.job_enabled(name):
+                if name not in logged_disabled:
+                    log(f"schedule disabled: {name}")
+                    logged_disabled.add(name)
+                next_run[name] = 0.0
+                continue
+            if name in logged_disabled:
+                log(f"schedule enabled: {name}")
+                logged_disabled.discard(name)
             if now < next_run[name]:
                 continue
             started = time.monotonic()

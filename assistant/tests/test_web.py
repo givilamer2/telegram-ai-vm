@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -338,6 +340,58 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("color-scheme: dark", css)
         self.assertIn("--bg: #0e1410", css)
         self.assertIn("--accent: #64d7b0", css)
+
+    def test_schedule_controls_are_admin_only_and_update_dashboard(self):
+        import http.server
+        import threading
+
+        class Handler(web.DashboardHandler):
+            state_dir = self.state
+            calendars_file = self.calendars
+            backups_dir = self.backups
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(base + "/manage")
+        self.assertEqual(ctx.exception.code, 403)
+
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(Request(base + "/api/schedules", data=b'{"job":"aurora","enabled":false}', headers={"Content-Type": "application/json"}, method="POST"))
+        self.assertEqual(ctx.exception.code, 403)
+
+        admin_headers = {"Remote-Email": "givilamer2@gmail.com"}
+        request = Request(
+            base + "/api/schedules",
+            data=b'{"job":"aurora","enabled":false}',
+            headers={**admin_headers, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request) as response:
+            result = json.loads(response.read().decode())
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["schedule"]["jobs"]["aurora"]["enabled"])
+
+        with urlopen(base + "/api/status") as response:
+            status = json.loads(response.read().decode())
+        jobs = {job["id"]: job for job in status["jobs"]}
+        self.assertFalse(jobs["aurora"]["enabled"])
+
+        with urlopen(base + "/") as response:
+            public_html = response.read().decode()
+        self.assertIn("Disabled", public_html)
+        self.assertIn('href="/manage"', public_html)
+
+        with urlopen(Request(base + "/manage", headers=admin_headers)) as response:
+            manage_html = response.read().decode()
+        self.assertIn("Schedule controls", manage_html)
+        self.assertIn("Enable", manage_html)
+        self.assertIn('action="/api/schedules"', manage_html)
 
     def test_missing_state_renders_cleanly(self):
         empty = self.root / "empty"

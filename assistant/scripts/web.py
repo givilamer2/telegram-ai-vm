@@ -11,13 +11,14 @@ import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from assistant_common import STATE_DIR, TIMEZONE, parse_datetime, utc_now  # noqa: E402
 from gcp_credits import credit_label, format_money, short_date  # noqa: E402
+import schedule_store  # noqa: E402
 
 DEFAULT_BACKUPS_DIR = Path(
     os.environ.get("BACKUP_DIR", "/var/backups/telegram-assistant")
@@ -558,6 +559,7 @@ def collect_status(
         "watches": None,
         "gcp_credits": gcp.get("checked_at"),
     }
+    schedule = schedule_store.load_schedule(state_path)
     jobs = []
     for meta in JOBS:
         entry = jobs_raw.get(meta["id"])
@@ -570,12 +572,15 @@ def collect_status(
         )
         if entry.get("ok") is False:
             ok = False
+        schedule_entry = schedule.get("jobs", {}).get(meta["id"], {})
+        enabled = schedule_entry.get("enabled", True) is not False
         jobs.append(
             {
                 "id": meta["id"],
                 "title": meta["title"],
                 "description": meta["description"],
                 "interval_seconds": meta["interval_seconds"],
+                "enabled": enabled,
                 "last_run": entry.get("last_run") or fallbacks.get(meta["id"]),
                 "duration_ms": entry.get("duration_ms"),
                 "ok": ok if (entry or fallbacks.get(meta["id"])) else None,
@@ -765,13 +770,17 @@ def render_dashboard(status: dict) -> str:
         else:
             last = _time_element(job["last_run"], now)
         result_class = " error" if job["ok"] is False else ""
+        enabled = job.get("enabled", True) is not False
+        disabled_badge = "" if enabled else '<span class="job-state">Disabled</span>'
+        row_class = "job" if enabled else "job is-disabled"
         job_rows.append(
-            f'''<li class="job">
-  <div class="job-head"><span class="job-name">{_e(job["title"])}</span><span class="job-interval">{_e(_interval_label(job["interval_seconds"]))}</span></div>
+            f'''<li class="{row_class}">
+  <div class="job-head"><span class="job-name">{_e(job["title"])}{disabled_badge}</span><span class="job-interval">{_e(_interval_label(job["interval_seconds"]))}</span></div>
   <p class="job-result{result_class}">{_e(job["summary"])}</p>
   <p class="job-time">{last}</p>
 </li>'''
         )
+    enabled_jobs = sum(1 for job in jobs if job.get("enabled", True) is not False)
 
     gcp_total = gcp.get("total_remaining")
     gcp_currency = gcp.get("currency") or ""
@@ -1063,7 +1072,7 @@ def render_dashboard(status: dict) -> str:
 <div class="layout">
   <aside class="rail">
     <section class="section">
-      <div class="section-head"><h2>Schedule</h2><span class="section-note">Repeats automatically</span></div>
+      <div class="section-head"><h2>Schedule</h2><span class="section-note">{enabled_jobs}/{len(jobs)} enabled · <a href="/manage">Manage</a></span></div>
       <ul class="jobs">
         {"".join(job_rows)}
       </ul>
@@ -1106,7 +1115,69 @@ def render_dashboard(status: dict) -> str:
 </div>
 <footer class="footer">
   <span>Times are Europe/Oslo unless noted.</span>
-  <span>No actions run from this page.</span>
+  <span>Public read-only view. <a href="/manage">Manage schedules</a> requires admin sign-in.</span>
+</footer>
+</div>
+</body>
+</html>'''
+
+
+def render_manage_dashboard(status: dict, user_email: str = "") -> str:
+    now = parse_datetime(status.get("generated_at")) or utc_now()
+    now_local = now.astimezone(TIMEZONE)
+    rows = []
+    for job in status.get("jobs", []):
+        enabled = job.get("enabled", True) is not False
+        if job["summary"].startswith("Not run yet"):
+            last = '<span class="muted">Not run yet</span>'
+        else:
+            last = _time_element(job["last_run"], now)
+        state_label = "Enabled" if enabled else "Disabled"
+        next_value = "false" if enabled else "true"
+        button_label = "Disable" if enabled else "Enable"
+        button_class = "button button-secondary" if enabled else "button"
+        rows.append(
+            f'''<li class="schedule-item">
+  <div class="schedule-info">
+    <div class="job-head"><span class="job-name">{_e(job["title"])}</span><span class="job-interval">{_e(_interval_label(job["interval_seconds"]))} · {state_label}</span></div>
+    <p class="job-result">{_e(job.get("description") or "")}</p>
+    <p class="job-time">Last run: {last}</p>
+  </div>
+  <form class="schedule-form" method="post" action="/api/schedules">
+    <input type="hidden" name="job" value="{_e(job["id"])}" />
+    <input type="hidden" name="enabled" value="{next_value}" />
+    <button type="submit" class="{button_class}">{button_label}</button>
+  </form>
+</li>'''
+        )
+    email_note = f"Signed in as {_e(user_email)}." if user_email else ""
+    return f'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Schedule controls · Telegram assistant</title>
+<link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+<div class="wrap">
+<header class="top">
+  <div>
+    <h1>Schedule controls</h1>
+    <p class="lede">Pause or resume each automatic check. Disabled checks keep their last result.</p>
+  </div>
+  <div class="meta">
+    <span class="updated">Updated {_e(now_local.strftime("%d %b, %H:%M"))} Oslo</span>
+    <a class="button button-secondary" href="/">Back to dashboard</a>
+  </div>
+</header>
+<section class="section manage-section">
+  <div class="section-head"><h2>Checks</h2><span class="section-note">{email_note}</span></div>
+  <ul class="schedule-list">{"".join(rows)}</ul>
+</section>
+<footer class="footer">
+  <span>Times are Europe/Oslo unless noted.</span>
+  <span>Changes apply on the next scheduler tick.</span>
 </footer>
 </div>
 </body>
@@ -1133,6 +1204,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _admin_email(self) -> str:
+        return (self.headers.get("Remote-Email") or "").strip().lower()
+
+    def _send_json(self, status: int, payload) -> None:
+        body = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        self._send(status, "application/json; charset=utf-8", body)
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path == "/healthz":
@@ -1144,8 +1222,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 calendars_file=self.calendars_file,
                 backups_dir=self.backups_dir,
             )
-            body = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode()
-            self._send(200, "application/json; charset=utf-8", body)
+            self._send_json(200, payload)
+            return
+        if path in ("/manage", "/manage/"):
+            email = self._admin_email()
+            if not email:
+                self._send(
+                    403,
+                    "text/html; charset=utf-8",
+                    b"<!doctype html><meta charset=utf-8><title>Admin sign-in required</title>"
+                    b"<p>Admin sign-in required. <a href=\"https://jiaqiz.duckdns.org/login\">Sign in</a></p>\n",
+                )
+                return
+            payload = collect_status(
+                state_dir=self.state_dir,
+                calendars_file=self.calendars_file,
+                backups_dir=self.backups_dir,
+            )
+            body = render_manage_dashboard(payload, email).encode("utf-8")
+            self._send(200, "text/html; charset=utf-8", body)
+            return
+        if path == "/api/schedules":
+            if not self._admin_email():
+                self._send_json(403, {"error": "Admin sign-in required"})
+                return
+            self._send_json(200, schedule_store.load_schedule(self.state_dir))
             return
         if path == "/":
             payload = collect_status(
@@ -1165,6 +1266,79 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send(200, "text/css; charset=utf-8", body)
             return
         self._send(404, "text/plain; charset=utf-8", b"Not found\n")
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if path != "/api/schedules":
+            self._send_json(404, {"error": "Not found"})
+            return
+        email = self._admin_email()
+        if not email:
+            self._send_json(403, {"error": "Admin sign-in required"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 8192:
+            self._send_json(400, {"error": "Invalid request body"})
+            return
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        content_type = (self.headers.get("Content-Type") or "").lower()
+        wants_json = (
+            "application/json" in content_type
+            or "application/json" in (self.headers.get("Accept") or "").lower()
+        )
+        try:
+            if "application/json" in content_type:
+                data = json.loads(raw)
+            else:
+                parsed = parse_qs(raw, keep_blank_values=True)
+                data = {key: values[-1] for key, values in parsed.items() if values}
+            if not isinstance(data, dict):
+                raise ValueError("body must be an object")
+        except (json.JSONDecodeError, ValueError) as error:
+            self._send_json(400, {"error": f"Invalid payload: {error}"})
+            return
+        job_id = str(data.get("job") or "").strip()
+        allowed_jobs = {meta["id"] for meta in JOBS}
+        if job_id not in allowed_jobs:
+            self._send_json(400, {"error": "Unknown job"})
+            return
+        try:
+            if "enabled" in data:
+                value = data.get("enabled")
+                if isinstance(value, bool):
+                    enabled = value
+                else:
+                    text = str(value).strip().lower()
+                    if text in ("1", "true", "yes", "on"):
+                        enabled = True
+                    elif text in ("0", "false", "no", "off"):
+                        enabled = False
+                    else:
+                        raise ValueError("enabled must be true or false")
+            elif str(data.get("action") or "") == "toggle":
+                enabled = not schedule_store.job_enabled(job_id, self.state_dir)
+            else:
+                raise ValueError("missing enabled")
+        except ValueError as error:
+            self._send_json(400, {"error": str(error)})
+            return
+        schedule = schedule_store.set_job_enabled(
+            job_id,
+            enabled,
+            updated_by=email,
+            state_dir=self.state_dir,
+        )
+        if wants_json:
+            self._send_json(200, {"ok": True, "schedule": schedule})
+            return
+        self.send_response(303)
+        self.send_header("Location", "/manage")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
