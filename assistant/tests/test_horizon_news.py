@@ -170,15 +170,75 @@ class HorizonNewsTests(unittest.TestCase):
             "# Horizon Daily - 2026-12-26\n\n### [Older story](https://example.com/old) ⭐️ 7.0/10\n",
         )
         page = web.render_horizon_news(self.summary_dir)
-        self.assertIn("Horizon Daily", page)
+        self.assertIn("Horizon Summary: 2026-12-27 (EN) | Horizon Daily", page)
+        self.assertIn("AI-curated daily digest of tech and research news", page)
         self.assertIn("OpenAI", page)
         self.assertIn("https://example.com/first", page)
-        self.assertIn('/news/2026-12-26', page)
+        self.assertIn('id="item-tech-news-1"', page)
+        self.assertIn("<ol>", page)
+        self.assertIn("<li>", page)
+        self.assertIn('class="page-header"', page)
+        self.assertIn('class="main-content"', page)
+        self.assertIn('href="/news/assets/style.css"', page)
+        self.assertIn('href="/news/assets/horizon.css"', page)
+        self.assertIn('src="/news/assets/horizon.js"', page)
+        self.assertIn('href="/news/archive"', page)
         self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertNotIn("/news/2026-12-26", page)
 
         older = web.render_horizon_news(self.summary_dir, "2026-12-26")
+        self.assertIn("Horizon Summary: 2026-12-26 (EN)", older)
         self.assertIn("Older story", older)
         self.assertNotIn("https://example.com/first", older)
+
+        archive = web.render_horizon_archive(self.summary_dir)
+        self.assertIn("/news/2026-12-27", archive)
+        self.assertIn("/news/2026-12-26", archive)
+        self.assertIn("Horizon Daily", archive)
+
+    def test_news_routes_serve_page_archive_and_assets(self):
+        import http.server
+        import threading
+        from urllib.error import HTTPError
+        from urllib.request import urlopen
+
+        self.write_digest()
+        self.write_digest(
+            "2026-12-26",
+            "# Horizon Daily - 2026-12-26\n\n### [Older story](https://example.com/old) ⭐️ 7.0/10\n",
+        )
+
+        class Handler(web.DashboardHandler):
+            state_dir = self.state_dir
+            horizon_summary_dir = self.summary_dir
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        with urlopen(base + "/news") as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("Horizon Summary: 2026-12-27 (EN)", response.read().decode())
+        with urlopen(base + "/news/2026-12-26") as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("Older story", response.read().decode())
+        with urlopen(base + "/news/archive") as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("/news/2026-12-26", response.read().decode())
+        with urlopen(base + "/news/assets/style.css") as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("text/css", response.headers["Content-Type"])
+            self.assertIn(".page-header", response.read().decode())
+        with urlopen(base + "/news/assets/horizon.js") as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("javascript", response.headers["Content-Type"])
+            self.assertIn("processScoreBadges", response.read().decode())
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(base + "/news/2026-12-01")
+        self.assertEqual(ctx.exception.code, 404)
 
 
 if __name__ == "__main__":
