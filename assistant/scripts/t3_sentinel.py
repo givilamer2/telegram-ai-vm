@@ -326,6 +326,21 @@ def run_once(
             if not isinstance(item, dict) or not item.get("name"):
                 continue
             payload = item.get("payload")
+            if isinstance(payload, dict) and payload.get("kind") == "bug_found":
+                status = str(payload.get("status") or "").strip().lower()
+                submission_url = str(payload.get("submission_url") or "").strip()
+                evidence = str(payload.get("evidence") or "")
+                if not (
+                    status == "submitted"
+                    and submission_url.startswith(("http://", "https://"))
+                    and "/submitted/" in evidence
+                ):
+                    log(f"outbox skipped non-submitted bug alert {item['name']}")
+                    try:
+                        query_fn(f"outbox-ack {item['name']}")
+                    except RuntimeError as error:
+                        log(f"outbox ack failed for {item['name']}: {error}")
+                    continue
             if isinstance(payload, dict):
                 text = str(payload.get("text") or payload.get("message") or "").strip()
                 title = str(payload.get("title") or "").strip()

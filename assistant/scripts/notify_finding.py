@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Queue a Telegram "new bug found" notification through the T3 outbox.
+"""Queue a submitted-claim Telegram notification through the T3 outbox.
 
-Installed on the T3 VM as /usr/local/bin/assistant-notify-finding. Bug-bounty
-agents call it after Gemini Neon review confirms a finding and an estimated
-USD bounty; it tracks estimates in a cumulative ledger and writes one atomic
-JSON item to ~/.assistant/outbox, which the Telegram sentinel forwards within
-a minute. Stdlib only, no network access, no secrets.
+Installed on the T3 VM as /usr/local/bin/assistant-notify-finding. Owner
+directive 2026-12-27: bug-bounty Telegram alerts are submitted-only; call it
+only after a finding has actually been submitted (evidence under
+<scope>/submitted/ with a submission URL). Non-submitted claimable/non-claimable
+or in-review outcomes are skipped without writing to the outbox. It tracks
+estimates in a cumulative ledger and writes one atomic JSON item to
+~/.assistant/outbox, which the Telegram sentinel forwards within a minute.
+Stdlib only, no network access, no secrets.
 """
 
 from __future__ import annotations
@@ -511,19 +514,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     _scope, state, folder = location
-    allowed_states = (
-        ("claimable", "submitted")
-        if claimable
-        else ("to_review", "non-claimable", "submitted")
-    )
-    if state not in allowed_states:
+    if state != "submitted":
         print(
-            f"assistant-notify-finding: --claimable {'yes' if claimable else 'no'} "
-            f"findings must live under <scope>/{{{','.join(allowed_states)}}}/; "
-            "move the finding folder first",
+            "assistant-notify-finding: skipped (submitted-only policy): Telegram "
+            "alerts are sent only for submitted findings; "
+            f"{evidence} is under {state}/",
             file=sys.stderr,
         )
-        return 2
+        return 0
+    status_key = "submitted"
     bug_id = parse_bug_id(folder)
     if bug_id is None or bug_id <= 0:
         print(

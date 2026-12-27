@@ -66,21 +66,18 @@ sudo bash assistant/t3/install.sh \
 
 That installs the forced-command wrapper, creates the outbox, and adds
 `authorized_keys` entries with `permitopen` / `command=` restrictions. It also
-installs `/usr/local/bin/assistant-notify-finding`, which bug-bounty agents
-call after Gemini Neon review to queue a concise Telegram alert (severity,
-target, one-line title, GitHub report link, plus either estimated/cumulative
-bounty or the non-claimable reason) when they verify a new finding; it only
-accepts `--repo bug-bounty`. Claimable alerts need `--claimable yes
---bounty-estimate >0` with evidence under `<scope>/claimable/` or
-`<scope>/submitted/`; non-claimable/in-review alerts need `--claimable no
---reason ...` with evidence under `<scope>/to_review/`, `<scope>/non-claimable/`
-or `<scope>/submitted/` (to-review evidence renders `🔎 In review` instead of
-`❌ Non-claimable`). Finding folders must start with a unique positive integer
+installs `/usr/local/bin/assistant-notify-finding`. Owner directive
+2026-12-27: Telegram alerts are **submitted-only**. The helper is called only
+after a finding has actually been submitted and is under `<scope>/submitted/`;
+non-submitted claimable, non-claimable, candidate, and in-review evidence paths
+are skipped with no outbox item. It queues a concise alert (severity, target,
+one-line title, GitHub report link, estimated/cumulative bounty) and only
+accepts `--repo bug-bounty`. Submitted alerts require/auto-detect a submission
+URL (`--submission-url` or `submission.md`/JSON) and show the Submission link
+plus the Report link. Finding folders must start with a unique positive integer
 bug ID (`0007-...`); the helper rejects unnumbered folders and duplicate IDs,
 stores the integer `bug_id`, and renders `🐛 **Bug #N**` at the top of every
-alert. Submitted alerts require/auto-detect a submission URL
-(`--submission-url` or `submission.md`/JSON) and show the Submission link plus
-the Report link. It tracks
+alert. It tracks
 claimable estimates in `~/.assistant/finding-bounties.json` (stable across
 folder moves), writes one atomic JSON item to `~/.assistant/outbox/`, and the
 sentinel forwards it within a minute. Auto-generated links require the report
