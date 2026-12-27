@@ -1,0 +1,243 @@
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import proactive  # noqa: E402
+import web  # noqa: E402
+
+
+def write_json(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+class WebDashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.backups = self.root / "backups"
+        self.backups.mkdir()
+        self.calendars = self.root / "calendars.json"
+        self.now = datetime(2026, 12, 27, 20, 15, tzinfo=timezone.utc)
+        write_json(
+            self.state / "job-status.json",
+            {
+                "updated_at": self.now.isoformat(),
+                "jobs": {
+                    "sentinel": {
+                        "last_run": self.now.isoformat(),
+                        "ok": True,
+                        "duration_ms": 42,
+                        "result": {"seen": 0, "notified": 0, "errors": 0},
+                    },
+                    "gcp_credits": {
+                        "last_run": self.now.isoformat(),
+                        "ok": True,
+                        "duration_ms": 900,
+                        "result": {
+                            "alert": False,
+                            "total_remaining": 172.769646,
+                            "reason": "172.77 at or above 50",
+                        },
+                    },
+                },
+            },
+        )
+        write_json(
+            self.state / "gcp-credits.json",
+            {
+                "checked_at": self.now.isoformat(),
+                "total_remaining": 172.769646,
+                "currency": "SGD",
+                "threshold": 50.0,
+                "cooldown_minutes": 720,
+                "reason": "172.77 at or above 50",
+                "errors": [],
+                "credits": [
+                    {
+                        "display_name": "GCP Free Credit",
+                        "remaining": 163.802094,
+                        "value": 384.83,
+                        "currency": "SGD",
+                        "end_time": "2027-02-03T11:54:24Z",
+                        "active": True,
+                        "percent_remaining": 42.6,
+                    }
+                ],
+                "last_report_date": "2026-12-27",
+                "last_report_drain": 8.5723,
+            },
+        )
+        write_json(
+            self.state / "gcp-credits-history.json",
+            [
+                {"at": "2026-12-26T20:00:00+00:00", "total": 180.0, "currency": "SGD"},
+                {"at": "2026-12-27T20:00:00+00:00", "total": 172.769646, "currency": "SGD"},
+            ],
+        )
+        write_json(
+            self.state / "calendar.json",
+            {
+                "generated_at": self.now.isoformat(),
+                "events": [
+                    {
+                        "uid": "e1",
+                        "summary": "Dentist <script>",
+                        "location": "Trondheim",
+                        "calendar": "Personal",
+                        "start": "2026-12-28T09:00:00+01:00",
+                        "end": "2026-12-28T10:00:00+01:00",
+                        "all_day": False,
+                    },
+                    {
+                        "uid": "old",
+                        "summary": "Past event",
+                        "start": "2026-12-26T09:00:00+01:00",
+                        "end": "2026-12-26T10:00:00+01:00",
+                        "all_day": False,
+                    },
+                ],
+                "errors": [],
+            },
+        )
+        write_json(
+            self.state / "watches.json",
+            [
+                {
+                    "id": "example-feed",
+                    "enabled": True,
+                    "source": {
+                        "type": "rss",
+                        "url": "https://example.com/feed.xml?secret=1",
+                    },
+                    "condition": {"operator": "contains", "value": "ticket"},
+                    "cooldown_minutes": 360,
+                }
+            ],
+        )
+        write_json(
+            self.state / "aurora.json",
+            {
+                "checked_at": self.now.isoformat(),
+                "kp": 1.0,
+                "kp_forecast": 3.7,
+                "cloud": 100.0,
+                "dark": True,
+                "alert": False,
+                "reason": "Kp 1.0 below 4",
+                "errors": [],
+            },
+        )
+        write_json(
+            self.state / "t3.json",
+            {
+                "updated_at": "2026-12-25T22:07:30Z",
+                "stats": {"seen": 1, "notified": 0, "errors": 0},
+                "threads": [
+                    {
+                        "threadId": "t1",
+                        "title": "Fix bot",
+                        "status": "completed",
+                        "updatedAt": "2026-12-25T22:07:30Z",
+                        "link": "https://app.t3.codes/threads/x/t1",
+                    }
+                ],
+            },
+        )
+        write_json(
+            self.calendars,
+            [{"name": "Personal", "url": "https://calendar.example/secret.ics"}],
+        )
+        backup = self.backups / "assistant-20261227T031502Z.tar.gz"
+        backup.write_bytes(b"x" * 1024)
+
+    def status(self):
+        return web.collect_status(
+            state_dir=self.state,
+            calendars_file=self.calendars,
+            backups_dir=self.backups,
+            now=self.now,
+        )
+
+    def test_collects_dashboard_state(self):
+        payload = self.status()
+        self.assertEqual(payload["gcp_credits"]["total_remaining"], 172.769646)
+        self.assertEqual(payload["gcp_credits"]["currency"], "SGD")
+        self.assertEqual(payload["gcp_credits"]["report_hour"], 9)
+        self.assertEqual(len(payload["calendar"]["events"]), 1)
+        self.assertEqual(payload["calendar"]["events"][0]["summary"], "Dentist <script>")
+        self.assertEqual(payload["calendar"]["configured"], ["Personal"])
+        self.assertEqual(payload["watches"]["specs"][0]["url"], "example.com/feed.xml")
+        self.assertEqual(payload["aurora"]["kp"], 1.0)
+        self.assertEqual(payload["t3"]["thread_count"], 1)
+        self.assertFalse(payload["t3"]["thread_notifications"])
+        self.assertEqual(payload["backup"]["count"], 1)
+        jobs = {job["id"]: job for job in payload["jobs"]}
+        self.assertEqual(jobs["sentinel"]["summary"], "Outbox checked · No errors")
+        self.assertEqual(jobs["gcp_credits"]["summary"], "$172.77 SGD remaining")
+        self.assertAlmostEqual(jobs["gcp_credits"]["ok"], True)
+
+    def test_job_intervals_match_proactive_scheduler(self):
+        scheduled = dict(proactive.JOBS)
+        self.assertEqual(
+            {job["id"]: job["interval_seconds"] for job in web.JOBS},
+            scheduled,
+        )
+
+    def test_renders_escaped_dashboard_html(self):
+        page = web.render_dashboard(self.status())
+        self.assertIn("Telegram assistant", page)
+        self.assertIn("$172.77", page)
+        self.assertIn("SGD", page)
+        self.assertIn("Dentist &lt;script&gt;", page)
+        self.assertNotIn("Dentist <script>", page)
+        self.assertNotIn("secret.ics", page)
+        self.assertNotIn("secret=1", page)
+        self.assertIn("Open in T3", page)
+        self.assertIn("example-feed", page)
+
+    def test_missing_state_renders_cleanly(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        payload = web.collect_status(
+            state_dir=empty,
+            calendars_file=self.root / "missing-calendars.json",
+            backups_dir=self.root / "missing-backups",
+            now=self.now,
+        )
+        page = web.render_dashboard(payload)
+        self.assertIn("Unavailable", page)
+        self.assertIn("No upcoming events", page)
+        self.assertIn("No watches configured", page)
+        self.assertIn("No T3 thread snapshot", page)
+        self.assertIn("Not run yet", page)
+
+    def test_gcp_failure_is_visible(self):
+        write_json(
+            self.state / "gcp-credits.json",
+            {
+                "checked_at": self.now.isoformat(),
+                "total_remaining": None,
+                "currency": "SGD",
+                "reason": "credit check failed",
+                "errors": ["Google session is not signed in"],
+            },
+        )
+        payload = self.status()
+        jobs = {job["id"]: job for job in payload["jobs"]}
+        self.assertFalse(jobs["gcp_credits"]["ok"])
+        self.assertIn("Credit check failed", jobs["gcp_credits"]["summary"])
+        page = web.render_dashboard(payload)
+        self.assertIn("Google session is not signed in", page)
+
+
+if __name__ == "__main__":
+    unittest.main()

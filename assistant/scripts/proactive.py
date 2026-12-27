@@ -24,7 +24,9 @@ import calendar_sync  # noqa: E402
 import gcp_credits  # noqa: E402
 import t3_sentinel  # noqa: E402
 import watch_run  # noqa: E402
-from assistant_common import STATE_DIR, atomic_write_json, log  # noqa: E402
+from assistant_common import STATE_DIR, atomic_write_json, log, utc_now  # noqa: E402
+
+JOB_STATUS_FILE = "job-status.json"
 
 JOBS = [
     ("sentinel", 60),
@@ -68,6 +70,43 @@ def run_job(name: str, *, dry_run: bool = False) -> dict:
     raise ValueError(f"unknown job: {name}")
 
 
+def load_job_status() -> dict:
+    try:
+        data = json.loads((STATE_DIR / JOB_STATUS_FILE).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    jobs = data.get("jobs") if isinstance(data, dict) else {}
+    return jobs if isinstance(jobs, dict) else {}
+
+
+def record_job_status(
+    name: str,
+    *,
+    duration_ms: float,
+    result=None,
+    error: Exception | None = None,
+) -> None:
+    jobs = load_job_status()
+    stamp = utc_now().isoformat()
+    entry: dict = {
+        "last_run": stamp,
+        "ok": error is None,
+        "duration_ms": int(round(duration_ms)),
+    }
+    if result is not None:
+        entry["result"] = result
+    if error is not None:
+        entry["error"] = str(error)[:500]
+    jobs[name] = entry
+    try:
+        atomic_write_json(
+            STATE_DIR / JOB_STATUS_FILE,
+            {"updated_at": stamp, "jobs": jobs},
+        )
+    except OSError as exc:
+        log(f"cannot write job status for {name}: {exc}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
@@ -82,9 +121,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.once:
         results = {}
         for name, _ in JOBS:
+            started = time.monotonic()
             try:
-                results[name] = run_job(name, dry_run=args.dry_run)
+                result = run_job(name, dry_run=args.dry_run)
+                if not args.dry_run:
+                    record_job_status(
+                        name,
+                        duration_ms=(time.monotonic() - started) * 1000,
+                        result=result,
+                    )
+                results[name] = result
             except Exception as error:
+                if not args.dry_run:
+                    record_job_status(
+                        name,
+                        duration_ms=(time.monotonic() - started) * 1000,
+                        error=error,
+                    )
                 log(f"job {name} failed: {error}")
                 results[name] = {"error": str(error)}
         print(json.dumps(results, sort_keys=True))
@@ -98,11 +151,22 @@ def main(argv: list[str] | None = None) -> int:
         for name, _ in JOBS:
             if now < next_run[name]:
                 continue
+            started = time.monotonic()
             try:
                 result = run_job(name)
+                record_job_status(
+                    name,
+                    duration_ms=(time.monotonic() - started) * 1000,
+                    result=result,
+                )
                 if result:
                     log(f"{name}: {json.dumps(result, sort_keys=True)}")
-            except Exception:
+            except Exception as error:
+                record_job_status(
+                    name,
+                    duration_ms=(time.monotonic() - started) * 1000,
+                    error=error,
+                )
                 log(f"job {name} failed:\n{traceback.format_exc()}")
             next_run[name] = time.monotonic() + max(30, intervals[name])
         time.sleep(10)

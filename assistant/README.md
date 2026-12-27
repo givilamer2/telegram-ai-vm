@@ -11,6 +11,7 @@ and GCP deploy jobs remain disabled in this repository.
 |---|---|---|
 | Oracle VM | `telegram-assistant` pod (`proactive`) | T3 sentinel/outbox, calendar sync/alerts, aurora, watches, GCP credit alerts; no Telegram listener or agent |
 | Oracle VM | `telegram-assistant` pod (`gcp-credits` sidecar) | Headless Chromium + signed-in Cloud Console session; serves `GET /credits` on pod loopback `127.0.0.1:9320` |
+| Oracle VM | `telegram-assistant` pod (`web`) | Read-only status dashboard on port `8080` (`/healthz`, `/api/status`); no secrets mounted |
 | Oracle VM | backup CronJob | Nightly state backup |
 | T3 VM | T3 Code | Projects, threads, coding agents, PRs, browser scrapers |
 | T3 VM | `assistant-t3-query` | Forced-command SSH helper for T3 thread/outbox state only |
@@ -178,10 +179,10 @@ The deploy rolls back to `codex-telegram` if the new service is unhealthy.
 ## Outbound-only Telegram relay
 
 The active k3s deployment runs the `proactive` container plus the dedicated
-`gcp-credits` sidecar in the same pod. The rendered Telegram channel keeps
-`enabled = false`, so ZeroClaw never starts a Telegram listener, never polls
-`getUpdates`, and never replies to inbound messages. There is no interactive
-agent, stream proxy, or reaction watcher in the pod.
+`gcp-credits` and `web` sidecars in the same pod. The rendered Telegram channel
+keeps `enabled = false`, so ZeroClaw never starts a Telegram listener, never
+polls `getUpdates`, and never replies to inbound messages. There is no
+interactive agent, stream proxy, or reaction watcher in the pod.
 
 Outbound alerts are still sent by `assistant-notify` through
 `zeroclaw channel send` (using the configured `telegram.home` block and the
@@ -237,6 +238,17 @@ If the Google session expires, the check fails and logs in the `proactive`
 container without sending a false warning. Sign the persistent Chrome profile
 (`/var/lib/gcp-credits/profile` on Oracle) back into Google Cloud to restore
 it.
+
+## Status dashboard
+
+`web.py` serves a read-only dashboard from the pod's `web` container on port
+`8080` (`GET /`, `GET /api/status`, `GET /healthz`). It shows the proactive
+schedule and last result of each job (`state/job-status.json`, written by
+`proactive.py`), GCP credit balance and history, upcoming calendar events,
+configured watches, aurora conditions, the last T3 thread snapshot, and the
+latest backup. It never mounts the secrets file and only exposes safe summary
+fields for watchers and calendar feeds. `oracle-vm` exposes it through Caddy
+behind Google SSO.
 
 ## Container images
 

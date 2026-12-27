@@ -35,6 +35,7 @@ COPY requirements.txt ./
 RUN pip install --disable-pip-version-check --no-cache-dir -q -r requirements.txt
 
 COPY scripts ./scripts
+COPY web ./web
 COPY skills ./skills
 COPY identity ./identity
 COPY config ./config
