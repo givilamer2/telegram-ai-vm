@@ -10,7 +10,8 @@ and GCP deploy jobs remain disabled in this repository.
 | Host | Process | Purpose |
 |---|---|---|
 | Oracle VM | `telegram-assistant` pod (`proactive`) | T3 sentinel/outbox, calendar sync/alerts, aurora, watches, GCP credit alerts; no Telegram listener or agent |
-| Oracle VM | `telegram-assistant` pod (`gcp-credits` sidecar) | Headless Chromium + signed-in Cloud Console session; serves `GET /credits` on pod loopback `127.0.0.1:9320` |
+| Oracle VM | `telegram-assistant` pod (`gcp-credits` sidecar) | Headless Chromium + signed-in Cloud Console session for the primary account; serves `GET /credits` on pod loopback `127.0.0.1:9320` |
+| Oracle VM | `telegram-assistant` pod (`gcp-credits-secondary` sidecar) | Headless Chromium + signed-in Cloud Console session for the second account; serves `GET /credits` on pod loopback `127.0.0.1:9322` |
 | Oracle VM | `telegram-assistant` pod (`web`) | Read-only status dashboard on port `8080` (`/healthz`, `/api/status`); no secrets mounted |
 | Oracle VM | backup CronJob | Nightly state backup |
 | T3 VM | T3 Code | Projects, threads, coding agents, PRs, browser scrapers |
@@ -206,25 +207,33 @@ project default.
 
 ## GCP trial credits watch
 
-`proactive` runs `gcp_credits.py` hourly and calls the local `gcp-credits`
-sidecar on the shared pod loopback (`GCP_CREDITS_URL`, default
-`http://127.0.0.1:9320/credits`). The sidecar runs headless Chromium
-(`chromium-headless-shell`) with a persistent signed-in Cloud Console profile
-mounted at `/var/lib/gcp-credits/profile` on Oracle. On request it opens the
-Cloud Console Billing Credits page in a temporary tab over CDP
-(`127.0.0.1:9319`), captures the page's `creditsQuery` response, closes the
-tab, and returns the normalized active credits. The public Cloud Billing API
-does not expose remaining credit balances, so the signed-in browser session is
-the data source. No T3 host or SSH key is involved in the credit check.
+`proactive` runs `gcp_credits.py` hourly against the `GCP_CREDITS_TARGETS`
+JSON list. The deployment configures two local sidecar endpoints on the shared
+pod loopback: the primary account at `http://127.0.0.1:9320/credits` and the
+second account at `http://127.0.0.1:9322/credits` (legacy single-target
+`GCP_CREDITS_URL` still works as a fallback). Each sidecar runs headless
+Chromium (`chromium-headless-shell`) with its own persistent signed-in Cloud
+Console profile mounted at `/var/lib/gcp-credits/profile` and
+`/var/lib/gcp-credits/profile-second` on Oracle, using CDP ports `9319` and
+`9321` respectively. On request each opens the Cloud Console Billing Credits
+page in a temporary tab, captures the page's `creditsQuery` response, closes
+the tab, and returns the normalized active credits. The public Cloud Billing
+API does not expose remaining credit balances, so the signed-in browser
+sessions are the data source. No T3 host or SSH key is involved in the credit
+check.
 
-The check sums active credits in the billing currency (SGD), records the result
-in `state/gcp-credits.json`, appends each hourly balance to
+The check combines the successful accounts' active credits in the billing
+currency (SGD), records each account plus the combined result in
+`state/gcp-credits.json`, appends each hourly combined balance to
 `state/gcp-credits-history.json` (14 days), and sends one urgent Telegram
-warning when the total drops below **$50**, then at most one reminder every
-**12 hours** while it stays below. It re-arms when the total returns above $50.
-Tune with `GCP_CREDITS_THRESHOLD` and `GCP_CREDITS_COOLDOWN_MINUTES` in the
-proactive service environment. The `assistant-gcp-credits` wrapper inside the
-pod prints the raw JSON.
+warning when the combined total drops below **$50**, then at most one reminder
+every **12 hours** while it stays below. It re-arms when the total returns
+above $50. If one account's session is unavailable, the known balances remain
+visible and logged, history/alerts are held back to avoid a false low-credit
+warning, and the dashboard shows the per-account error until the profile is
+signed in again. Tune with `GCP_CREDITS_THRESHOLD` and
+`GCP_CREDITS_COOLDOWN_MINUTES` in the proactive service environment. The
+`assistant-gcp-credits` wrapper inside the pod prints the primary sidecar JSON.
 
 At the first check at or after **09:00 Europe/Oslo**, once per local day, it
 also sends a daily report with the current balance, each credit's remaining
@@ -234,10 +243,11 @@ history sample nearest 24 hours earlier). The first daily report is sent once
 Tune the hour with `GCP_CREDITS_REPORT_HOUR` and keep more history with
 `GCP_CREDITS_HISTORY_DAYS`.
 
-If the Google session expires, the check fails and logs in the `proactive`
-container without sending a false warning. Sign the persistent Chrome profile
-(`/var/lib/gcp-credits/profile` on Oracle) back into Google Cloud to restore
-it.
+If the Google session expires, that account's check fails and logs in the
+`proactive` container without sending a false warning. Sign the persistent
+Chrome profile (`/var/lib/gcp-credits/profile` or
+`/var/lib/gcp-credits/profile-second` on Oracle) back into Google Cloud to
+restore it.
 
 ## Status dashboard
 
@@ -292,10 +302,11 @@ Common failures:
 - **T3 MCP 401**: regenerate the token and re-render config.
 - **T3 query denied**: the query public key is missing or lacks the forced
   command; rerun `assistant/t3/install.sh`.
-- **GCP credit check failed**: inspect logs from the `gcp-credits` sidecar
-  (`kubectl -n telegram-assistant logs deploy/telegram-assistant -c gcp-credits`)
-  and verify the signed-in Chrome profile at `/var/lib/gcp-credits/profile` on
-  Oracle; if the Google session expired, sign it back into Cloud Console.
+- **GCP credit check failed**: inspect logs from the affected sidecar
+  (`-c gcp-credits` for `/var/lib/gcp-credits/profile`,
+  `-c gcp-credits-secondary` for `/var/lib/gcp-credits/profile-second`) and
+  verify the signed-in Chrome profile on Oracle; if a Google session expired,
+  sign it back into Cloud Console.
 - **Copilot authentication required**: inspect
   `kubectl -n telegram-assistant logs deploy/telegram-assistant -c zeroclaw`
   for the GitHub device verification URL/code, then complete authorization

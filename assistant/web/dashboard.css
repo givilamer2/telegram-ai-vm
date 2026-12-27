@@ -313,6 +313,43 @@ h2 {
   border-top: 1px solid var(--line-soft);
 }
 
+.gcp-accounts {
+  margin-top: 18px;
+}
+
+.gcp-account {
+  border-top: 1px solid var(--line-soft);
+  padding-top: 14px;
+  margin-top: 14px;
+}
+
+.gcp-account:first-child {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
+
+.gcp-account-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.gcp-account-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.gcp-account .balance .amount {
+  font-size: 28px;
+}
+
+.gcp-account .credit-list {
+  margin-top: 10px;
+}
+
 .credit {
   padding: 11px 0 10px;
   border-bottom: 1px solid var(--line-soft);

@@ -204,6 +204,64 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("Open in T3", page)
         self.assertIn("example-feed", page)
 
+    def test_renders_multiple_gcp_accounts_and_partial_error(self):
+        write_json(
+            self.state / "gcp-credits.json",
+            {
+                "checked_at": self.now.isoformat(),
+                "total_remaining": 172.769646,
+                "currency": "SGD",
+                "threshold": 50.0,
+                "cooldown_minutes": 720,
+                "reason": "partial credit check (1 of 2 accounts ok)",
+                "errors": ["Second account: Google session is not signed in"],
+                "credits": [],
+                "accounts": [
+                    {
+                        "id": "primary",
+                        "label": "Primary",
+                        "billing_account": "01B052-8966BC-5C53DA",
+                        "currency": "SGD",
+                        "total_remaining": 172.769646,
+                        "credits": [
+                            {
+                                "display_name": "GCP Free Credit",
+                                "remaining": 172.769646,
+                                "value": 384.83,
+                                "currency": "SGD",
+                                "end_time": "2027-02-03T11:54:24Z",
+                                "active": True,
+                                "percent_remaining": 44.9,
+                            }
+                        ],
+                        "console_url": "https://console.cloud.google.com/billing/01B052-8966BC-5C53DA/credits",
+                        "error": None,
+                    },
+                    {
+                        "id": "secondary",
+                        "label": "Second account",
+                        "billing_account": "016E86-C3A925-EEF33A",
+                        "currency": "",
+                        "total_remaining": None,
+                        "credits": [],
+                        "console_url": "https://console.cloud.google.com/billing/016E86-C3A925-EEF33A/credits",
+                        "error": "Google session is not signed in",
+                    },
+                ],
+            },
+        )
+        payload = self.status()
+        accounts = payload["gcp_credits"]["accounts"]
+        self.assertEqual([a["label"] for a in accounts], ["Primary", "Second account"])
+        self.assertEqual(accounts[1]["billing_account"], "016E86-C3A925-EEF33A")
+        page = web.render_dashboard(payload)
+        self.assertIn("Combined across 2 accounts", page)
+        self.assertIn("Primary", page)
+        self.assertIn("Second account", page)
+        self.assertIn("$172.77", page)
+        self.assertIn("Google session is not signed in", page)
+        self.assertIn("016E86-C3A925-EEF33A", page)
+
     def test_missing_state_renders_cleanly(self):
         empty = self.root / "empty"
         empty.mkdir()

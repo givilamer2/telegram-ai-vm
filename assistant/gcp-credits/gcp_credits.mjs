@@ -14,7 +14,10 @@ import { pathToFileURL } from "node:url";
 
 const BILLING_ACCOUNT =
   process.env.GCP_CREDITS_BILLING_ACCOUNT || "01B052-8966BC-5C53DA";
-const PROJECT = process.env.GCP_CREDITS_PROJECT || "robust-helix-466315-c6";
+const PROJECT =
+  process.env.GCP_CREDITS_PROJECT !== undefined
+    ? process.env.GCP_CREDITS_PROJECT
+    : "robust-helix-466315-c6";
 const CDP_URL = (
   process.env.GCP_CREDITS_CDP_URL || "http://127.0.0.1:9319"
 ).replace(/\/+$/, "");
@@ -238,7 +241,10 @@ function normalizeCredits(entries) {
 
 export async function fetchCredits() {
   await ensureChrome();
-  const creditsUrl = `https://console.cloud.google.com/billing/${BILLING_ACCOUNT}/credits?project=${PROJECT}`;
+  const creditsQuery = PROJECT
+    ? `?project=${encodeURIComponent(PROJECT)}`
+    : "";
+  const creditsUrl = `https://console.cloud.google.com/billing/${BILLING_ACCOUNT}/credits${creditsQuery}`;
   const tab = await openTab();
   let ws;
   let timer;

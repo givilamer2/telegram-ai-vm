@@ -126,6 +126,27 @@ def _safe_watch(spec: dict) -> dict | None:
     }
 
 
+def _clean_gcp_credits(raw_credits) -> list[dict]:
+    credits = []
+    if not isinstance(raw_credits, list):
+        return credits
+    for credit in raw_credits:
+        if not isinstance(credit, dict):
+            continue
+        credits.append(
+            {
+                "display_name": str(credit.get("display_name") or "Credit"),
+                "remaining": credit.get("remaining"),
+                "value": credit.get("value"),
+                "currency": str(credit.get("currency") or ""),
+                "end_time": credit.get("end_time"),
+                "active": credit.get("active") is not False,
+                "percent_remaining": credit.get("percent_remaining"),
+            }
+        )
+    return credits
+
+
 def _gcp_status(state_path: Path) -> dict:
     state = _read_json(state_path / "gcp-credits.json", {})
     if not isinstance(state, dict):
@@ -153,29 +174,56 @@ def _gcp_status(state_path: Path) -> dict:
                 }
             )
     history.sort(key=lambda item: item["at"])
-    credits = []
-    raw_credits = state.get("credits")
-    if isinstance(raw_credits, list):
-        for credit in raw_credits:
-            if not isinstance(credit, dict):
+    currency = str(state.get("currency") or "")
+    credits = _clean_gcp_credits(state.get("credits"))
+    default_console = str(
+        state.get("console_url")
+        or "https://console.cloud.google.com/billing/01B052-8966BC-5C53DA/credits?project=robust-helix-466315-c6"
+    )
+    accounts = []
+    raw_accounts = state.get("accounts")
+    if isinstance(raw_accounts, list):
+        for index, account in enumerate(raw_accounts):
+            if not isinstance(account, dict):
                 continue
-            credits.append(
+            account_currency = str(account.get("currency") or "")
+            accounts.append(
                 {
-                    "display_name": str(
-                        credit.get("display_name") or "Credit"
+                    "id": str(account.get("id") or f"account-{index + 1}"),
+                    "label": str(
+                        account.get("label")
+                        or account.get("id")
+                        or f"Account {index + 1}"
                     ),
-                    "remaining": credit.get("remaining"),
-                    "value": credit.get("value"),
-                    "currency": str(credit.get("currency") or ""),
-                    "end_time": credit.get("end_time"),
-                    "active": credit.get("active") is not False,
-                    "percent_remaining": credit.get("percent_remaining"),
+                    "billing_account": str(account.get("billing_account") or ""),
+                    "project": str(account.get("project") or ""),
+                    "checked_at": account.get("checked_at"),
+                    "currency": account_currency,
+                    "total_remaining": account.get("total_remaining"),
+                    "credits": _clean_gcp_credits(account.get("credits")),
+                    "console_url": str(account.get("console_url") or ""),
+                    "error": str(account.get("error") or "") or None,
                 }
             )
+    if not accounts:
+        accounts.append(
+            {
+                "id": "primary",
+                "label": "Primary",
+                "billing_account": "",
+                "project": "",
+                "checked_at": state.get("checked_at"),
+                "currency": currency,
+                "total_remaining": state.get("total_remaining"),
+                "credits": credits,
+                "console_url": default_console,
+                "error": None,
+            }
+        )
     return {
         "checked_at": state.get("checked_at"),
         "total_remaining": state.get("total_remaining"),
-        "currency": str(state.get("currency") or ""),
+        "currency": currency,
         "reason": str(state.get("reason") or ""),
         "errors": state.get("errors") if isinstance(state.get("errors"), list) else [],
         "threshold": state.get("threshold", 50.0),
@@ -183,14 +231,12 @@ def _gcp_status(state_path: Path) -> dict:
         "report_hour": int(os.environ.get("GCP_CREDITS_REPORT_HOUR", "9")),
         "below_threshold": bool(state.get("below_threshold", False)),
         "credits": credits,
+        "accounts": accounts,
         "history": history[-240:],
         "last_alert_at": state.get("last_alert_at"),
         "last_report_date": state.get("last_report_date"),
         "last_report_drain": state.get("last_report_drain"),
-        "console_url": str(
-            state.get("console_url")
-            or "https://console.cloud.google.com/billing/01B052-8966BC-5C53DA/credits?project=robust-helix-466315-c6"
-        ),
+        "console_url": default_console,
     }
 
 
@@ -386,7 +432,9 @@ def _job_summary(
         if total is None:
             return "No balance recorded yet", True
         currency = gcp.get("currency", "") if isinstance(gcp, dict) else ""
-        return f"{format_money(float(total), currency)} remaining", True
+        accounts = gcp.get("accounts") if isinstance(gcp, dict) else []
+        suffix = f" · {len(accounts)} accounts" if isinstance(accounts, list) and len(accounts) > 1 else ""
+        return f"{format_money(float(total), currency)} remaining{suffix}", True
     return "Checked", True
 
 
@@ -603,6 +651,40 @@ def _render_history(history: list[dict], currency: str, now: datetime) -> str:
 </figure>'''
 
 
+def _render_credit_list(credits: list[dict], default_currency: str) -> str:
+    rows = []
+    for credit in credits:
+        remaining = credit.get("remaining")
+        value = credit.get("value")
+        currency = credit.get("currency") or default_currency
+        if remaining is None:
+            continue
+        label = credit_label({"display_name": credit.get("display_name")})
+        percent = credit.get("percent_remaining")
+        try:
+            bar_width = max(0.0, min(100.0, float(percent)))
+        except (TypeError, ValueError):
+            bar_width = 0.0
+        expiry = short_date(credit.get("end_time")) if credit.get("end_time") else ""
+        meta_parts = []
+        if value:
+            meta_parts.append(
+                f"of {format_money(float(value), currency)} original"
+            )
+        if expiry:
+            meta_parts.append(f"expires {expiry}")
+        rows.append(
+            f'''<div class="credit">
+  <div class="credit-head"><span class="credit-name">{_e(label)}</span><span class="credit-money">{_e(format_money(float(remaining), currency))}</span></div>
+  <div class="bar" aria-hidden="true"><span style="width: {bar_width:.1f}%"></span></div>
+  <div class="credit-meta">{_e(" · ".join(meta_parts))}</div>
+</div>'''
+        )
+    if not rows:
+        return '<p class="empty">No active credits recorded.</p>'
+    return '<div class="credit-list">' + "".join(rows) + '</div>'
+
+
 def render_dashboard(status: dict) -> str:
     now = parse_datetime(status.get("generated_at")) or utc_now()
     now_local = now.astimezone(TIMEZONE)
@@ -636,8 +718,11 @@ def render_dashboard(status: dict) -> str:
         gcp_amount, gcp_unit = gcp_money.rsplit(" ", 1) if gcp_currency.upper() not in {"", "USD"} and gcp_money.endswith(gcp_currency.upper()) else (gcp_money, "")
     else:
         gcp_amount, gcp_unit = "Unavailable", ""
+    gcp_accounts = gcp.get("accounts") or []
+    multi_account = len(gcp_accounts) > 1
     gcp_caption = (
-        f"Alerts below {format_money(float(gcp.get('threshold', 50.0)), gcp_currency)}. "
+        (f"Combined across {len(gcp_accounts)} accounts. " if multi_account else "")
+        + f"Alerts below {format_money(float(gcp.get('threshold', 50.0)), gcp_currency)}. "
         f"Reminders repeat at most every {int(gcp.get('cooldown_minutes', 720)) // 60} hours. "
         f"Daily report at {int(gcp.get('report_hour', 9)):02d}:00 Oslo."
     )
@@ -649,36 +734,47 @@ def render_dashboard(status: dict) -> str:
             + _e("; ".join(str(item) for item in gcp_errors[:2]))
             + "</p>"
         )
-    credit_rows = []
-    for credit in gcp.get("credits", []):
-        remaining = credit.get("remaining")
-        value = credit.get("value")
-        currency = credit.get("currency") or gcp_currency
-        if remaining is None:
-            continue
-        label = credit_label({"display_name": credit.get("display_name")})
-        percent = credit.get("percent_remaining")
-        try:
-            bar_width = max(0.0, min(100.0, float(percent)))
-        except (TypeError, ValueError):
-            bar_width = 0.0
-        expiry = short_date(credit.get("end_time")) if credit.get("end_time") else ""
-        meta_parts = []
-        if value:
-            meta_parts.append(
-                f"of {format_money(float(value), currency)} original"
+    if multi_account:
+        account_blocks = []
+        for account in gcp_accounts:
+            account_currency = account.get("currency") or gcp_currency
+            account_total = account.get("total_remaining")
+            if account_total is not None:
+                account_money = format_money(float(account_total), account_currency)
+                if (
+                    account_currency.upper() not in {"", "USD"}
+                    and account_money.endswith(account_currency.upper())
+                ):
+                    account_amount, account_unit = account_money.rsplit(" ", 1)
+                else:
+                    account_amount, account_unit = account_money, ""
+            else:
+                account_amount, account_unit = "Unavailable", ""
+            account_error = account.get("error")
+            account_error_html = (
+                f'<p class="error-text">{_e(account_error)}</p>'
+                if account_error
+                else ""
             )
-        if expiry:
-            meta_parts.append(f"expires {expiry}")
-        credit_rows.append(
-            f'''<div class="credit">
-  <div class="credit-head"><span class="credit-name">{_e(label)}</span><span class="credit-money">{_e(format_money(float(remaining), currency))}</span></div>
-  <div class="bar" aria-hidden="true"><span style="width: {bar_width:.1f}%"></span></div>
-  <div class="credit-meta">{_e(" · ".join(meta_parts))}</div>
+            account_link = ""
+            if str(account.get("console_url") or "").startswith("https://"):
+                account_link = (
+                    f'<p class="note"><a href="{_e(account.get("console_url"))}" '
+                    'rel="noopener noreferrer">Open billing credits</a></p>'
+                )
+            billing_note = account.get("billing_account") or ""
+            account_blocks.append(
+                f'''<div class="gcp-account">
+  <div class="gcp-account-head"><h3>{_e(account.get("label"))}</h3><span class="section-note">{_e(billing_note)}</span></div>
+  <div class="balance"><span class="amount">{_e(account_amount)}</span><span class="currency">{_e(account_unit)}</span></div>
+  {account_error_html}
+  {_render_credit_list(account.get("credits") or [], account_currency)}
+  {account_link}
 </div>'''
-        )
-    if not credit_rows:
-        credit_rows.append('<p class="empty">No active credits recorded.</p>')
+            )
+        gcp_body_html = '<div class="gcp-accounts">' + "".join(account_blocks) + "</div>"
+    else:
+        gcp_body_html = _render_credit_list(gcp.get("credits", []), gcp_currency)
     history = gcp.get("history") or []
     chart_html = _render_history(history, gcp_currency, now)
     gcp_checked = _time_element(gcp.get("checked_at"), now)
@@ -701,6 +797,7 @@ def render_dashboard(status: dict) -> str:
         console_link = (
             f'<a href="{_e(gcp.get("console_url"))}" rel="noopener noreferrer">Open billing credits</a>'
         )
+    gcp_links_html = "" if multi_account else f'<p class="note">{console_link}</p>'
 
     calendar_events = calendar.get("events", [])
     if calendar_events:
@@ -879,10 +976,10 @@ def render_dashboard(status: dict) -> str:
       <div class="balance"><span class="amount">{_e(gcp_amount)}</span><span class="currency">{_e(gcp_unit)}</span></div>
       <p class="caption">{_e(gcp_caption)}</p>
       {error_block}
-      <div class="credit-list">{"".join(credit_rows)}</div>
+      {gcp_body_html}
       {chart_html}
       {gcp_alert_note}
-      <p class="note">{console_link}</p>
+      {gcp_links_html}
     </section>
     <section class="section">
       <div class="section-head"><h2>Calendar</h2><span class="section-note">{len(calendar_events)} upcoming</span></div>

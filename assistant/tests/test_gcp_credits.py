@@ -273,6 +273,119 @@ class GcpCreditsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "total_remaining"):
             gcp_credits.fetch_credits(lambda: {"ok": True})
 
+    def test_multi_account_combines_totals_and_formats_reports(self):
+        now = datetime(2026, 12, 27, 8, tzinfo=timezone.utc)  # 09:00 Oslo
+        targets = [
+            {
+                "id": "primary",
+                "label": "Primary",
+                "url": "http://127.0.0.1:9320/credits",
+                "billing_account": "01B052-8966BC-5C53DA",
+                "project": "robust-helix-466315-c6",
+            },
+            {
+                "id": "secondary",
+                "label": "Second account",
+                "url": "http://127.0.0.1:9322/credits",
+                "billing_account": "016E86-C3A925-EEF33A",
+                "project": "",
+            },
+        ]
+
+        def fetch_target(target):
+            if target["id"] == "secondary":
+                return payload(
+                    total=25.0,
+                    billing_account="016E86-C3A925-EEF33A",
+                    project="",
+                    console_url="https://console.cloud.google.com/billing/016E86-C3A925-EEF33A/credits",
+                )
+            return payload(
+                total=30.0,
+                billing_account="01B052-8966BC-5C53DA",
+                project="robust-helix-466315-c6",
+            )
+
+        state = gcp_credits.run_once(
+            now=now,
+            fetch_fn=fetch_target,
+            notify_fn=self.notify,
+            threshold=60.0,
+            targets=targets,
+        )
+        self.assertEqual(state["total_remaining"], 55.0)
+        self.assertEqual(state["currency"], "SGD")
+        self.assertEqual(len(state["accounts"]), 2)
+        self.assertEqual(state["errors"], [])
+        self.assertTrue(state["alert"])
+        self.assertEqual(len(self.sent), 1)
+        alert = self.sent[0][0]
+        self.assertIn("$55.00 SGD left across 2 accounts", alert)
+        self.assertIn("**Primary**: $30.00 SGD remaining", alert)
+        self.assertIn("**Second account**: $25.00 SGD remaining", alert)
+        self.assertIn("016E86-C3A925-EEF33A/credits", alert)
+        saved = gcp_credits.load_json(self.root / "gcp-credits.json", {})
+        self.assertEqual(saved["total_remaining"], 55.0)
+        self.assertEqual(saved["accounts"][1]["billing_account"], "016E86-C3A925-EEF33A")
+        report = gcp_credits.build_daily_report(
+            {
+                "total_remaining": 55.0,
+                "currency": "SGD",
+                "accounts": state["accounts"],
+            },
+            60.0,
+            now,
+            65.0,
+        )
+        self.assertIn("**GCP credits daily report** — 27 Dec 2026", report)
+        self.assertIn("Remaining: **$55.00 SGD**", report)
+        self.assertIn("**Primary**: $30.00 SGD remaining", report)
+        self.assertIn("**Second account**: $25.00 SGD remaining", report)
+
+    def test_partial_account_failure_keeps_known_balance_without_false_alert(self):
+        now = datetime(2026, 12, 27, 1, tzinfo=timezone.utc)
+        targets = [
+            {"id": "primary", "label": "Primary", "url": "http://127.0.0.1:9320/credits"},
+            {"id": "secondary", "label": "Second account", "url": "http://127.0.0.1:9322/credits"},
+        ]
+
+        def fetch_target(target):
+            if target["id"] == "secondary":
+                raise RuntimeError("Google session is not signed in")
+            return payload(total=40.0)
+
+        state = gcp_credits.run_once(
+            now=now,
+            fetch_fn=fetch_target,
+            notify_fn=self.notify,
+            threshold=50.0,
+            targets=targets,
+        )
+        self.assertFalse(state["alert"])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(state["total_remaining"], 40.0)
+        self.assertEqual(state["accounts"][0]["total_remaining"], 40.0)
+        self.assertIsNone(state["accounts"][1]["total_remaining"])
+        self.assertIn("Google session is not signed in", state["accounts"][1]["error"])
+        self.assertTrue(any("Second account" in item for item in state["errors"]))
+        self.assertIn("partial credit check", state["reason"])
+        self.assertFalse((self.root / "gcp-credits-history.json").exists())
+
+    def test_load_targets_parses_multi_account_json(self):
+        old = gcp_credits.os.environ.get("GCP_CREDITS_TARGETS")
+        self.addCleanup(
+            lambda: gcp_credits.os.environ.__setitem__("GCP_CREDITS_TARGETS", old)
+            if old is not None
+            else gcp_credits.os.environ.pop("GCP_CREDITS_TARGETS", None)
+        )
+        gcp_credits.os.environ["GCP_CREDITS_TARGETS"] = (
+            '[{"id":"primary","label":"Primary","url":"http://127.0.0.1:9320/credits"},'
+            '{"id":"secondary","label":"Second account","url":"http://127.0.0.1:9322/credits"}]'
+        )
+        targets = gcp_credits.load_targets()
+        self.assertEqual([t["id"] for t in targets], ["primary", "secondary"])
+        self.assertEqual(targets[1]["label"], "Second account")
+
     def test_fetch_local_credits_reads_service_json(self):
         import http.server
         import json
