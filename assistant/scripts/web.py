@@ -1065,6 +1065,7 @@ def render_dashboard(status: dict) -> str:
   </div>
   <div class="meta">
     <span class="updated">Updated {_e(now_local.strftime("%d %b, %H:%M"))} Oslo</span>
+    <a class="button button-secondary" href="https://tracker.jiaqiz.duckdns.org/">Bug tracker</a>
     <a class="button" href="/">Refresh</a>
   </div>
 </header>

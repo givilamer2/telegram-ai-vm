@@ -205,6 +205,8 @@ class WebDashboardTests(unittest.TestCase):
         self.assertNotIn("secret=1", page)
         self.assertIn("Open in T3", page)
         self.assertIn("example-feed", page)
+        self.assertIn('href="https://tracker.jiaqiz.duckdns.org/"', page)
+        self.assertIn("Bug tracker", page)
 
     def test_renders_multiple_gcp_accounts_and_partial_error(self):
         write_json(
