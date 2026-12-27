@@ -155,6 +155,31 @@ class WebDashboardTests(unittest.TestCase):
             },
         )
         write_json(
+            self.state / "completed-issues.json",
+            {
+                "checked_at": self.now.isoformat(),
+                "login": "givilamer2",
+                "window_days": 30,
+                "total_count": 2,
+                "issues": [
+                    {
+                        "number": 9,
+                        "title": "GCP credit alerts and second account tracking",
+                        "url": "https://github.com/givilamer2/telegram-ai-vm/issues/9",
+                        "repository": "givilamer2/telegram-ai-vm",
+                        "closed_at": "2026-12-27T19:49:29Z",
+                    },
+                    {
+                        "number": 8,
+                        "title": "Dashboard <script>",
+                        "url": "https://github.com/givilamer2/telegram-ai-vm/issues/8",
+                        "repository": "givilamer2/telegram-ai-vm",
+                        "closed_at": "2026-12-27T18:00:00Z",
+                    },
+                ],
+            },
+        )
+        write_json(
             self.calendars,
             [{"name": "Personal", "url": "https://calendar.example/secret.ics"}],
         )
@@ -182,9 +207,18 @@ class WebDashboardTests(unittest.TestCase):
         self.assertEqual(payload["t3"]["thread_count"], 1)
         self.assertFalse(payload["t3"]["thread_notifications"])
         self.assertEqual(payload["backup"]["count"], 1)
+        self.assertEqual(payload["completed_issues"]["login"], "givilamer2")
+        self.assertEqual(len(payload["completed_issues"]["issues"]), 2)
+        self.assertEqual(
+            payload["completed_issues"]["issues"][0]["closed_at"],
+            "2026-12-27T19:49:29+00:00",
+        )
         jobs = {job["id"]: job for job in payload["jobs"]}
         self.assertEqual(jobs["sentinel"]["summary"], "Outbox checked · No errors")
         self.assertEqual(jobs["gcp_credits"]["summary"], "$172.77 SGD remaining")
+        self.assertEqual(
+            jobs["github_issues"]["summary"], "2 completed recently for givilamer2"
+        )
         self.assertAlmostEqual(jobs["gcp_credits"]["ok"], True)
 
     def test_job_intervals_match_proactive_scheduler(self):
@@ -207,6 +241,54 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("example-feed", page)
         self.assertIn('href="https://tracker.jiaqiz.duckdns.org/"', page)
         self.assertIn("Bug tracker", page)
+        self.assertIn("Completed issues", page)
+        self.assertIn("2 in last 30 days · givilamer2", page)
+        self.assertIn(
+            'href="https://github.com/givilamer2/telegram-ai-vm/issues/9"', page
+        )
+        self.assertIn("GCP credit alerts and second account tracking", page)
+        self.assertIn("telegram-ai-vm#9", page)
+        self.assertIn("Completed <time", page)
+        self.assertIn("Dashboard &lt;script&gt;", page)
+        self.assertNotIn("Dashboard <script>", page)
+
+    def test_completed_issues_drop_unsafe_links_and_sort_newest_first(self):
+        write_json(
+            self.state / "completed-issues.json",
+            {
+                "checked_at": self.now.isoformat(),
+                "login": "givilamer2",
+                "window_days": 30,
+                "issues": [
+                    {
+                        "number": 1,
+                        "title": "Unsafe",
+                        "url": "javascript:alert(1)",
+                        "closed_at": "2026-12-27T19:00:00Z",
+                    },
+                    {
+                        "number": 2,
+                        "title": "Older",
+                        "url": "https://github.com/givilamer2/platform/issues/2",
+                        "repository": "givilamer2/platform",
+                        "closed_at": "2026-12-27T18:00:00Z",
+                    },
+                    {
+                        "number": 3,
+                        "title": "Newer",
+                        "url": "https://github.com/givilamer2/platform/issues/3",
+                        "repository": "givilamer2/platform",
+                        "closed_at": "2026-12-27T19:30:00Z",
+                    },
+                ],
+            },
+        )
+        payload = self.status()
+        issues = payload["completed_issues"]["issues"]
+        self.assertEqual([issue["title"] for issue in issues], ["Newer", "Older"])
+        page = web.render_dashboard(payload)
+        self.assertNotIn("javascript:alert", page)
+        self.assertLess(page.index("Newer"), page.index("Older"))
 
     def test_renders_multiple_gcp_accounts_and_partial_error(self):
         write_json(
@@ -409,6 +491,7 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("No upcoming events", page)
         self.assertIn("No watches configured", page)
         self.assertIn("No T3 thread snapshot", page)
+        self.assertIn("No recently completed issues", page)
         self.assertIn("Not run yet", page)
 
     def test_gcp_failure_is_visible(self):

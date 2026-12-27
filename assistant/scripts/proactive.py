@@ -21,6 +21,7 @@ if __package__ in (None, ""):
 import aurora_check  # noqa: E402
 import calendar_alerts  # noqa: E402
 import calendar_sync  # noqa: E402
+import completed_issues  # noqa: E402
 import gcp_credits  # noqa: E402
 import schedule_store  # noqa: E402
 import t3_sentinel  # noqa: E402
@@ -36,6 +37,7 @@ JOBS = [
     ("aurora", 1800),
     ("watches", 900),
     ("gcp_credits", 3600),
+    ("github_issues", 900),
 ]
 
 
@@ -67,6 +69,12 @@ def run_job(name: str, *, dry_run: bool = False) -> dict:
             "alert": state.get("alert"),
             "total_remaining": state.get("total_remaining"),
             "reason": state.get("reason"),
+        }
+    if name == "github_issues":
+        state = completed_issues.run_once(dry_run=dry_run)
+        return {
+            "count": len(state.get("issues") or []),
+            "login": state.get("login"),
         }
     raise ValueError(f"unknown job: {name}")
 

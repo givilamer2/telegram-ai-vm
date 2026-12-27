@@ -65,6 +65,12 @@ JOBS = [
         "interval_seconds": 3600,
         "description": "Reads remaining Google Cloud trial credits.",
     },
+    {
+        "id": "github_issues",
+        "title": "Completed issues",
+        "interval_seconds": 900,
+        "description": "Fetches recently completed GitHub issues.",
+    },
 ]
 
 
@@ -378,6 +384,55 @@ def _t3_status(state_path: Path) -> dict:
     }
 
 
+def _completed_issues_status(state_path: Path) -> dict:
+    state = _read_json(state_path / "completed-issues.json", {})
+    if not isinstance(state, dict):
+        state = {}
+    raw_issues = state.get("issues") if isinstance(state.get("issues"), list) else []
+    issues = []
+    for item in raw_issues:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url.startswith("https://github.com/"):
+            continue
+        title = " ".join(str(item.get("title") or "").split())
+        if not title:
+            continue
+        closed_at = parse_datetime(item.get("closed_at"))
+        if closed_at is None:
+            continue
+        try:
+            number = int(item.get("number"))
+        except (TypeError, ValueError):
+            number = 0
+        issues.append(
+            {
+                "number": number,
+                "title": title,
+                "url": url,
+                "repository": str(item.get("repository") or "").strip(),
+                "closed_at": closed_at.astimezone(timezone.utc).isoformat(),
+            }
+        )
+    issues.sort(key=lambda item: item["closed_at"], reverse=True)
+    try:
+        window_days = int(state.get("window_days") or 30)
+    except (TypeError, ValueError):
+        window_days = 30
+    try:
+        total_count = int(state.get("total_count") or len(issues))
+    except (TypeError, ValueError):
+        total_count = len(issues)
+    return {
+        "checked_at": state.get("checked_at"),
+        "login": str(state.get("login") or "givilamer2"),
+        "window_days": max(1, window_days),
+        "total_count": max(len(issues), total_count),
+        "issues": issues,
+    }
+
+
 def _backup_status(backups_dir: Path) -> dict:
     try:
         files = sorted(
@@ -496,6 +551,13 @@ def _job_summary(
         currency = gcp.get("currency", "") if isinstance(gcp, dict) else ""
         suffix = f" · {len(accounts)} accounts" if isinstance(accounts, list) and len(accounts) > 1 else ""
         return f"{format_money(float(total), currency)} remaining{suffix}", True
+    if job_id == "github_issues":
+        completed = status.get("completed_issues", {})
+        issues = completed.get("issues") if isinstance(completed, dict) else []
+        count = len(issues) if isinstance(issues, list) else 0
+        login = completed.get("login", "") if isinstance(completed, dict) else ""
+        suffix = f" for {login}" if login else ""
+        return f"{count} completed recently{suffix}", True
     return "Checked", True
 
 
@@ -518,6 +580,7 @@ def collect_status(
     calendar = _calendar_status(state_path, calendars_path, current)
     aurora = _aurora_status(state_path)
     t3 = _t3_status(state_path)
+    completed_issues = _completed_issues_status(state_path)
     backup = _backup_status(backups_path)
 
     watches_raw = _read_json(state_path / "watches.json", [])
@@ -548,6 +611,7 @@ def collect_status(
         "watches": {"specs": watch_specs},
         "aurora": aurora,
         "t3": t3,
+        "completed_issues": completed_issues,
         "backup": backup,
     }
 
@@ -558,6 +622,7 @@ def collect_status(
         "aurora": aurora.get("checked_at"),
         "watches": None,
         "gcp_credits": gcp.get("checked_at"),
+        "github_issues": completed_issues.get("checked_at"),
     }
     schedule = schedule_store.load_schedule(state_path)
     jobs = []
@@ -760,6 +825,7 @@ def render_dashboard(status: dict) -> str:
     watches = status["watches"]["specs"]
     aurora = status["aurora"]
     t3 = status["t3"]
+    completed = status.get("completed_issues") or {}
     backup = status["backup"]
     jobs = status["jobs"]
 
@@ -1009,6 +1075,35 @@ def render_dashboard(status: dict) -> str:
     else:
         t3_body = '<p class="empty">No T3 thread snapshot saved yet.</p>'
 
+    completed_list = completed.get("issues") or []
+    if completed_list:
+        completed_rows = []
+        for issue in completed_list:
+            repo = str(issue.get("repository") or "")
+            number = issue.get("number") or 0
+            reference = f"{repo}#{number}" if repo and number else ""
+            ref_html = (
+                f'<span class="issue-repo">{_e(reference)}</span> · '
+                if reference
+                else ""
+            )
+            completed_rows.append(
+                f'''<li class="issue">
+  <div class="issue-head"><a href="{_e(issue.get("url"))}" rel="noopener noreferrer">{_e(issue.get("title"))}</a></div>
+  <p class="issue-meta">{ref_html}Completed {_time_element(issue.get("closed_at"), now)}</p>
+</li>'''
+            )
+        completed_body = (
+            '<ul class="issue-list">' + "".join(completed_rows) + "</ul>"
+        )
+    else:
+        completed_body = '<p class="empty">No recently completed issues.</p>'
+    completed_login = completed.get("login") or "givilamer2"
+    completed_window = int(completed.get("window_days") or 30)
+    completed_note = (
+        f"{len(completed_list)} in last {completed_window} days · {completed_login}"
+    )
+
     if backup.get("latest"):
         size = backup.get("size_bytes")
         if size is not None:
@@ -1084,6 +1179,10 @@ def render_dashboard(status: dict) -> str:
     </section>
   </aside>
   <main>
+    <section class="section completed-issues">
+      <div class="section-head"><h2>Completed issues</h2><span class="section-note">{_e(completed_note)}</span></div>
+      {completed_body}
+    </section>
     <section class="section gcp">
       <div class="section-head"><h2>GCP credits</h2><span class="section-note">Checked {gcp_checked}</span></div>
       {gcp_balance_html}

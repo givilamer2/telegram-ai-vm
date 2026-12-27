@@ -256,18 +256,30 @@ restore it.
 ## Status dashboard
 
 `web.py` serves a dark dashboard from the pod's `web` container on port `8080`
-(`GET /`, `GET /api/status`, `GET /healthz`). It shows the proactive schedule
-and last result of each job (`state/job-status.json`, written by
-`proactive.py`), GCP credit balance and history, upcoming calendar events,
-configured watches, aurora conditions, the last T3 thread snapshot, and the
-latest backup. It never mounts the secrets file and only exposes safe summary
-fields for watchers and calendar feeds. The public site is read-only; each
-check can be paused/resumed from the admin-only `/manage` page (uses
-`GET/POST /api/schedules` and stores flags in `state/schedule.json`).
-`oracle-vm` exposes the public page directly and puts `/manage` and
-`/api/schedules` behind Portal Google SSO (`Remote-Email` required). The
-`proactive` daemon and `--once` skip disabled jobs; an explicit `--job NAME`
-remains available for a manual run.
+(`GET /`, `GET /api/status`, `GET /healthz`). It shows recently completed
+GitHub issues with their completion times, the proactive schedule and last
+result of each job (`state/job-status.json`, written by `proactive.py`), GCP
+credit balance and history, upcoming calendar events, configured watches,
+aurora conditions, the last T3 thread snapshot, and the latest backup. It
+never mounts the secrets file and only exposes safe summary fields for
+watchers and calendar feeds. The public site is read-only; each check can be
+paused/resumed from the admin-only `/manage` page (uses `GET/POST
+/api/schedules` and stores flags in `state/schedule.json`). `oracle-vm` exposes
+the public page directly and puts `/manage` and `/api/schedules` behind Portal
+Google SSO (`Remote-Email` required). The `proactive` daemon and `--once` skip
+disabled jobs; an explicit `--job NAME` remains available for a manual run.
+
+## Completed GitHub issues
+
+`completed_issues.py` runs inside `proactive` every 15 minutes and searches
+GitHub for issues authored by `givilamer2` (the owner account,
+`givilamer2@gmail.com`) that are closed with state reason `completed`, not
+`not planned`/`duplicate`. It keeps the last 30 days (max 50 issues) and
+writes `state/completed-issues.json`; the dashboard displays each issue's
+repository, number, title link, and completion time in Europe/Oslo. The job
+needs `GITHUB_TOKEN` (or `GH_TOKEN`) in `secrets.env` with read access to the
+account's private repositories. Tune with `GITHUB_ISSUES_DAYS`,
+`GITHUB_ISSUES_LIMIT`, and `GITHUB_ISSUES_LOGIN`.
 
 ## Container images
 

@@ -242,7 +242,8 @@ h2 {
 .jobs,
 .event-list,
 .watch-list,
-.thread-list {
+.thread-list,
+.issue-list {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -486,14 +487,16 @@ h2 {
 
 .event,
 .watch,
-.thread {
+.thread,
+.issue {
   padding: 11px 0;
   border-bottom: 1px solid var(--line-soft);
 }
 
 .event:last-child,
 .watch:last-child,
-.thread:last-child {
+.thread:last-child,
+.issue:last-child {
   border-bottom: 0;
 }
 
@@ -575,6 +578,24 @@ h2 {
 
 .thread-meta a {
   margin-left: 8px;
+}
+
+.issue-head {
+  font-weight: 600;
+  font-size: 14.5px;
+  overflow-wrap: anywhere;
+}
+
+.issue-meta {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.issue-repo {
+  color: var(--text);
 }
 
 .kv {
