@@ -262,6 +262,57 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("Google session is not signed in", page)
         self.assertIn("016E86-C3A925-EEF33A", page)
 
+    def test_renders_multi_currency_accounts_without_fake_total(self):
+        write_json(
+            self.state / "gcp-credits.json",
+            {
+                "checked_at": self.now.isoformat(),
+                "total_remaining": None,
+                "currency": "",
+                "mixed_currency": True,
+                "totals_by_currency": {"SGD": 172.77, "EUR": 279.55},
+                "threshold": 50.0,
+                "cooldown_minutes": 720,
+                "reason": "all accounts at or above 50",
+                "errors": [],
+                "credits": [],
+                "accounts": [
+                    {
+                        "id": "primary",
+                        "label": "Primary",
+                        "billing_account": "01B052-8966BC-5C53DA",
+                        "currency": "SGD",
+                        "total_remaining": 172.77,
+                        "credits": [],
+                        "console_url": "https://console.cloud.google.com/billing/01B052-8966BC-5C53DA/credits",
+                        "error": None,
+                    },
+                    {
+                        "id": "secondary",
+                        "label": "Second account",
+                        "billing_account": "016E86-C3A925-EEF33A",
+                        "currency": "EUR",
+                        "total_remaining": 279.55,
+                        "credits": [],
+                        "console_url": "https://console.cloud.google.com/billing/016E86-C3A925-EEF33A/credits",
+                        "error": None,
+                    },
+                ],
+            },
+        )
+        payload = self.status()
+        gcp = payload["gcp_credits"]
+        self.assertIsNone(gcp["total_remaining"])
+        self.assertTrue(gcp["mixed_currency"])
+        self.assertEqual(gcp["totals_by_currency"], {"SGD": 172.77, "EUR": 279.55})
+        page = web.render_dashboard(payload)
+        self.assertIn("$172.77 SGD", page)
+        self.assertIn("€279.55 EUR", page)
+        self.assertIn("Balances are shown per account", page)
+        self.assertNotIn("$452.32", page)
+        jobs = {job["id"]: job for job in payload["jobs"]}
+        self.assertIn("€279.55 EUR", jobs["gcp_credits"]["summary"])
+
     def test_missing_state_renders_cleanly(self):
         empty = self.root / "empty"
         empty.mkdir()

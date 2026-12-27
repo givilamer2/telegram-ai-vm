@@ -222,18 +222,22 @@ API does not expose remaining credit balances, so the signed-in browser
 sessions are the data source. No T3 host or SSH key is involved in the credit
 check.
 
-The check combines the successful accounts' active credits in the billing
-currency (SGD), records each account plus the combined result in
-`state/gcp-credits.json`, appends each hourly combined balance to
-`state/gcp-credits-history.json` (14 days), and sends one urgent Telegram
-warning when the combined total drops below **$50**, then at most one reminder
-every **12 hours** while it stays below. It re-arms when the total returns
-above $50. If one account's session is unavailable, the known balances remain
-visible and logged, history/alerts are held back to avoid a false low-credit
-warning, and the dashboard shows the per-account error until the profile is
-signed in again. Tune with `GCP_CREDITS_THRESHOLD` and
-`GCP_CREDITS_COOLDOWN_MINUTES` in the proactive service environment. The
-`assistant-gcp-credits` wrapper inside the pod prints the primary sidecar JSON.
+The check records each account's active credits in its own billing currency in
+`state/gcp-credits.json` (the primary account is SGD and the second account is
+EUR, so mixed currencies are never summed together). When accounts share one
+currency it combines them and appends the hourly combined balance to
+`state/gcp-credits-history.json` (14 days); with mixed currencies it stores
+per-currency totals in the history samples and the dashboard charts each
+currency separately. Alerts trigger when the combined same-currency total drops
+below **$50**, or in mixed currency mode when any single account falls below
+**50 in its own currency**, then at most one reminder every **12 hours** while
+it stays below. It re-arms when balances recover. If one account's session is
+unavailable, the known balances remain visible and logged, history/alerts are
+held back to avoid a false low-credit warning, and the dashboard shows the
+per-account error until the profile is signed in again. Tune with
+`GCP_CREDITS_THRESHOLD` and `GCP_CREDITS_COOLDOWN_MINUTES` in the proactive
+service environment. The `assistant-gcp-credits` wrapper inside the pod prints
+the primary sidecar JSON.
 
 At the first check at or after **09:00 Europe/Oslo**, once per local day, it
 also sends a daily report with the current balance, each credit's remaining

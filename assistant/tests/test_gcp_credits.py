@@ -342,6 +342,83 @@ class GcpCreditsTests(unittest.TestCase):
         self.assertIn("**Primary**: $30.00 SGD remaining", report)
         self.assertIn("**Second account**: $25.00 SGD remaining", report)
 
+    def test_multi_currency_tracks_accounts_separately(self):
+        now = datetime(2026, 12, 27, 8, tzinfo=timezone.utc)
+        targets = [
+            {"id": "primary", "label": "Primary", "url": "http://127.0.0.1:9320/credits"},
+            {"id": "secondary", "label": "Second account", "url": "http://127.0.0.1:9322/credits"},
+        ]
+
+        def fetch_target(target):
+            if target["id"] == "secondary":
+                return payload(
+                    total=279.55,
+                    currency="EUR",
+                    billing_account="016E86-C3A925-EEF33A",
+                    console_url="https://console.cloud.google.com/billing/016E86-C3A925-EEF33A/credits",
+                )
+            return payload(total=172.66, currency="SGD")
+
+        state = gcp_credits.run_once(
+            now=now,
+            fetch_fn=fetch_target,
+            notify_fn=self.notify,
+            threshold=50.0,
+            targets=targets,
+        )
+        self.assertFalse(state["alert"])
+        self.assertIsNone(state["total_remaining"])
+        self.assertEqual(state["currency"], "")
+        self.assertTrue(state["mixed_currency"])
+        self.assertEqual(state["totals_by_currency"], {"SGD": 172.66, "EUR": 279.55})
+        self.assertEqual(state["errors"], [])
+        report = gcp_credits.build_daily_report(
+            {
+                "total_remaining": None,
+                "currency": "",
+                "mixed_currency": True,
+                "totals_by_currency": state["totals_by_currency"],
+                "accounts": state["accounts"],
+            },
+            50.0,
+            now,
+            {"SGD": 180.0, "EUR": 280.0},
+        )
+        self.assertIn("€279.55 EUR", report)
+        self.assertIn("**Second account**: €279.55 EUR remaining", report)
+        self.assertIn("24h change:", report)
+        saved = gcp_credits.load_json(self.root / "gcp-credits-history.json", [])
+        self.assertEqual(saved[-1]["totals_by_currency"]["EUR"], 279.55)
+
+    def test_mixed_currency_alerts_per_account_currency(self):
+        now = datetime(2026, 12, 27, 1, tzinfo=timezone.utc)
+        targets = [
+            {"id": "primary", "label": "Primary", "url": "http://127.0.0.1:9320/credits"},
+            {"id": "secondary", "label": "Second account", "url": "http://127.0.0.1:9322/credits"},
+        ]
+
+        def fetch_target(target):
+            if target["id"] == "secondary":
+                return payload(total=40.0, currency="EUR")
+            return payload(total=172.66, currency="SGD")
+
+        state = gcp_credits.run_once(
+            now=now,
+            fetch_fn=fetch_target,
+            notify_fn=self.notify,
+            threshold=100.0,
+            targets=targets,
+        )
+        self.assertTrue(state["alert"])
+        self.assertTrue(state["below_threshold"])
+        self.assertIn("Second account", state["reason"])
+        self.assertIn("€40.00 EUR", state["reason"])
+        self.assertEqual(len(self.sent), 1)
+        alert = self.sent[0][0]
+        self.assertIn("1 of 2 accounts below the $100 threshold", alert)
+        self.assertIn("**Primary**: $172.66 SGD remaining", alert)
+        self.assertIn("⚠️ **Second account**: €40.00 EUR remaining", alert)
+
     def test_partial_account_failure_keeps_known_balance_without_false_alert(self):
         now = datetime(2026, 12, 27, 1, tzinfo=timezone.utc)
         targets = [

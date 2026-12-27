@@ -155,25 +155,44 @@ def _gcp_status(state_path: Path) -> dict:
     if isinstance(history_raw, dict):
         history_raw = history_raw.get("samples", [])
     history = []
+    history_by_currency: dict[str, list[dict]] = {}
     if isinstance(history_raw, list):
         for item in history_raw:
             if not isinstance(item, dict):
                 continue
             stamp = parse_datetime(item.get("at"))
+            if stamp is None:
+                continue
+            raw_totals = item.get("totals_by_currency")
+            if isinstance(raw_totals, dict):
+                for raw_currency, raw_value in raw_totals.items():
+                    try:
+                        total = float(raw_value)
+                    except (TypeError, ValueError):
+                        continue
+                    currency_key = str(raw_currency or "")
+                    history_by_currency.setdefault(currency_key, []).append(
+                        {
+                            "at": stamp.isoformat(),
+                            "total": total,
+                            "currency": currency_key,
+                        }
+                    )
+                continue
             try:
                 total = float(item.get("total"))
             except (TypeError, ValueError):
                 continue
-            if stamp is None:
-                continue
-            history.append(
-                {
-                    "at": stamp.isoformat(),
-                    "total": total,
-                    "currency": str(item.get("currency") or ""),
-                }
-            )
+            entry = {
+                "at": stamp.isoformat(),
+                "total": total,
+                "currency": str(item.get("currency") or ""),
+            }
+            history.append(entry)
+            history_by_currency.setdefault(entry["currency"], []).append(entry)
     history.sort(key=lambda item: item["at"])
+    for series in history_by_currency.values():
+        series.sort(key=lambda item: item["at"])
     currency = str(state.get("currency") or "")
     credits = _clean_gcp_credits(state.get("credits"))
     default_console = str(
@@ -220,10 +239,33 @@ def _gcp_status(state_path: Path) -> dict:
                 "error": None,
             }
         )
+    raw_totals = state.get("totals_by_currency")
+    totals_by_currency: dict[str, float] = {}
+    if isinstance(raw_totals, dict):
+        for raw_currency, raw_value in raw_totals.items():
+            try:
+                totals_by_currency[str(raw_currency or "")] = float(raw_value)
+            except (TypeError, ValueError):
+                continue
+    if not totals_by_currency:
+        for account in accounts:
+            if account.get("error") or account.get("total_remaining") is None:
+                continue
+            try:
+                account_total = float(account["total_remaining"])
+            except (TypeError, ValueError):
+                continue
+            account_currency = str(account.get("currency") or "")
+            totals_by_currency[account_currency] = (
+                totals_by_currency.get(account_currency, 0.0) + account_total
+            )
+    mixed_currency = bool(state.get("mixed_currency")) or len(totals_by_currency) > 1
     return {
         "checked_at": state.get("checked_at"),
         "total_remaining": state.get("total_remaining"),
         "currency": currency,
+        "totals_by_currency": totals_by_currency,
+        "mixed_currency": mixed_currency,
         "reason": str(state.get("reason") or ""),
         "errors": state.get("errors") if isinstance(state.get("errors"), list) else [],
         "threshold": state.get("threshold", 50.0),
@@ -233,6 +275,9 @@ def _gcp_status(state_path: Path) -> dict:
         "credits": credits,
         "accounts": accounts,
         "history": history[-240:],
+        "history_by_currency": {
+            cur: series[-240:] for cur, series in history_by_currency.items()
+        },
         "last_alert_at": state.get("last_alert_at"),
         "last_report_date": state.get("last_report_date"),
         "last_report_drain": state.get("last_report_drain"),
@@ -427,12 +472,27 @@ def _job_summary(
             detail = errors[0] if errors else "credit check failed"
             return f"Credit check failed: {detail}", False
         total = result.get("total_remaining")
+        if isinstance(gcp, dict) and gcp.get("mixed_currency"):
+            total = None
         if total is None:
             total = gcp.get("total_remaining") if isinstance(gcp, dict) else None
+        accounts = gcp.get("accounts") if isinstance(gcp, dict) else []
         if total is None:
+            parts = []
+            if isinstance(accounts, list):
+                for account in accounts:
+                    if not isinstance(account, dict) or account.get("total_remaining") is None:
+                        continue
+                    parts.append(
+                        format_money(
+                            float(account["total_remaining"]),
+                            str(account.get("currency") or ""),
+                        )
+                    )
+            if parts:
+                return f" + ".join(parts) + " remaining", True
             return "No balance recorded yet", True
         currency = gcp.get("currency", "") if isinstance(gcp, dict) else ""
-        accounts = gcp.get("accounts") if isinstance(gcp, dict) else []
         suffix = f" · {len(accounts)} accounts" if isinstance(accounts, list) and len(accounts) > 1 else ""
         return f"{format_money(float(total), currency)} remaining{suffix}", True
     return "Checked", True
@@ -713,19 +773,32 @@ def render_dashboard(status: dict) -> str:
 
     gcp_total = gcp.get("total_remaining")
     gcp_currency = gcp.get("currency") or ""
+    gcp_accounts = gcp.get("accounts") or []
+    multi_account = len(gcp_accounts) > 1
+    totals_by_currency = gcp.get("totals_by_currency") or {}
+    mixed_currency = bool(gcp.get("mixed_currency")) or len(totals_by_currency) > 1
     if gcp_total is not None:
         gcp_money = format_money(float(gcp_total), gcp_currency)
         gcp_amount, gcp_unit = gcp_money.rsplit(" ", 1) if gcp_currency.upper() not in {"", "USD"} and gcp_money.endswith(gcp_currency.upper()) else (gcp_money, "")
+    elif multi_account and mixed_currency:
+        gcp_amount, gcp_unit = f"{len(gcp_accounts)} accounts", ""
     else:
         gcp_amount, gcp_unit = "Unavailable", ""
-    gcp_accounts = gcp.get("accounts") or []
-    multi_account = len(gcp_accounts) > 1
-    gcp_caption = (
-        (f"Combined across {len(gcp_accounts)} accounts. " if multi_account else "")
-        + f"Alerts below {format_money(float(gcp.get('threshold', 50.0)), gcp_currency)}. "
-        f"Reminders repeat at most every {int(gcp.get('cooldown_minutes', 720)) // 60} hours. "
-        f"Daily report at {int(gcp.get('report_hour', 9)):02d}:00 Oslo."
-    )
+    if mixed_currency:
+        gcp_caption = (
+            "Balances are shown per account in each billing currency. "
+            f"Alerts trigger when any account falls below {gcp.get('threshold', 50.0):g} "
+            "in its own currency. "
+            f"Reminders repeat at most every {int(gcp.get('cooldown_minutes', 720)) // 60} hours. "
+            f"Daily report at {int(gcp.get('report_hour', 9)):02d}:00 Oslo."
+        )
+    else:
+        gcp_caption = (
+            (f"Combined across {len(gcp_accounts)} accounts. " if multi_account else "")
+            + f"Alerts below {format_money(float(gcp.get('threshold', 50.0)), gcp_currency)}. "
+            f"Reminders repeat at most every {int(gcp.get('cooldown_minutes', 720)) // 60} hours. "
+            f"Daily report at {int(gcp.get('report_hour', 9)):02d}:00 Oslo."
+        )
     gcp_errors = gcp.get("errors") or []
     error_block = ""
     if gcp_errors:
@@ -776,7 +849,21 @@ def render_dashboard(status: dict) -> str:
     else:
         gcp_body_html = _render_credit_list(gcp.get("credits", []), gcp_currency)
     history = gcp.get("history") or []
-    chart_html = _render_history(history, gcp_currency, now)
+    history_by_currency = gcp.get("history_by_currency") or {}
+    if mixed_currency and history_by_currency:
+        charts = []
+        for chart_currency in sorted(history_by_currency):
+            series = history_by_currency.get(chart_currency) or []
+            if len(series) < 2:
+                continue
+            label = chart_currency or "Credits"
+            charts.append(
+                f'<p class="note">{_e(label)} balance history</p>'
+                + _render_history(series, chart_currency, now)
+            )
+        chart_html = "".join(charts) if charts else '<p class="note">Not enough balance history yet.</p>'
+    else:
+        chart_html = _render_history(history, gcp_currency, now)
     gcp_checked = _time_element(gcp.get("checked_at"), now)
     gcp_alert_note = ""
     if gcp.get("last_alert_at"):
@@ -929,8 +1016,22 @@ def render_dashboard(status: dict) -> str:
     else:
         backup_body = '<p class="empty">No backup found.</p>'
 
+    if mixed_currency:
+        gcp_fact_detail = " · ".join(
+            format_money(float(total), currency)
+            for currency, total in sorted(totals_by_currency.items())
+        )
+    else:
+        gcp_fact_detail = gcp_unit or gcp_caption.split(".")[0]
+    if mixed_currency and multi_account:
+        gcp_balance_html = ""
+    else:
+        gcp_balance_html = (
+            f'<div class="balance"><span class="amount">{_e(gcp_amount)}</span>'
+            f'<span class="currency">{_e(gcp_unit)}</span></div>'
+        )
     facts = f'''<div class="facts">
-  <div class="fact"><span class="fact-label">GCP credits</span><span class="fact-value">{_e(gcp_amount)}</span><span class="fact-detail">{_e(gcp_unit or gcp_caption.split(".")[0])}</span></div>
+  <div class="fact"><span class="fact-label">GCP credits</span><span class="fact-value">{_e(gcp_amount)}</span><span class="fact-detail">{_e(gcp_fact_detail)}</span></div>
   <div class="fact"><span class="fact-label">Upcoming events</span><span class="fact-value">{len(calendar_events)}</span><span class="fact-detail">next 7 days</span></div>
   <div class="fact"><span class="fact-label">Watches</span><span class="fact-value">{sum(1 for spec in watches if spec["enabled"])}</span><span class="fact-detail">of {len(watches)} configured</span></div>
   <div class="fact"><span class="fact-label">Latest backup</span><span class="fact-value">{_time_element(backup.get("latest"), now, include_relative=False) if backup.get("latest") else "None"}</span><span class="fact-detail">daily at 03:15 UTC</span></div>
@@ -973,7 +1074,7 @@ def render_dashboard(status: dict) -> str:
   <main>
     <section class="section gcp">
       <div class="section-head"><h2>GCP credits</h2><span class="section-note">Checked {gcp_checked}</span></div>
-      <div class="balance"><span class="amount">{_e(gcp_amount)}</span><span class="currency">{_e(gcp_unit)}</span></div>
+      {gcp_balance_html}
       <p class="caption">{_e(gcp_caption)}</p>
       {error_block}
       {gcp_body_html}

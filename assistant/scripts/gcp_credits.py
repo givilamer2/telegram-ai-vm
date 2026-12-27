@@ -170,9 +170,11 @@ def fetch_credits(fetch_fn=None, *, url: str | None = None) -> dict:
 
 
 def format_money(amount: float, currency: str = "") -> str:
-    text = f"${float(amount):,.2f}"
-    if currency and currency.upper() != "USD":
-        text += f" {currency.upper()}"
+    code = str(currency or "").upper()
+    symbol = {"EUR": "€", "GBP": "£", "USD": "$", "SGD": "$"}.get(code, "$")
+    text = f"{symbol}{float(amount):,.2f}"
+    if code and code != "USD":
+        text += f" {code}"
     return text
 
 
@@ -238,12 +240,69 @@ def _account_label(account: dict, index: int = 0) -> str:
     )
 
 
+def _totals_by_currency_from_views(views: list[dict]) -> dict[str, float]:
+    totals: dict[str, float] = {}
+    for account in views:
+        if account.get("error") or account.get("total_remaining") is None:
+            continue
+        try:
+            total = float(account.get("total_remaining"))
+        except (TypeError, ValueError):
+            continue
+        currency = str(account.get("currency") or "")
+        totals[currency] = round(totals.get(currency, 0.0) + total, 6)
+    return totals
+
+
+def _is_mixed_currency(payload: dict, views: list[dict]) -> bool:
+    if payload.get("mixed_currency") is True:
+        return True
+    if isinstance(payload.get("totals_by_currency"), dict):
+        currencies = [str(key or "") for key in payload["totals_by_currency"].keys()]
+        return len(currencies) > 1
+    if len(views) > 1 and payload.get("total_remaining") is None:
+        return len(_totals_by_currency_from_views(views)) > 1
+    return False
+
+
 def build_alert(payload: dict, threshold: float) -> str:
+    threshold_text = f"${threshold:g}"
+    views = _account_views(payload)
+    mixed = _is_mixed_currency(payload, views)
+    if mixed:
+        low_accounts = [
+            index
+            for index, account in enumerate(views)
+            if account.get("total_remaining") is not None
+            and float(account["total_remaining"]) < threshold
+        ]
+        lines = [
+            f"**GCP credits low** — {len(low_accounts)} of {len(views)} accounts "
+            f"below the {threshold_text} threshold."
+        ]
+        links: list[str] = []
+        for index, account in enumerate(views):
+            label = _account_label(account, index)
+            account_currency = str(account.get("currency") or "")
+            marker = "⚠️ " if index in low_accounts else ""
+            try:
+                account_total = float(account.get("total_remaining") or 0)
+                lines.append(
+                    f"{marker}**{label}**: "
+                    f"{format_money(account_total, account_currency)} remaining"
+                )
+            except (TypeError, ValueError):
+                lines.append(f"**{label}**: balance unavailable")
+            lines.extend(credit_lines(account))
+            link = str(account.get("console_url") or payload.get("console_url") or "")
+            if link.startswith("https://") and link not in links:
+                links.append(link)
+        for link in links:
+            lines.append(f"[Open billing credits]({link})")
+        return "\n".join(lines)
     total = float(payload["total_remaining"])
     currency = str(payload.get("currency") or "")
     money = format_money(total, currency)
-    threshold_text = f"${threshold:g}"
-    views = _account_views(payload)
     if len(views) <= 1:
         lines = [
             f"**GCP credits low** — {money} left, below the {threshold_text} threshold."
@@ -281,17 +340,72 @@ def build_daily_report(
     payload: dict,
     threshold: float,
     now: datetime,
-    baseline_total: float,
+    baseline_total: float | dict,
 ) -> str:
-    total = float(payload["total_remaining"])
-    currency = str(payload.get("currency") or "")
     local_now = now.astimezone(TIMEZONE)
     views = _account_views(payload)
+    mixed = _is_mixed_currency(payload, views)
     lines = [
         f"**GCP credits daily report** — "
         f"{local_now.day} {local_now.strftime('%b %Y')}",
-        f"Remaining: **{format_money(total, currency)}**",
     ]
+    if mixed:
+        totals = payload.get("totals_by_currency")
+        if not isinstance(totals, dict):
+            totals = _totals_by_currency_from_views(views)
+        summary = " + ".join(
+            format_money(float(value), currency)
+            for currency, value in sorted(totals.items())
+        )
+        lines.append(f"Remaining: **{summary}**")
+        if isinstance(baseline_total, dict):
+            changes = []
+            for currency, value in sorted(totals.items()):
+                previous = baseline_total.get(currency)
+                if previous is None:
+                    continue
+                try:
+                    previous_float = float(previous)
+                    current_float = float(value)
+                except (TypeError, ValueError):
+                    continue
+                change = previous_float - current_float
+                if change >= 0:
+                    changes.append(
+                        f"{currency or 'credits'}: "
+                        f"{format_money(change, currency)} drained "
+                        f"(from {format_money(previous_float, currency)})"
+                    )
+                else:
+                    changes.append(
+                        f"{currency or 'credits'}: "
+                        f"{format_money(-change, currency)} increased "
+                        f"(from {format_money(previous_float, currency)})"
+                    )
+            if changes:
+                lines.append("24h change: " + " · ".join(changes))
+        for index, account in enumerate(views):
+            label = _account_label(account, index)
+            account_currency = str(account.get("currency") or "")
+            try:
+                account_total = float(account.get("total_remaining") or 0)
+                lines.append(
+                    f"**{label}**: "
+                    f"{format_money(account_total, account_currency)} remaining"
+                )
+            except (TypeError, ValueError):
+                lines.append(f"**{label}**: balance unavailable")
+            lines.extend(credit_lines(account))
+        if any(
+            account.get("total_remaining") is not None
+            and float(account["total_remaining"]) < threshold
+            for account in views
+        ):
+            lines.append(f"⚠️ At least one account is below the ${threshold:g} alert threshold.")
+        return "\n".join(lines)
+    total = float(payload["total_remaining"])
+    currency = str(payload.get("currency") or "")
+    lines.append(f"Remaining: **{format_money(total, currency)}**")
     change = float(baseline_total) - total
     if change >= 0:
         lines.append(
@@ -333,11 +447,28 @@ def load_history() -> list[dict]:
         if not isinstance(item, dict):
             continue
         stamp = parse_datetime(item.get("at"))
+        if stamp is None:
+            continue
+        raw_totals = item.get("totals_by_currency")
+        if isinstance(raw_totals, dict):
+            totals: dict[str, float] = {}
+            for currency, value in raw_totals.items():
+                try:
+                    totals[str(currency or "")] = round(float(value), 6)
+                except (TypeError, ValueError):
+                    continue
+            if totals:
+                samples.append(
+                    {
+                        "at": stamp.isoformat(),
+                        "totals_by_currency": totals,
+                        "currency": "MIXED",
+                    }
+                )
+            continue
         try:
             total = float(item.get("total"))
         except (TypeError, ValueError):
-            continue
-        if stamp is None:
             continue
         samples.append(
             {
@@ -364,6 +495,30 @@ def record_history_sample(
             "at": current.isoformat(),
             "total": round(float(total), 6),
             "currency": currency,
+        }
+    )
+    kept.sort(key=lambda item: item["at"])
+    return kept
+
+
+def record_mixed_history_sample(
+    samples: list[dict], current: datetime, totals_by_currency: dict[str, float]
+) -> list[dict]:
+    cutoff = current - timedelta(days=HISTORY_DAYS)
+    kept = [
+        sample
+        for sample in samples
+        if isinstance(sample.get("totals_by_currency"), dict)
+        and (parse_datetime(sample.get("at")) or current) >= cutoff
+    ]
+    kept.append(
+        {
+            "at": current.isoformat(),
+            "totals_by_currency": {
+                str(currency or ""): round(float(total), 6)
+                for currency, total in totals_by_currency.items()
+            },
+            "currency": "MIXED",
         }
     )
     kept.sort(key=lambda item: item["at"])
@@ -406,6 +561,39 @@ def evaluate(
     elapsed = (now - previous_alert).total_seconds() / 60
     if elapsed >= cooldown_minutes:
         return True, f"{total:.2f} below {threshold:g} (reminder)"
+    return False, f"cooldown ({elapsed:.0f}/{cooldown_minutes} min)"
+
+
+def evaluate_accounts(
+    *,
+    accounts: list[dict],
+    threshold: float,
+    now: datetime,
+    previous_alert: datetime | None,
+    previously_below: bool,
+    cooldown_minutes: int = COOLDOWN_MINUTES,
+) -> tuple[bool, str]:
+    low_labels: list[str] = []
+    for index, account in enumerate(accounts):
+        if account.get("error") or account.get("total_remaining") is None:
+            continue
+        try:
+            total = float(account.get("total_remaining"))
+        except (TypeError, ValueError):
+            continue
+        if total < threshold:
+            low_labels.append(
+                f"{_account_label(account, index)} "
+                f"{format_money(total, str(account.get('currency') or ''))}"
+            )
+    if not low_labels:
+        return False, f"all accounts at or above {threshold:g}"
+    detail = ", ".join(low_labels)
+    if not previously_below or previous_alert is None:
+        return True, f"{detail} below {threshold:g}"
+    elapsed = (now - previous_alert).total_seconds() / 60
+    if elapsed >= cooldown_minutes:
+        return True, f"{detail} below {threshold:g} (reminder)"
     return False, f"cooldown ({elapsed:.0f}/{cooldown_minutes} min)"
 
 
@@ -467,19 +655,28 @@ def _combine_accounts(accounts: list[dict], checked_at: str) -> dict:
         return {
             "total_remaining": None,
             "currency": "",
+            "totals_by_currency": {},
+            "mixed_currency": False,
             "credits": [],
             "console_url": "",
             "errors": error_lines,
             "checked_at": checked_at,
         }
-    currencies = sorted(
-        {str(account.get("currency") or "") for account in successes if account.get("currency")}
-    )
-    currency = currencies[0] if len(currencies) == 1 else "MIXED"
-    total = round(
-        sum(float(account.get("total_remaining") or 0) for account in successes),
-        6,
-    )
+    totals_by_currency: dict[str, float] = {}
+    for account in successes:
+        currency = str(account.get("currency") or "")
+        totals_by_currency[currency] = round(
+            totals_by_currency.get(currency, 0.0)
+            + float(account.get("total_remaining") or 0),
+            6,
+        )
+    mixed = len(totals_by_currency) > 1
+    if mixed:
+        currency = ""
+        total = None
+    else:
+        currency = next(iter(totals_by_currency.keys()), "")
+        total = next(iter(totals_by_currency.values()), 0.0)
     if len(accounts) == 1:
         credits = list(successes[0].get("credits") or [])
     else:
@@ -494,6 +691,8 @@ def _combine_accounts(accounts: list[dict], checked_at: str) -> dict:
     return {
         "total_remaining": total,
         "currency": currency,
+        "totals_by_currency": totals_by_currency,
+        "mixed_currency": mixed,
         "credits": credits,
         "console_url": str(successes[0].get("console_url") or ""),
         "errors": error_lines,
@@ -605,12 +804,19 @@ def run_once(
             atomic_write_json(path, state)
         return state
 
-    total = float(combined["total_remaining"])
+    total = (
+        None
+        if combined["total_remaining"] is None
+        else float(combined["total_remaining"])
+    )
     currency = str(combined["currency"] or "")
+    mixed = bool(combined["mixed_currency"])
     state.update(
         {
             "currency": currency,
             "total_remaining": total,
+            "totals_by_currency": combined["totals_by_currency"],
+            "mixed_currency": mixed,
             "credits": combined["credits"],
             "accounts": accounts,
             "errors": combined["errors"],
@@ -631,26 +837,52 @@ def run_once(
             atomic_write_json(path, state)
         return state
 
-    below = total < threshold
+    if mixed:
+        below = any(
+            float(account.get("total_remaining") or 0) < threshold
+            for account in accounts
+            if not account.get("error") and account.get("total_remaining") is not None
+        )
+    else:
+        below = total is not None and total < threshold
     state["below_threshold"] = below
     alert_payload = {
         "total_remaining": total,
         "currency": currency,
+        "totals_by_currency": combined["totals_by_currency"],
+        "mixed_currency": mixed,
         "credits": combined["credits"],
         "accounts": accounts,
         "console_url": combined["console_url"] or CONSOLE_URL,
     }
-    samples = record_history_sample(load_history(), current, total, currency)
+    if mixed:
+        samples = record_mixed_history_sample(
+            load_history(), current, combined["totals_by_currency"]
+        )
+    else:
+        samples = record_history_sample(load_history(), current, float(total), currency)
     if not dry_run:
         atomic_write_json(STATE_DIR / HISTORY_FILE, samples)
-    alert, reason = evaluate(
-        total=total,
-        threshold=threshold,
-        now=current,
-        previous_alert=parse_datetime(state.get("last_alert_at")),
-        previously_below=bool(previous.get("below_threshold", False)),
-        cooldown_minutes=cooldown,
-    )
+    previous_alert = parse_datetime(state.get("last_alert_at"))
+    previously_below = bool(previous.get("below_threshold", False))
+    if mixed:
+        alert, reason = evaluate_accounts(
+            accounts=accounts,
+            threshold=threshold,
+            now=current,
+            previous_alert=previous_alert,
+            previously_below=previously_below,
+            cooldown_minutes=cooldown,
+        )
+    else:
+        alert, reason = evaluate(
+            total=float(total),
+            threshold=threshold,
+            now=current,
+            previous_alert=previous_alert,
+            previously_below=previously_below,
+            cooldown_minutes=cooldown,
+        )
     state["reason"] = reason
     if alert:
         text = build_alert(alert_payload, threshold)
@@ -678,7 +910,11 @@ def run_once(
         if baseline is None:
             log("gcp-credits: daily report waiting for 24h history")
         else:
-            baseline_total = float(baseline["total"])
+            baseline_total = (
+                baseline.get("totals_by_currency")
+                if mixed
+                else float(baseline["total"])
+            )
             report_text = build_daily_report(
                 alert_payload, threshold, current, baseline_total
             )
@@ -691,7 +927,13 @@ def run_once(
             if report_ok:
                 state["last_report_date"] = local_date
                 state["last_report_at"] = current.isoformat()
-                state["last_report_drain"] = baseline_total - total
+                if mixed:
+                    state["last_report_drain"] = None
+                    state["last_report_totals_by_currency"] = (
+                        combined["totals_by_currency"]
+                    )
+                else:
+                    state["last_report_drain"] = float(baseline_total) - float(total)
                 state["last_report_text"] = report_text
             else:
                 state["errors"].append("daily report notification failed")
