@@ -714,6 +714,8 @@ def _render_history(history: list[dict], currency: str, now: datetime) -> str:
 def _render_credit_list(credits: list[dict], default_currency: str) -> str:
     rows = []
     for credit in credits:
+        if credit.get("active") is False:
+            continue
         remaining = credit.get("remaining")
         value = credit.get("value")
         currency = credit.get("currency") or default_currency

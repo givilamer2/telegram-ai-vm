@@ -293,7 +293,26 @@ class WebDashboardTests(unittest.TestCase):
                         "billing_account": "016E86-C3A925-EEF33A",
                         "currency": "EUR",
                         "total_remaining": 279.55,
-                        "credits": [],
+                        "credits": [
+                            {
+                                "display_name": "Free Trial",
+                                "remaining": 273.17,
+                                "value": 273.17,
+                                "currency": "EUR",
+                                "end_time": "2026-12-27T05:57:29Z",
+                                "active": False,
+                                "percent_remaining": 100,
+                            },
+                            {
+                                "display_name": "Free Trial",
+                                "remaining": 273.17,
+                                "value": 273.17,
+                                "currency": "EUR",
+                                "end_time": "2027-03-28T05:52:13Z",
+                                "active": True,
+                                "percent_remaining": 100,
+                            },
+                        ],
                         "console_url": "https://console.cloud.google.com/billing/016E86-C3A925-EEF33A/credits",
                         "error": None,
                     },
@@ -308,6 +327,7 @@ class WebDashboardTests(unittest.TestCase):
         page = web.render_dashboard(payload)
         self.assertIn("$172.77 SGD", page)
         self.assertIn("€279.55 EUR", page)
+        self.assertEqual(page.count("Free Trial"), 1)
         self.assertIn("Balances are shown per account", page)
         self.assertNotIn("$452.32", page)
         jobs = {job["id"]: job for job in payload["jobs"]}
