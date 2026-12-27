@@ -57,7 +57,7 @@ class GcpCreditsTests(unittest.TestCase):
         now = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
         state = gcp_credits.run_once(
             now=now,
-            query_fn=lambda verb, **kw: payload(total=195.42),
+            fetch_fn=lambda: payload(total=195.42),
             notify_fn=self.notify,
         )
         self.assertFalse(state["alert"])
@@ -70,9 +70,9 @@ class GcpCreditsTests(unittest.TestCase):
 
     def test_alerts_once_then_cooldown_then_reminder_and_rearms(self):
         now = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
-        query = lambda verb, **kw: payload(total=40.0)
+        query = lambda: payload(total=40.0)
         state = gcp_credits.run_once(
-            now=now, query_fn=query, notify_fn=self.notify, cooldown_minutes=720
+            now=now, fetch_fn=query, notify_fn=self.notify, cooldown_minutes=720
         )
         self.assertTrue(state["alert"])
         self.assertEqual(len(self.sent), 1)
@@ -81,7 +81,7 @@ class GcpCreditsTests(unittest.TestCase):
 
         state = gcp_credits.run_once(
             now=now + timedelta(hours=1),
-            query_fn=query,
+            fetch_fn=query,
             notify_fn=self.notify,
             cooldown_minutes=720,
         )
@@ -91,7 +91,7 @@ class GcpCreditsTests(unittest.TestCase):
 
         state = gcp_credits.run_once(
             now=now + timedelta(hours=13),
-            query_fn=query,
+            fetch_fn=query,
             notify_fn=self.notify,
             cooldown_minutes=720,
         )
@@ -101,7 +101,7 @@ class GcpCreditsTests(unittest.TestCase):
 
         state = gcp_credits.run_once(
             now=now + timedelta(hours=14),
-            query_fn=lambda verb, **kw: payload(total=75.0),
+            fetch_fn=lambda: payload(total=75.0),
             notify_fn=self.notify,
             cooldown_minutes=720,
         )
@@ -110,7 +110,7 @@ class GcpCreditsTests(unittest.TestCase):
 
         state = gcp_credits.run_once(
             now=now + timedelta(hours=15),
-            query_fn=query,
+            fetch_fn=query,
             notify_fn=self.notify,
             cooldown_minutes=720,
         )
@@ -121,7 +121,7 @@ class GcpCreditsTests(unittest.TestCase):
         now = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
         state = gcp_credits.run_once(
             now=now,
-            query_fn=lambda verb, **kw: payload(total=40.0),
+            fetch_fn=lambda: payload(total=40.0),
             notify_fn=self.notify,
             threshold=20.0,
         )
@@ -140,11 +140,11 @@ class GcpCreditsTests(unittest.TestCase):
             },
         )
 
-        def failing(verb, **kw):
-            raise RuntimeError("t3 query failed")
+        def failing():
+            raise RuntimeError("credits service failed")
 
         state = gcp_credits.run_once(
-            now=now, query_fn=failing, notify_fn=self.notify
+            now=now, fetch_fn=failing, notify_fn=self.notify
         )
         self.assertFalse(state["alert"])
         self.assertEqual(state["reason"], "credit check failed")
@@ -157,7 +157,7 @@ class GcpCreditsTests(unittest.TestCase):
         now = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
         state = gcp_credits.run_once(
             now=now,
-            query_fn=lambda verb, **kw: payload(total=40.0),
+            fetch_fn=lambda: payload(total=40.0),
             notify_fn=self.notify,
             dry_run=True,
         )
@@ -180,7 +180,7 @@ class GcpCreditsTests(unittest.TestCase):
         t0 = datetime(2026, 12, 25, 8, tzinfo=timezone.utc)  # 09:00 Oslo
         state = gcp_credits.run_once(
             now=t0,
-            query_fn=lambda verb, **kw: payload(total=120.0),
+            fetch_fn=lambda: payload(total=120.0),
             notify_fn=self.notify,
             threshold=50.0,
         )
@@ -191,7 +191,7 @@ class GcpCreditsTests(unittest.TestCase):
         t1 = t0 + timedelta(hours=24)
         state = gcp_credits.run_once(
             now=t1,
-            query_fn=lambda verb, **kw: payload(total=100.0),
+            fetch_fn=lambda: payload(total=100.0),
             notify_fn=self.notify,
             threshold=50.0,
         )
@@ -210,7 +210,7 @@ class GcpCreditsTests(unittest.TestCase):
 
         state = gcp_credits.run_once(
             now=t1 + timedelta(hours=1),
-            query_fn=lambda verb, **kw: payload(total=99.0),
+            fetch_fn=lambda: payload(total=99.0),
             notify_fn=self.notify,
             threshold=50.0,
         )
@@ -251,7 +251,7 @@ class GcpCreditsTests(unittest.TestCase):
         )
         state = gcp_credits.run_once(
             now=t0,
-            query_fn=lambda verb, **kw: payload(total=100.0),
+            fetch_fn=lambda: payload(total=100.0),
             notify_fn=self.notify,
             threshold=50.0,
         )
@@ -260,7 +260,7 @@ class GcpCreditsTests(unittest.TestCase):
         # Same baseline at 09:00 Oslo sends the report.
         state = gcp_credits.run_once(
             now=t0 + timedelta(hours=1),
-            query_fn=lambda verb, **kw: payload(total=100.0),
+            fetch_fn=lambda: payload(total=100.0),
             notify_fn=self.notify,
             threshold=50.0,
         )
@@ -269,9 +269,62 @@ class GcpCreditsTests(unittest.TestCase):
 
     def test_fetch_credits_rejects_error_payload(self):
         with self.assertRaisesRegex(RuntimeError, "denied"):
-            gcp_credits.fetch_credits(lambda verb, **kw: {"error": "denied"})
+            gcp_credits.fetch_credits(lambda: {"error": "denied"})
         with self.assertRaisesRegex(RuntimeError, "total_remaining"):
-            gcp_credits.fetch_credits(lambda verb, **kw: {"ok": True})
+            gcp_credits.fetch_credits(lambda: {"ok": True})
+
+    def test_fetch_local_credits_reads_service_json(self):
+        import http.server
+        import json
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(handler):
+                body = json.dumps(payload(total=88.5)).encode()
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+
+            def log_message(handler, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/credits"
+        result = gcp_credits.fetch_credits(url=url)
+        self.assertEqual(result["total_remaining"], 88.5)
+        self.assertEqual(result["currency"], "SGD")
+
+    def test_fetch_local_credits_reports_service_error(self):
+        import http.server
+        import json
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(handler):
+                body = json.dumps({"ok": False, "error": "session expired"}).encode()
+                handler.send_response(503)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+
+            def log_message(handler, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/credits"
+        with self.assertRaisesRegex(RuntimeError, "session expired"):
+            gcp_credits.fetch_local_credits(url)
 
 
 if __name__ == "__main__":

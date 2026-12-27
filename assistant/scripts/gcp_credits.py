@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Warn when remaining Google Cloud trial credits fall below the threshold.
 
-The actual credit balance is read on the T3 VM (which holds the signed-in
-Cloud Console browser session) through the restricted SSH query key; this
-module runs on the free VM in the proactive daemon.
+The balance is read by the dedicated `gcp-credits` sidecar container in the
+same Oracle k3s pod (signed-in Cloud Console browser session) and exposed on
+the shared pod loopback at http://127.0.0.1:9320/credits. This module runs in
+the proactive worker and only handles state, alerts, and daily reports.
 """
 
 from __future__ import annotations
@@ -13,13 +14,14 @@ import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import t3_sentinel  # noqa: E402
 from assistant_common import (  # noqa: E402
     STATE_DIR,
     TIMEZONE,
@@ -44,11 +46,54 @@ CONSOLE_URL = (
     "https://console.cloud.google.com/billing/01B052-8966BC-5C53DA/credits"
     "?project=robust-helix-466315-c6"
 )
+CREDITS_URL = os.environ.get(
+    "GCP_CREDITS_URL", "http://127.0.0.1:9320/credits"
+)
+CREDITS_TIMEOUT_SECONDS = float(
+    os.environ.get("GCP_CREDITS_TIMEOUT_SECONDS", "120")
+)
 
 
-def fetch_credits(query_fn=None) -> dict:
-    runner = query_fn or t3_sentinel.query
-    payload = runner("gcp-credits", timeout=120)
+def fetch_local_credits(
+    url: str | None = None, timeout: float | None = None
+) -> dict:
+    target = url or CREDITS_URL
+    limit = CREDITS_TIMEOUT_SECONDS if timeout is None else timeout
+    request = urllib.request.Request(
+        target, headers={"Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=limit) as response:
+            body = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as error:
+        detail = ""
+        try:
+            detail = error.read().decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        try:
+            payload = json.loads(detail)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and payload.get("error"):
+            raise RuntimeError(str(payload["error"])) from error
+        snippet = " ".join(detail.split())[:300]
+        raise RuntimeError(
+            f"gcp-credits service returned HTTP {error.code}: {snippet or error.reason}"
+        ) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        reason = getattr(error, "reason", error)
+        raise RuntimeError(
+            f"gcp-credits service unreachable at {target}: {reason}"
+        ) from error
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("gcp-credits returned invalid JSON") from error
+
+
+def fetch_credits(fetch_fn=None, *, url: str | None = None) -> dict:
+    payload = fetch_fn() if fetch_fn is not None else fetch_local_credits(url)
     if not isinstance(payload, dict):
         raise RuntimeError("gcp-credits returned a non-object response")
     if payload.get("error"):
@@ -247,7 +292,7 @@ def evaluate(
 def run_once(
     *,
     now: datetime | None = None,
-    query_fn=None,
+    fetch_fn=None,
     notify_fn=notify,
     dry_run: bool = False,
     threshold: float | None = None,
@@ -281,7 +326,7 @@ def run_once(
         "report_sent": False,
     }
     try:
-        payload = fetch_credits(query_fn)
+        payload = fetch_credits(fetch_fn)
     except Exception as error:
         state["reason"] = "credit check failed"
         state["errors"].append(str(error))

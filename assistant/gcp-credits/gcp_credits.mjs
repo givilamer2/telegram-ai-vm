@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 // Read remaining Google Cloud credits from the signed-in Cloud Console session
-// in Chrome (via the Chrome DevTools protocol) and print one JSON object.
+// in Chromium (via the Chrome DevTools protocol) and return one JSON object.
 //
-// Runs on the T3 VM as givilamer2. The Cloud Console credits page loads its
-// data from an internal GraphQL endpoint that requires the signed-in Google
-// browser session; the public Cloud Billing API does not expose credit
-// balances. We open the credits page in a temporary tab, capture the
-// `creditsQuery` response, close the tab, and print the normalized result.
+// Runs in the Oracle k3s `gcp-credits` sidecar container. The Cloud Console
+// credits page loads its data from an internal GraphQL endpoint that requires
+// the signed-in Google browser session; the public Cloud Billing API does not
+// expose credit balances. We open the credits page in a temporary tab, capture
+// the `creditsQuery` response, close the tab, and return the normalized result.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { pathToFileURL } from "node:url";
 
 const BILLING_ACCOUNT =
   process.env.GCP_CREDITS_BILLING_ACCOUNT || "01B052-8966BC-5C53DA";
@@ -21,12 +22,12 @@ const TIMEOUT_MS = Number(process.env.GCP_CREDITS_TIMEOUT_MS || "60000");
 const CHROME_BIN =
   process.env.GCP_CREDITS_CHROME_BIN ||
   process.env.CHROME_BIN ||
-  "/opt/google/chrome/chrome";
+  "/usr/bin/chromium-headless-shell";
 const CHROME_PROFILE =
   process.env.GCP_CREDITS_CHROME_PROFILE ||
-  "/home/givilamer2/.local/share/songgen/data/profiles/default";
-const DISPLAY =
-  process.env.GCP_CREDITS_DISPLAY || process.env.DISPLAY || ":99";
+  "/var/lib/gcp-credits/profile";
+const HEADLESS = process.env.GCP_CREDITS_HEADLESS !== "0";
+const DISPLAY = process.env.GCP_CREDITS_DISPLAY || process.env.DISPLAY || "";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -56,26 +57,37 @@ function launchChrome() {
   } catch {
     throw new Error(`invalid GCP_CREDITS_CDP_URL: ${CDP_URL}`);
   }
-  const child = spawn(
-    CHROME_BIN,
-    [
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${CHROME_PROFILE}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-blink-features=AutomationControlled",
-      "--disable-backgrounding-occluded-windows",
-      "--disable-renderer-backgrounding",
-      "--disable-background-timer-throttling",
-      "--disk-cache-size=67108864",
-      "about:blank",
-    ],
-    {
-      env: { ...process.env, DISPLAY },
-      detached: true,
-      stdio: "ignore",
-    },
-  );
+  for (const name of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
+    try {
+      fs.rmSync(`${CHROME_PROFILE}/${name}`, { force: true });
+    } catch {
+      // Best effort cleanup of stale profile lock files after a container restart.
+    }
+  }
+  const env = { ...process.env };
+  if (DISPLAY) env.DISPLAY = DISPLAY;
+  const args = [
+    ...(HEADLESS ? ["--headless"] : []),
+    `--remote-debugging-port=${port}`,
+    "--remote-debugging-address=127.0.0.1",
+    `--user-data-dir=${CHROME_PROFILE}`,
+    "--no-sandbox",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-blink-features=AutomationControlled",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+    "--disk-cache-size=67108864",
+    "about:blank",
+  ];
+  const child = spawn(CHROME_BIN, args, {
+    env,
+    detached: true,
+    stdio: "ignore",
+  });
   child.unref();
 }
 
@@ -224,7 +236,7 @@ function normalizeCredits(entries) {
   return { total: round(total), currency, credits };
 }
 
-async function fetchCredits() {
+export async function fetchCredits() {
   await ensureChrome();
   const creditsUrl = `https://console.cloud.google.com/billing/${BILLING_ACCOUNT}/credits?project=${PROJECT}`;
   const tab = await openTab();
@@ -307,7 +319,9 @@ async function fetchCredits() {
           frame.url.includes("accounts.google.com")
         ) {
           rejectCredits(
-            new Error("Google session is not signed in; sign in on t3code Chrome"),
+            new Error(
+              "Google session is not signed in; sign in on the gcp-credits Chrome profile",
+            ),
           );
         }
       }
@@ -352,10 +366,16 @@ async function fetchCredits() {
   }
 }
 
-try {
-  const result = await fetchCredits();
-  console.log(JSON.stringify(result));
-} catch (error) {
-  console.error(`gcp-credits: ${error && error.message ? error.message : error}`);
-  process.exit(1);
+const isMain =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  try {
+    const result = await fetchCredits();
+    console.log(JSON.stringify(result));
+  } catch (error) {
+    console.error(
+      `gcp-credits: ${error && error.message ? error.message : error}`,
+    );
+    process.exit(1);
+  }
 }

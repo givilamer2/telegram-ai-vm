@@ -9,15 +9,15 @@ and GCP deploy jobs remain disabled in this repository.
 
 | Host | Process | Purpose |
 |---|---|---|
-| Oracle VM | `telegram-assistant` pod | `proactive` worker only: T3 sentinel/outbox, calendar sync/alerts, aurora, watches, GCP credits; no Telegram listener or agent |
+| Oracle VM | `telegram-assistant` pod (`proactive`) | T3 sentinel/outbox, calendar sync/alerts, aurora, watches, GCP credit alerts; no Telegram listener or agent |
+| Oracle VM | `telegram-assistant` pod (`gcp-credits` sidecar) | Headless Chromium + signed-in Cloud Console session; serves `GET /credits` on pod loopback `127.0.0.1:9320` |
 | Oracle VM | backup CronJob | Nightly state backup |
 | T3 VM | T3 Code | Projects, threads, coding agents, PRs, browser scrapers |
-| T3 VM | `assistant-t3-query` | Forced-command SSH helper for the sentinel |
-| T3 VM | `assistant-gcp-credits.mjs` | Reads the Cloud Console credit balance for the hourly GCP credit watch |
+| T3 VM | `assistant-t3-query` | Forced-command SSH helper for T3 thread/outbox state only |
 
-The Oracle VM does not run a VPN client, browser, or Docker. GitHub Copilot
-authentication uses the provider's device flow and its credentials are cached
-on the assistant's persistent state volume.
+The Oracle VM does not run host Docker or a host VPN client; app containers run
+in k3s. GitHub Copilot authentication uses the provider's device flow and its
+credentials are cached on the assistant's persistent state volume.
 
 ## Prerequisites
 
@@ -177,10 +177,11 @@ The deploy rolls back to `codex-telegram` if the new service is unhealthy.
 
 ## Outbound-only Telegram relay
 
-The active k3s deployment runs only the `proactive` container. The rendered
-Telegram channel keeps `enabled = false`, so ZeroClaw never starts a Telegram
-listener, never polls `getUpdates`, and never replies to inbound messages.
-There is no interactive agent, stream proxy, or reaction watcher in the pod.
+The active k3s deployment runs the `proactive` container plus the dedicated
+`gcp-credits` sidecar in the same pod. The rendered Telegram channel keeps
+`enabled = false`, so ZeroClaw never starts a Telegram listener, never polls
+`getUpdates`, and never replies to inbound messages. There is no interactive
+agent, stream proxy, or reaction watcher in the pod.
 
 Outbound alerts are still sent by `assistant-notify` through
 `zeroclaw channel send` (using the configured `telegram.home` block and the
@@ -204,15 +205,16 @@ project default.
 
 ## GCP trial credits watch
 
-`telegram-assistant-proactive` runs `gcp_credits.py` hourly. It calls the T3
-query key with `gcp-credits`; on T3, `/usr/local/bin/assistant-gcp-credits.mjs`
-opens the Cloud Console Billing Credits page in the signed-in Chrome session
-(CDP `127.0.0.1:9319`; it starts Chrome on the `songgen-xvfb` display `:99` if
-the endpoint is down), captures the page's `creditsQuery` response, closes the
-tab, and returns the active credits. The public Cloud Billing API does not
-expose remaining credit balances, so the signed-in browser session is the data
-source. The helper is installed by `assistant/t3/install.sh`; rerun that on T3
-after pulling changes.
+`proactive` runs `gcp_credits.py` hourly and calls the local `gcp-credits`
+sidecar on the shared pod loopback (`GCP_CREDITS_URL`, default
+`http://127.0.0.1:9320/credits`). The sidecar runs headless Chromium
+(`chromium-headless-shell`) with a persistent signed-in Cloud Console profile
+mounted at `/var/lib/gcp-credits/profile` on Oracle. On request it opens the
+Cloud Console Billing Credits page in a temporary tab over CDP
+(`127.0.0.1:9319`), captures the page's `creditsQuery` response, closes the
+tab, and returns the normalized active credits. The public Cloud Billing API
+does not expose remaining credit balances, so the signed-in browser session is
+the data source. No T3 host or SSH key is involved in the credit check.
 
 The check sums active credits in the billing currency (SGD), records the result
 in `state/gcp-credits.json`, appends each hourly balance to
@@ -220,8 +222,8 @@ in `state/gcp-credits.json`, appends each hourly balance to
 warning when the total drops below **$50**, then at most one reminder every
 **12 hours** while it stays below. It re-arms when the total returns above $50.
 Tune with `GCP_CREDITS_THRESHOLD` and `GCP_CREDITS_COOLDOWN_MINUTES` in the
-proactive service environment. The bot can also check on demand with
-`assistant-gcp-credits` on the free VM; it prints the raw JSON.
+proactive service environment. The `assistant-gcp-credits` wrapper inside the
+pod prints the raw JSON.
 
 At the first check at or after **09:00 Europe/Oslo**, once per local day, it
 also sends a daily report with the current balance, each credit's remaining
@@ -231,9 +233,20 @@ history sample nearest 24 hours earlier). The first daily report is sent once
 Tune the hour with `GCP_CREDITS_REPORT_HOUR` and keep more history with
 `GCP_CREDITS_HISTORY_DAYS`.
 
-If the Google session expires, the check fails and logs to
-`journalctl -u telegram-assistant-proactive`, without sending a false warning.
-Sign the Chrome profile on T3 back into Google Cloud to restore it.
+If the Google session expires, the check fails and logs in the `proactive`
+container without sending a false warning. Sign the persistent Chrome profile
+(`/var/lib/gcp-credits/profile` on Oracle) back into Google Cloud to restore
+it.
+
+## Container images
+
+- `assistant/Dockerfile` builds the Python + ZeroClaw assistant image
+  (`linux/arm64`; built natively on `t3spot` and imported into Oracle k3s
+  containerd).
+- `assistant/gcp-credits/Dockerfile` builds the Node + Chromium `gcp-credits`
+  sidecar image (`linux/arm64`).
+- Deployment manifests and image tags are pinned in
+  [`givilamer2/oracle-vm`](https://github.com/givilamer2/oracle-vm).
 
 ## Skills
 
@@ -267,9 +280,10 @@ Common failures:
 - **T3 MCP 401**: regenerate the token and re-render config.
 - **T3 query denied**: the query public key is missing or lacks the forced
   command; rerun `assistant/t3/install.sh`.
-- **GCP credit check failed**: the signed-in Chrome at `127.0.0.1:9319` on T3
-  is missing or its Google session expired; open the Cloud Console credits page
-  in that profile, or check `journalctl -u telegram-assistant-proactive`.
+- **GCP credit check failed**: inspect logs from the `gcp-credits` sidecar
+  (`kubectl -n telegram-assistant logs deploy/telegram-assistant -c gcp-credits`)
+  and verify the signed-in Chrome profile at `/var/lib/gcp-credits/profile` on
+  Oracle; if the Google session expired, sign it back into Cloud Console.
 - **Copilot authentication required**: inspect
   `kubectl -n telegram-assistant logs deploy/telegram-assistant -c zeroclaw`
   for the GitHub device verification URL/code, then complete authorization

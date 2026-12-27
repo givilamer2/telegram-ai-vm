@@ -173,20 +173,15 @@ EOF
 chmod 0755 /usr/local/bin/assistant-t3-housekeeping
 chown root:root /usr/local/bin/assistant-t3-housekeeping
 
-# On-demand GCP credit balance via the same restricted query key. The
-# proactive daemon also uses the query key directly for its hourly check.
-cat > /usr/local/bin/assistant-gcp-credits <<EOF
+# On-demand GCP credit balance from the local gcp-credits sidecar.
+cat > /usr/local/bin/assistant-gcp-credits <<'EOF'
 #!/bin/sh
 set -eu
-if [ "\${1:-}" != "" ]; then
+if [ "${1:-}" != "" ]; then
   echo "usage: assistant-gcp-credits" >&2
   exit 2
 fi
-exec ssh -i "$STATE/.ssh/t3_query" \\
-  -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 \\
-  -o StrictHostKeyChecking=yes \\
-  -o UserKnownHostsFile="$STATE/.ssh/known_hosts" \\
-  "$T3_USER@$T3_HOST" gcp-credits
+exec curl -fsS "${GCP_CREDITS_URL:-http://127.0.0.1:9320/credits}"
 EOF
 chmod 0755 /usr/local/bin/assistant-gcp-credits
 chown root:root /usr/local/bin/assistant-gcp-credits

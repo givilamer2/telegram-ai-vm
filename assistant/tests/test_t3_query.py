@@ -79,39 +79,10 @@ class T3QueryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.outbox / "sent" / "one.json").exists())
 
-    def test_gcp_credits(self):
-        helper = self.root / "gcp-credits"
-        helper.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json\n"
-            "print(json.dumps({'ok': True, 'total_remaining': 195.42, "
-            "'currency': 'SGD'}))\n",
-            encoding="utf-8",
-        )
-        helper.chmod(0o755)
-        result = self.run_query(
-            "gcp-credits", {"T3_GCP_CREDITS_BIN": str(helper)}
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        payload = json.loads(result.stdout)
-        self.assertEqual(payload["total_remaining"], 195.42)
-        self.assertEqual(payload["currency"], "SGD")
-
-    def test_gcp_credits_failure(self):
-        helper = self.root / "gcp-credits-fail"
-        helper.write_text(
-            "#!/bin/sh\n"
-            "echo 'session expired' >&2\n"
-            "exit 1\n",
-            encoding="utf-8",
-        )
-        helper.chmod(0o755)
-        result = self.run_query(
-            "gcp-credits", {"T3_GCP_CREDITS_BIN": str(helper)}
-        )
-        self.assertEqual(result.returncode, 1)
-        payload = json.loads(result.stdout)
-        self.assertIn("session expired", payload["error"])
+    def test_gcp_credits_removed_from_t3_query(self):
+        result = self.run_query("gcp-credits")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["error"], "denied")
 
     def test_reap_chromium(self):
         fake_reaper = self.root / "reaper"
