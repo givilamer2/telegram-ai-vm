@@ -181,6 +181,8 @@ class HorizonNewsTests(unittest.TestCase):
         self.assertIn('class="main-content"', page)
         self.assertIn('href="/news/assets/style.css"', page)
         self.assertIn('href="/news/assets/horizon.css"', page)
+        self.assertIn('href="/news/assets/horizon-dark.css"', page)
+        self.assertIn('meta name="theme-color" content="#1a1726"', page)
         self.assertIn('src="/news/assets/horizon.js"', page)
         self.assertIn('href="/news/archive"', page)
         self.assertNotIn("<script>alert(1)</script>", page)
@@ -232,6 +234,12 @@ class HorizonNewsTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertIn("text/css", response.headers["Content-Type"])
             self.assertIn(".page-header", response.read().decode())
+        with urlopen(base + "/news/assets/horizon-dark.css") as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("text/css", response.headers["Content-Type"])
+            dark_css = response.read().decode()
+            self.assertIn("color-scheme: dark", dark_css)
+            self.assertIn("--hz-bg: #1a1726", dark_css)
         with urlopen(base + "/news/assets/horizon.js") as response:
             self.assertEqual(response.status, 200)
             self.assertIn("javascript", response.headers["Content-Type"])

@@ -35,6 +35,7 @@ DASHBOARD_CSS = WEB_DIR / "dashboard.css"
 HORIZON_ASSETS = {
     "/news/assets/style.css": ("style.css", "text/css; charset=utf-8"),
     "/news/assets/horizon.css": ("horizon.css", "text/css; charset=utf-8"),
+    "/news/assets/horizon-dark.css": ("horizon-dark.css", "text/css; charset=utf-8"),
     "/news/assets/horizon.js": ("horizon.js", "text/javascript; charset=utf-8"),
 }
 HORIZON_TAGLINE = "AI-curated daily digest of tech and research news"
@@ -932,7 +933,7 @@ def _horizon_page(
     <title>{_e(title)}</title>
     <meta name="description" content="{_e(description)}">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#157878">
+    <meta name="theme-color" content="#1a1726">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="preconnect" href="https://fonts.gstatic.com">
     <link rel="preload" href="https://fonts.googleapis.com/css?family=Open+Sans:400,700&amp;display=swap" as="style" type="text/css" crossorigin>
@@ -941,11 +942,11 @@ def _horizon_page(
     <link rel="apple-touch-icon" href="{HORIZON_FAVICON}">
     <link rel="shortcut icon" href="{HORIZON_FAVICON}">
     <link rel="stylesheet" href="/news/assets/horizon.css">
+    <link rel="stylesheet" href="/news/assets/horizon-dark.css">
     <style>
 .rss-icon{{opacity:.6;color:inherit;margin-inline-start:12px;vertical-align:middle;text-decoration:none;transition:all .2s}}
 .rss-icon:hover{{opacity:1;color:#f26522}}
 .rss-icon svg{{width:0.9em;height:0.9em;display:inline-block}}
-@media(prefers-color-scheme:dark){{body{{background:#1a1726!important;color:#e8e4f0!important}}}}
 </style>
     <script src="/news/assets/horizon.js" defer></script>
   </head>

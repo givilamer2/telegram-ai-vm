@@ -1,0 +1,63 @@
+/* Forced dark theme for the Horizon news pages. Layout comes from style.css and horizon.css. */
+:root {
+  color-scheme: dark;
+  --hz-bg: #1a1726;
+  --hz-surface: #231f33;
+  --hz-border: #342f4a;
+  --hz-text: #e8e4f0;
+  --hz-text-muted: #9a94ac;
+  --hz-link: #f0a848;
+  --hz-code-bg: #211d30;
+  --hz-accent: #e87040;
+}
+
+html {
+  background-color: var(--hz-bg);
+}
+
+body {
+  background-color: var(--hz-bg) !important;
+  color: var(--hz-text) !important;
+}
+
+.main-content blockquote {
+  color: var(--hz-text-muted);
+  border-left-color: var(--hz-border);
+}
+
+.main-content > blockquote:first-of-type {
+  border-inline-start-color: var(--hz-accent);
+  color: var(--hz-text-muted);
+}
+
+.main-content hr {
+  background-color: var(--hz-border);
+}
+
+.main-content kbd {
+  background-color: var(--hz-code-bg);
+  border-color: var(--hz-border);
+  color: var(--hz-text);
+}
+
+.main-content table th,
+.main-content table td {
+  border-color: var(--hz-border);
+}
+
+.main-content details {
+  border-color: var(--hz-border);
+}
+
+.tag-line code {
+  background: #342f4a !important;
+  color: var(--hz-link) !important;
+}
+
+.site-footer {
+  border-top-color: var(--hz-border);
+}
+
+.site-footer-credits {
+  color: var(--hz-text-muted);
+}
