@@ -60,8 +60,8 @@ class CompletedIssuesTests(unittest.TestCase):
         }
         calls = []
 
-        def search_fn(query):
-            calls.append(query)
+        def search_fn(query, page=1):
+            calls.append((query, page))
             return payload
 
         state = completed_issues.fetch_completed_issues(
@@ -72,7 +72,8 @@ class CompletedIssuesTests(unittest.TestCase):
             search_fn=search_fn,
         )
         self.assertEqual(len(calls), 1)
-        self.assertIn("author:givilamer2", calls[0])
+        self.assertIn("author:givilamer2", calls[0][0])
+        self.assertEqual(calls[0][1], 1)
         self.assertEqual(state["login"], "givilamer2")
         self.assertEqual(state["window_days"], 30)
         self.assertEqual(state["total_count"], 6)
@@ -84,6 +85,31 @@ class CompletedIssuesTests(unittest.TestCase):
         self.assertEqual(newest["closed_at"], "2026-12-27T19:30:00+00:00")
         self.assertEqual(newest["author"], "givilamer2")
         self.assertEqual(newest["labels"], ["dashboard"])
+
+    def test_fetches_all_pages_without_default_truncation(self):
+        first_page = [
+            search_item(index, "2026-12-27T18:00:00Z")
+            for index in range(1, 101)
+        ]
+        second_page = [search_item(101, "2026-12-27T19:00:00Z", title="Newest")]
+        pages = []
+
+        def search_fn(query, page=1):
+            pages.append(page)
+            if page == 1:
+                return {"total_count": 101, "items": first_page}
+            return {"total_count": 101, "items": second_page}
+
+        state = completed_issues.fetch_completed_issues(
+            login="givilamer2",
+            days=30,
+            now=self.now,
+            search_fn=search_fn,
+        )
+        self.assertEqual(pages, [1, 2])
+        self.assertEqual(len(state["issues"]), 101)
+        self.assertEqual(state["issues"][0]["title"], "Newest")
+        self.assertEqual(state["total_count"], 101)
 
     def test_missing_token_is_an_error(self):
         old = completed_issues.github_token

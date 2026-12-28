@@ -138,8 +138,6 @@ def _safe_watch(spec: dict) -> dict | None:
         display_url = parsed.netloc + parsed.path
     else:
         display_url = raw_url
-    if len(display_url) > 120:
-        display_url = display_url[:117] + "…"
     condition = spec.get("condition") if isinstance(spec.get("condition"), dict) else {}
     value = condition.get("value")
     return {
@@ -149,7 +147,7 @@ def _safe_watch(spec: dict) -> dict | None:
         "source_type": str(source.get("type") or extract.get("type") or "http"),
         "url": display_url,
         "condition": str(condition.get("operator") or "changed"),
-        "condition_value": None if value is None else str(value)[:120],
+        "condition_value": None if value is None else str(value),
         "cooldown_minutes": int(spec.get("cooldown_minutes") or 360),
         "schedule_minutes": int(spec.get("schedule_minutes") or 15),
     }
@@ -303,10 +301,8 @@ def _gcp_status(state_path: Path) -> dict:
         "below_threshold": bool(state.get("below_threshold", False)),
         "credits": credits,
         "accounts": accounts,
-        "history": history[-240:],
-        "history_by_currency": {
-            cur: series[-240:] for cur, series in history_by_currency.items()
-        },
+        "history": history,
+        "history_by_currency": history_by_currency,
         "last_alert_at": state.get("last_alert_at"),
         "last_report_date": state.get("last_report_date"),
         "last_report_drain": state.get("last_report_drain"),
@@ -348,7 +344,7 @@ def _calendar_status(state_path: Path, calendars_file: Path, now: datetime) -> d
         "configured": configured,
         "generated_at": state.get("generated_at"),
         "window_end": state.get("window_end"),
-        "events": events[:60],
+        "events": events,
         "errors": state.get("errors") if isinstance(state.get("errors"), list) else [],
     }
 
@@ -401,7 +397,7 @@ def _t3_status(state_path: Path) -> dict:
         "thread_notifications": _thread_notifications_enabled(),
         "snapshot_updated_at": snapshot.get("updated_at"),
         "stats": stats,
-        "threads": threads[:12],
+        "threads": threads,
         "thread_count": len(threads),
     }
 
@@ -1016,7 +1012,7 @@ def render_horizon_archive(summary_dir: Path | str | None = None) -> str:
     digests = _horizon_digests(summary_dir)
     rows = "\n".join(
         f'  <li><a href="/news/{_e(digest_date)}">{_e(digest_date)}</a></li>'
-        for digest_date, _ in digests[:60]
+        for digest_date, _ in digests
     )
     if digests:
         body = (
@@ -1101,7 +1097,7 @@ def render_dashboard(status: dict) -> str:
     if gcp_errors:
         error_block = (
             '<p class="error-text">Credit check failed: '
-            + _e("; ".join(str(item) for item in gcp_errors[:2]))
+            + _e("; ".join(str(item) for item in gcp_errors))
             + "</p>"
         )
     if multi_account:
@@ -1203,7 +1199,7 @@ def render_dashboard(status: dict) -> str:
     if calendar_errors:
         calendar_body += (
             '<p class="error-text">Feed errors: '
-            + _e("; ".join(str(item.get("calendar") or "calendar") + ": " + str(item.get("error") or "") for item in calendar_errors[:3]))
+            + _e("; ".join(str(item.get("calendar") or "calendar") + ": " + str(item.get("error") or "") for item in calendar_errors))
             + "</p>"
         )
     calendar_feeds = calendar.get("configured") or []
@@ -1256,7 +1252,7 @@ def render_dashboard(status: dict) -> str:
         if aurora_errors:
             aurora_body += (
                 '<p class="error-text">Data errors: '
-                + _e("; ".join(str(item) for item in aurora_errors[:2]))
+                + _e("; ".join(str(item) for item in aurora_errors))
                 + "</p>"
             )
 
@@ -1282,12 +1278,8 @@ def render_dashboard(status: dict) -> str:
   <p class="thread-meta">{_time_element(thread.get("updatedAt"), now)}{link}</p>
 </li>'''
             )
-        count_note = ""
-        total = int(t3.get("thread_count") or len(t3_threads))
-        if total > len(t3_threads):
-            count_note = f" Showing {len(t3_threads)} of {total} recent threads."
         t3_body = (
-            f'<p class="note">Snapshot saved {_time_element(t3.get("snapshot_updated_at"), now)}.{_e(count_note)}</p>'
+            f'<p class="note">Snapshot saved {_time_element(t3.get("snapshot_updated_at"), now)}.</p>'
             '<ul class="thread-list">'
             + "".join(thread_rows)
             + "</ul>"

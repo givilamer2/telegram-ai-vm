@@ -32,7 +32,7 @@ from assistant_common import (  # noqa: E402
 
 DEFAULT_LOGIN = "givilamer2"
 DEFAULT_DAYS = 30
-DEFAULT_LIMIT = 50
+DEFAULT_LIMIT = 0  # 0 fetches every page instead of truncating the dashboard list
 STATE_FILE = "completed-issues.json"
 SEARCH_URL = "https://api.github.com/search/issues"
 
@@ -53,7 +53,7 @@ def configured_days() -> int:
 
 def configured_limit() -> int:
     try:
-        return max(1, int(os.environ.get("GITHUB_ISSUES_LIMIT") or secret("GITHUB_ISSUES_LIMIT", str(DEFAULT_LIMIT))))
+        return max(0, int(os.environ.get("GITHUB_ISSUES_LIMIT") or secret("GITHUB_ISSUES_LIMIT", str(DEFAULT_LIMIT))))
     except (TypeError, ValueError):
         return DEFAULT_LIMIT
 
@@ -70,13 +70,14 @@ def build_query(login: str, since: datetime) -> str:
     )
 
 
-def _search_issues(query: str, token: str, timeout: float = 20) -> dict:
+def _search_issues(query: str, token: str, page: int = 1, timeout: float = 20) -> dict:
     params = urllib.parse.urlencode(
         {
             "q": query,
             "sort": "updated",
             "order": "desc",
             "per_page": 100,
+            "page": max(1, int(page)),
         }
     )
     request = urllib.request.Request(
@@ -166,7 +167,7 @@ def fetch_completed_issues(
         current = current.replace(tzinfo=timezone.utc)
     user = str(login or configured_login()).strip() or DEFAULT_LOGIN
     window_days = configured_days() if days is None else max(1, int(days))
-    max_items = configured_limit() if limit is None else max(1, int(limit))
+    max_items = configured_limit() if limit is None else max(0, int(limit))
     since = current - timedelta(days=window_days)
     query = build_query(user, since)
     if search_fn is None:
@@ -175,21 +176,39 @@ def fetch_completed_issues(
             raise RuntimeError(
                 "GitHub token is not configured (set GITHUB_TOKEN in secrets.env)"
             )
-        search_fn = lambda q: _search_issues(q, resolved_token)  # noqa: E731
-    payload = search_fn(query)
-    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
-        raise RuntimeError("GitHub issue search returned an unexpected response")
+        search_fn = lambda q, page=1: _search_issues(q, resolved_token, page=page)  # noqa: E731
+    per_page = 100
+    raw_items: list = []
+    total_count = 0
+    page = 1
+    while True:
+        payload = search_fn(query, page)
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise RuntimeError("GitHub issue search returned an unexpected response")
+        if page == 1:
+            try:
+                total_count = int(payload.get("total_count") or 0)
+            except (TypeError, ValueError):
+                total_count = 0
+        items = payload["items"]
+        raw_items.extend(items)
+        if not items or len(items) < per_page:
+            break
+        if max_items and len(raw_items) >= max_items:
+            break
+        if total_count and len(raw_items) >= total_count:
+            break
+        if page * per_page >= 1000:
+            break
+        page += 1
     issues = []
-    for item in payload["items"]:
+    for item in raw_items:
         cleaned = _clean_issue(item, since)
         if cleaned is not None:
             issues.append(cleaned)
     issues.sort(key=lambda item: item["closed_at"], reverse=True)
-    issues = issues[:max_items]
-    try:
-        total_count = int(payload.get("total_count") or 0)
-    except (TypeError, ValueError):
-        total_count = 0
+    if max_items:
+        issues = issues[:max_items]
     return {
         "checked_at": current.astimezone(timezone.utc).isoformat(),
         "login": user,

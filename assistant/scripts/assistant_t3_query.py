@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,10 @@ OUTBOX_DIR = Path(os.environ.get("T3_OUTBOX_DIR", str(Path.home() / ".assistant/
 T3_BIN = os.environ.get("T3_BIN") or shutil.which("t3") or str(
     Path.home() / ".local/bin/t3"
 )
+T3_CONTAINER = os.environ.get("T3_CONTAINER", "devbox")
+T3_CONTAINER_USER = os.environ.get("T3_CONTAINER_USER", "dev")
+T3_CONTAINER_HOME = os.environ.get("T3_CONTAINER_HOME", "/home/dev")
+_CONTAINER_T3_BINS: dict[str, str | None] = {}
 REAPER_BIN = os.environ.get(
     "T3_REAPER_BIN", "/usr/local/bin/assistant-reap-chromium"
 )
@@ -65,10 +70,70 @@ def load_projects() -> list[str]:
     return [path for path in cleaned if Path(path).is_dir()]
 
 
+def _container_t3_bin(docker: str, container: str) -> str | None:
+    if container in _CONTAINER_T3_BINS:
+        return _CONTAINER_T3_BINS[container]
+    binary = os.environ.get("T3_CONTAINER_BIN", "").strip()
+    if not binary:
+        command = (
+            f"ls -1t {shlex.quote(T3_CONTAINER_HOME)}/.t3/runtime/versions/*/t3 "
+            "2>/dev/null | head -1"
+        )
+        try:
+            result = subprocess.run(
+                [
+                    docker,
+                    "exec",
+                    "-u",
+                    T3_CONTAINER_USER,
+                    "-e",
+                    f"HOME={T3_CONTAINER_HOME}",
+                    container,
+                    "sh",
+                    "-lc",
+                    command,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+        if result is not None and result.returncode == 0:
+            binary = result.stdout.strip()
+    _CONTAINER_T3_BINS[container] = binary or None
+    return _CONTAINER_T3_BINS[container]
+
+
+def t3_command(args: list[str], cwd: Path) -> list[str]:
+    if Path(T3_BIN).is_file():
+        return [T3_BIN, *args]
+    docker = shutil.which("docker")
+    if docker:
+        binary = _container_t3_bin(docker, T3_CONTAINER)
+        if binary:
+            return [
+                docker,
+                "exec",
+                "-u",
+                T3_CONTAINER_USER,
+                "-e",
+                f"HOME={T3_CONTAINER_HOME}",
+                "-w",
+                str(cwd),
+                T3_CONTAINER,
+                binary,
+                *args,
+            ]
+    return [T3_BIN, *args]
+
+
 def run_t3(args: list[str], cwd: Path) -> dict | list | None:
+    command = t3_command(args, cwd)
     try:
         result = subprocess.run(
-            [T3_BIN, *args],
+            command,
             cwd=str(cwd),
             check=False,
             capture_output=True,
@@ -91,6 +156,112 @@ def run_t3(args: list[str], cwd: Path) -> dict | list | None:
         return None
 
 
+def _state_db_candidates(projects: list[str]) -> list[Path]:
+    candidates: list[Path] = []
+    configured = os.environ.get("T3_STATE_DB", "").strip()
+    if configured:
+        candidates.append(Path(configured))
+    for project in projects:
+        path = Path(project)
+        for parent in (path, *path.parents):
+            candidates.append(parent / "userdata" / "statev2.sqlite")
+    candidates.extend(
+        [
+            Path("/srv/devbox/t3/userdata/statev2.sqlite"),
+            Path.home() / ".t3" / "userdata" / "statev2.sqlite",
+        ]
+    )
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if candidate.is_file():
+                unique.append(candidate)
+        except OSError:
+            continue
+    return unique
+
+
+def _open_state_db(projects: list[str]) -> sqlite3.Connection | None:
+    for path in _state_db_candidates(projects):
+        try:
+            connection = sqlite3.connect(
+                f"file:{path}?mode=ro", uri=True, timeout=5
+            )
+            connection.execute("SELECT 1").fetchone()
+            return connection
+        except sqlite3.Error:
+            continue
+    return None
+
+
+def _first_user_text(connection: sqlite3.Connection, thread_id: str) -> str:
+    try:
+        rows = connection.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_messages "
+            "WHERE thread_id = ? AND role = 'user' ORDER BY created_at LIMIT 20",
+            (thread_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    fallback = ""
+    for (payload_json,) in rows:
+        try:
+            payload = json.loads(payload_json or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            continue
+        if not fallback:
+            fallback = text
+        if str(payload.get("createdBy") or "") == "user":
+            return text
+    if fallback:
+        return fallback
+    try:
+        row = connection.execute(
+            "SELECT text FROM projection_thread_messages "
+            "WHERE thread_id = ? AND role = 'user' ORDER BY created_at LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row and row[0]:
+        return str(row[0]).strip()
+    return ""
+
+
+def enrich_titles(items: list, projects: list[str]) -> list:
+    truncated = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and str(item.get("threadId") or "")
+        and str(item.get("title") or "").endswith(("...", "…"))
+    ]
+    if not truncated:
+        return items
+    connection = _open_state_db(projects)
+    if connection is None:
+        return items
+    try:
+        for item in truncated:
+            text = _first_user_text(connection, str(item["threadId"]))
+            if not text:
+                continue
+            title = re.sub(r"\s+", " ", text).strip()
+            if title:
+                item["title"] = title
+    finally:
+        connection.close()
+    return items
+
+
 def recent(thread: dict) -> bool:
     stamp = thread.get("updatedAt") or thread.get("createdAt")
     if not stamp:
@@ -105,8 +276,9 @@ def recent(thread: dict) -> bool:
 
 
 def threads() -> None:
+    projects = load_projects()
     merged: dict[str, dict] = {}
-    for project in load_projects():
+    for project in projects:
         data = run_t3(["thread", "list", "--json"], Path(project))
         if not isinstance(data, list):
             continue
@@ -125,6 +297,7 @@ def threads() -> None:
         key=lambda item: item.get("updatedAt", ""),
         reverse=True,
     )
+    enrich_titles(ordered, projects)
     emit(ordered)
 
 
@@ -138,6 +311,7 @@ def thread_detail(thread_id: str) -> None:
             Path(project),
         )
         if isinstance(data, dict) and data.get("thread"):
+            enrich_titles([data["thread"]], projects)
             emit(data)
             return
     fail("thread not found", 3)

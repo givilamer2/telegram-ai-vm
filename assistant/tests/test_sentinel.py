@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -134,7 +135,10 @@ class SentinelTests(unittest.TestCase):
             )
         self.assertEqual(stats["notified"], 0)
         self.assertEqual(self.sent, [])
-        self.assertFalse((self.root / "t3.json").exists())
+        snapshot = json.loads((self.root / "t3.json").read_text(encoding="utf-8"))
+        self.assertEqual(snapshot["threads"][0]["threadId"], self.threads[0]["threadId"])
+        self.assertEqual(snapshot["stats"]["seen"], 1)
+        self.assertEqual(snapshot["stats"]["notified"], 0)
 
     def test_disabled_thread_updates_still_forward_outbox(self):
         self.outbox = [{"name": "finding.json", "payload": {"text": "New bug found"}}]

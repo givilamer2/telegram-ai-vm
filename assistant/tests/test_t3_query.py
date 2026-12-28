@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,47 @@ class T3QueryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
         self.assertEqual(payload[0]["threadId"], UUID)
+
+    def test_threads_restore_full_titles_from_first_user_message(self):
+        full_text = "A long task title that must not be truncated on the dashboard"
+        self.fake_t3.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            f"thread = {{'threadId': '{UUID}', 'status': 'completed', "
+            f"'updatedAt': '{datetime.now(timezone.utc).isoformat()}', "
+            "'title': 'A long task title that must not be tr...', "
+            "'link': 'https://t3/thread'}\n"
+            "if args[:2] == ['thread', 'list']:\n"
+            "    print(json.dumps([thread]))\n"
+            "elif args[:2] == ['thread', 'show']:\n"
+            "    print(json.dumps({'thread': thread, 'messages': []}))\n"
+            "else:\n"
+            "    print(json.dumps([]))\n",
+            encoding="utf-8",
+        )
+        self.fake_t3.chmod(0o755)
+        state_db = self.root / "statev2.sqlite"
+        connection = sqlite3.connect(state_db)
+        connection.execute(
+            "CREATE TABLE orchestration_v2_projection_messages "
+            "(thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?)",
+            (
+                UUID,
+                "user",
+                "2026-01-01T10:00:00Z",
+                json.dumps({"createdBy": "user", "text": full_text}),
+            ),
+        )
+        connection.commit()
+        connection.close()
+        result = self.run_query("threads", {"T3_STATE_DB": str(state_db)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload[0]["title"], full_text)
 
     def test_thread_detail(self):
         result = self.run_query(f"thread {UUID}")

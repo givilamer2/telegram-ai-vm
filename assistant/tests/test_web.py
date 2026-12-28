@@ -252,6 +252,86 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("Dashboard &lt;script&gt;", page)
         self.assertNotIn("Dashboard <script>", page)
 
+    def test_dashboard_does_not_truncate_threads_watches_events_or_issues(self):
+        threads = [
+            {
+                "threadId": f"t{index}",
+                "title": f"Full thread title number {index} " + "with details " * 12,
+                "status": "completed",
+                "updatedAt": f"2026-12-27T19:{index:02d}:00Z",
+                "link": f"https://app.t3.codes/threads/x/t{index}",
+            }
+            for index in range(15)
+        ]
+        write_json(
+            self.state / "t3.json",
+            {"updated_at": self.now.isoformat(), "threads": threads, "stats": {}},
+        )
+        long_path = "very-long-path/" * 12 + "feed.xml"
+        long_value = "watch-condition-" * 20
+        write_json(
+            self.state / "watches.json",
+            [
+                {
+                    "id": "long-watch",
+                    "enabled": True,
+                    "source": {"type": "rss", "url": f"https://example.com/{long_path}"},
+                    "condition": {"operator": "contains", "value": long_value},
+                    "cooldown_minutes": 60,
+                }
+            ],
+        )
+        events = [
+            {
+                "uid": f"e{index}",
+                "summary": f"Event number {index}",
+                "calendar": "Personal",
+                "start": f"2026-12-28T{9 + index // 60:02d}:{index % 60:02d}:00+01:00",
+                "end": f"2026-12-28T{10 + index // 60:02d}:{index % 60:02d}:00+01:00",
+                "all_day": False,
+            }
+            for index in range(65)
+        ]
+        write_json(
+            self.state / "calendar.json",
+            {"generated_at": self.now.isoformat(), "events": events, "errors": []},
+        )
+        issues = [
+            {
+                "number": index,
+                "title": f"Completed issue number {index}",
+                "url": f"https://github.com/givilamer2/telegram-ai-vm/issues/{index}",
+                "repository": "givilamer2/telegram-ai-vm",
+                "closed_at": f"2026-12-27T18:{index:02d}:00Z",
+            }
+            for index in range(1, 56)
+        ]
+        write_json(
+            self.state / "completed-issues.json",
+            {
+                "checked_at": self.now.isoformat(),
+                "login": "givilamer2",
+                "window_days": 30,
+                "total_count": 55,
+                "issues": issues,
+            },
+        )
+        payload = self.status()
+        self.assertEqual(len(payload["t3"]["threads"]), 15)
+        self.assertEqual(payload["t3"]["thread_count"], 15)
+        self.assertEqual(len(payload["calendar"]["events"]), 65)
+        self.assertEqual(len(payload["completed_issues"]["issues"]), 55)
+        self.assertEqual(payload["watches"]["specs"][0]["url"], f"example.com/{long_path}")
+        self.assertEqual(payload["watches"]["specs"][0]["condition_value"], long_value)
+        page = web.render_dashboard(payload)
+        self.assertNotIn("Showing 12 of", page)
+        self.assertIn(threads[0]["title"], page)
+        self.assertIn(threads[-1]["title"], page)
+        self.assertIn(f"example.com/{long_path}", page)
+        self.assertIn(long_value, page)
+        self.assertIn("Event number 64", page)
+        self.assertIn("Completed issue number 55", page)
+
     def test_completed_issues_drop_unsafe_links_and_sort_newest_first(self):
         write_json(
             self.state / "completed-issues.json",

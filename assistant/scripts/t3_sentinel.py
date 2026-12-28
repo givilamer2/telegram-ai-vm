@@ -203,109 +203,120 @@ def run_once(
         thread_notifications = thread_notifications_enabled()
     stats = {"seen": 0, "notified": 0, "baselined": 0, "errors": 0}
     threads = []
+    threads_loaded = False
+    try:
+        threads = query_fn("threads")
+        if not isinstance(threads, list):
+            raise RuntimeError("threads query did not return a list")
+        threads_loaded = True
+    except RuntimeError as error:
+        log(f"threads query failed: {error}")
+        stats["errors"] += 1
+        threads = []
     if thread_notifications:
-        try:
-            threads = query_fn("threads")
-            if not isinstance(threads, list):
-                raise RuntimeError("threads query did not return a list")
-        except RuntimeError as error:
-            log(f"threads query failed: {error}")
-            stats["errors"] += 1
-            threads = []
-    existing_count = db.execute("SELECT COUNT(*) FROM threads").fetchone()[0]
-    if baseline is None:
-        baseline = existing_count == 0
+        existing_count = db.execute("SELECT COUNT(*) FROM threads").fetchone()[0]
+        if baseline is None:
+            baseline = existing_count == 0
 
-    for thread in threads:
-        if not isinstance(thread, dict) or not thread.get("threadId"):
-            continue
-        thread_id = str(thread["threadId"])
-        status = str(thread.get("status") or "")
-        if status not in THREAD_STATUSES:
-            continue
-        stats["seen"] += 1
-        updated = str(thread.get("updatedAt") or "")
-        blocked = bool(thread.get("blockedOnThreadWait"))
-        pending = int(thread.get("pendingRequestCount") or 0)
-        key = key_for(thread, pending)
-        row = db.execute(
-            "SELECT notified_key FROM threads WHERE thread_id = ?", (thread_id,)
-        ).fetchone()
+        for thread in threads:
+            if not isinstance(thread, dict) or not thread.get("threadId"):
+                continue
+            thread_id = str(thread["threadId"])
+            status = str(thread.get("status") or "")
+            if status not in THREAD_STATUSES:
+                continue
+            stats["seen"] += 1
+            updated = str(thread.get("updatedAt") or "")
+            blocked = bool(thread.get("blockedOnThreadWait"))
+            pending = int(thread.get("pendingRequestCount") or 0)
+            key = key_for(thread, pending)
+            row = db.execute(
+                "SELECT notified_key FROM threads WHERE thread_id = ?", (thread_id,)
+            ).fetchone()
 
-        if baseline and not (blocked or pending > 0 or status in URGENT_STATUSES):
-            db.execute(
-                """
-                INSERT INTO threads
-                  (thread_id, status, updated_at, blocked, pending, notified_key, notified_at)
-                VALUES (?, ?, ?, ?, ?, ?, NULL)
-                ON CONFLICT(thread_id) DO UPDATE SET
-                  status=excluded.status, updated_at=excluded.updated_at,
-                  blocked=excluded.blocked, pending=excluded.pending
-                """,
-                (thread_id, status, updated, int(blocked), pending, key),
-            )
-            stats["baselined"] += 1
-            continue
-
-        if row and row["notified_key"] == key:
-            continue
-
-        should_notify = (
-            blocked
-            or pending > 0
-            or status in URGENT_STATUSES
-            or status == "completed"
-        )
-        priority = "urgent" if (blocked or pending > 0 or status in URGENT_STATUSES) else "normal"
-        if should_notify:
-            detail = thread_summary(thread_id, query_fn)
-            text = format_thread(thread, detail, pending)
-            if dry_run:
-                print(f"[dry-run sentinel:{priority}] {text}")
-                ok = True
-            else:
-                ok = notify_fn(text, priority=priority)
-            if ok:
-                stats["notified"] += 1
+            if baseline and not (blocked or pending > 0 or status in URGENT_STATUSES):
                 db.execute(
                     """
                     INSERT INTO threads
                       (thread_id, status, updated_at, blocked, pending, notified_key, notified_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL)
+                    ON CONFLICT(thread_id) DO UPDATE SET
+                      status=excluded.status, updated_at=excluded.updated_at,
+                      blocked=excluded.blocked, pending=excluded.pending
+                    """,
+                    (thread_id, status, updated, int(blocked), pending, key),
+                )
+                stats["baselined"] += 1
+                continue
+
+            if row and row["notified_key"] == key:
+                continue
+
+            should_notify = (
+                blocked
+                or pending > 0
+                or status in URGENT_STATUSES
+                or status == "completed"
+            )
+            priority = "urgent" if (blocked or pending > 0 or status in URGENT_STATUSES) else "normal"
+            if should_notify:
+                detail = thread_summary(thread_id, query_fn)
+                text = format_thread(thread, detail, pending)
+                if dry_run:
+                    print(f"[dry-run sentinel:{priority}] {text}")
+                    ok = True
+                else:
+                    ok = notify_fn(text, priority=priority)
+                if ok:
+                    stats["notified"] += 1
+                    db.execute(
+                        """
+                        INSERT INTO threads
+                          (thread_id, status, updated_at, blocked, pending, notified_key, notified_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(thread_id) DO UPDATE SET
+                          status=excluded.status, updated_at=excluded.updated_at,
+                          blocked=excluded.blocked, pending=excluded.pending,
+                          notified_key=excluded.notified_key, notified_at=excluded.notified_at
+                        """,
+                        (
+                            thread_id,
+                            status,
+                            updated,
+                            int(blocked),
+                            pending,
+                            key,
+                            datetime.now(timezone.utc).isoformat(),
+                        ),
+                    )
+                else:
+                    stats["errors"] += 1
+            else:
+                db.execute(
+                    """
+                    INSERT INTO threads
+                      (thread_id, status, updated_at, blocked, pending, notified_key, notified_at)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL)
                     ON CONFLICT(thread_id) DO UPDATE SET
                       status=excluded.status, updated_at=excluded.updated_at,
                       blocked=excluded.blocked, pending=excluded.pending,
-                      notified_key=excluded.notified_key, notified_at=excluded.notified_at
+                      notified_key=excluded.notified_key
                     """,
-                    (
-                        thread_id,
-                        status,
-                        updated,
-                        int(blocked),
-                        pending,
-                        key,
-                        datetime.now(timezone.utc).isoformat(),
-                    ),
+                    (thread_id, status, updated, int(blocked), pending, key),
                 )
-            else:
-                stats["errors"] += 1
-        else:
-            db.execute(
-                """
-                INSERT INTO threads
-                  (thread_id, status, updated_at, blocked, pending, notified_key, notified_at)
-                VALUES (?, ?, ?, ?, ?, ?, NULL)
-                ON CONFLICT(thread_id) DO UPDATE SET
-                  status=excluded.status, updated_at=excluded.updated_at,
-                  blocked=excluded.blocked, pending=excluded.pending,
-                  notified_key=excluded.notified_key
-                """,
-                (thread_id, status, updated, int(blocked), pending, key),
-            )
-        db.commit()
+            db.commit()
 
-    # Keep a compact snapshot for the morning brief and status questions.
-    if threads:
+    # Keep a compact snapshot for the morning brief and status questions even
+    # when thread notifications are off; the public dashboard reads it.
+    if threads_loaded:
+        if not thread_notifications:
+            stats["seen"] = sum(
+                1
+                for thread in threads
+                if isinstance(thread, dict)
+                and thread.get("threadId")
+                and str(thread.get("status") or "") in THREAD_STATUSES
+            )
         atomic_write_json(
             STATE_DIR / "t3.json",
             {
