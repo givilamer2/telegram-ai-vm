@@ -16,16 +16,16 @@ volume.  On first start (or when the configured T3 thread changes) the
 outbound cursor is seeded to the thread's current latest item so historical
 Chief of Staff messages are never replayed into Telegram.
 
-The process is stdlib-only apart from the optional ``telegramify-markdown``
-package already installed in the assistant image for entity rendering.
-Never log tokens, credentials, or message bodies.
+The process is stdlib-only.  Never log tokens, credentials, or message bodies.
 """
 
 from __future__ import annotations
 
 import copy
+import html
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -35,17 +35,12 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from assistant_common import atomic_write_json, load_env_file  # noqa: E402
-
-try:  # pragma: no cover - optional in local tests, installed in the image
-    from telegramify_markdown import convert as markdown_to_telegram
-except ImportError:  # pragma: no cover
-    markdown_to_telegram = None
 
 
 DEFAULT_STATE_FILE = (
@@ -57,6 +52,7 @@ DEFAULT_SECRETS_FILE = "/etc/telegram-assistant/secrets.env"
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 
 TELEGRAM_MAX_UTF16 = 4096
+TELEGRAM_HTML_MAX_CHARS = 4000
 TELEGRAM_LONG_POLL_TIMEOUT = 10
 TELEGRAM_HTTP_TIMEOUT = 20
 MCP_TIMEOUT = 25
@@ -501,57 +497,736 @@ def split_text(text: str, limit: int = TELEGRAM_MAX_UTF16) -> list[str]:
     return [text[start:end] for start, end, _, _ in _split_text_segments(text, limit)]
 
 
-def split_telegram_message(
+_FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+_HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.*)$")
+_BULLET_RE = re.compile(r"^([ \t]*)([-*+])[ \t]+(.*)$")
+_BLOCKQUOTE_RE = re.compile(r"^[ \t]{0,3}>[ \t]+(.*)$")
+_TRAILING_HEADING_HASH_RE = re.compile(r"[ \t]+#+$")
+_HTML_TOKEN_RE = re.compile(
+    r"(</[a-zA-Z][a-zA-Z0-9-]*>|"
+    r"<[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^>]*)?>|"
+    r"&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);)"
+)
+_HTML_TAG_NAME_RE = re.compile(r"^</?([a-zA-Z][a-zA-Z0-9-]*)")
+_HTML_TAG_STRIP_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^>]*)?>")
+_HTML_PARSE_ERROR_MARKERS = (
+    "can't parse entities",
+    "parse entities",
+    "unsupported start tag",
+    "unexpected end tag",
+    "can't find end tag",
+    "entity",
+    "invalid html",
+)
+_SAFE_URL_SCHEMES = ("http://", "https://")
+_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+_ESCAPABLE_MD_CHARS = frozenset("`*_[]()\\")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+
+def _is_word_char(ch: str) -> bool:
+    return bool(ch) and bool(_WORD_CHAR_RE.match(ch))
+
+
+def _strip_tag_pair(html_text: str, tag: str) -> str:
+    return re.sub(rf"</?{re.escape(tag)}>", "", html_text)
+
+
+def _wrap_tag(tag: str, content: str) -> str:
+    if not content:
+        return ""
+    if tag in ("b", "i"):
+        content = _strip_tag_pair(content, tag)
+    return f"<{tag}>{content}</{tag}>"
+
+
+def _find_inline_code_end(text: str, start: int, tick_len: int) -> int:
+    """Return index of matching backtick run of exact length ``tick_len``, or -1."""
+    n = len(text)
+    i = start
+    while i < n:
+        if text[i] == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            if j - i == tick_len:
+                return i
+            i = j
+        else:
+            i += 1
+    return -1
+
+
+def _parse_link_label(text: str, start: int) -> int:
+    """Given ``text[start] == '['``, return index of matching ']' or -1."""
+    n = len(text)
+    i = start + 1
+    depth = 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            close = _find_inline_code_end(text, j, j - i)
+            if close != -1:
+                i = close + (j - i)
+                continue
+            i = j
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _parse_link_dest(text: str, start: int) -> tuple[str, int] | None:
+    """Given ``text[start] == '('``, return ``(url, close_paren_index)`` or None."""
+    n = len(text)
+    i = start + 1
+    while i < n and text[i] in " \t":
+        i += 1
+    if i >= n:
+        return None
+    if text[i] == "<":
+        end_angle = text.find(">", i + 1)
+        if end_angle == -1:
+            return None
+        url = text[i + 1 : end_angle].strip()
+        j = end_angle + 1
+    else:
+        url_start = i
+        paren_depth = 0
+        while i < n:
+            ch = text[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in " \t\n":
+                break
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    break
+                paren_depth -= 1
+            i += 1
+        url = text[url_start:i]
+        j = i
+    while j < n and text[j] in " \t":
+        j += 1
+    if j < n and text[j] in "\"'":
+        quote = text[j]
+        j += 1
+        while j < n:
+            if text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if text[j] == quote:
+                j += 1
+                break
+            j += 1
+        while j < n and text[j] in " \t":
+            j += 1
+    if j >= n or text[j] != ")":
+        return None
+    return url, j
+
+
+def _find_emphasis_end(
     text: str,
-    entities: Iterable[dict[str, Any]] | None = None,
-    limit: int = TELEGRAM_MAX_UTF16,
-) -> list[tuple[str, list[dict[str, Any]]]]:
-    """Split rendered text and remap Telegram entity UTF-16 offsets per chunk."""
-    entity_list = [dict(entity) for entity in (entities or [])]
-    chunks: list[tuple[str, list[dict[str, Any]]]] = []
-    for start, end, start_u16, end_u16 in _split_text_segments(text, limit):
-        chunk_text = text[start:end]
-        chunk_entities: list[dict[str, Any]] = []
-        for entity in entity_list:
-            offset = entity.get("offset")
-            length = entity.get("length")
-            if not isinstance(offset, int) or not isinstance(length, int):
+    start: int,
+    marker: str,
+    *,
+    word_bounded: bool = False,
+) -> int:
+    """Find closing emphasis ``marker`` index starting at ``start``, or -1.
+
+    Skips inline code spans and markdown link destinations so delimiters inside
+    code or URLs never prematurely close formatting.
+    """
+    n = len(text)
+    mlen = len(marker)
+    ch = marker[0]
+    inner_double_open = False
+    i = start
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if c == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            close = _find_inline_code_end(text, j, j - i)
+            if close != -1:
+                i = close + (j - i)
                 continue
-            entity_start = offset
-            entity_end = offset + length
-            overlap_start = max(entity_start, start_u16)
-            overlap_end = min(entity_end, end_u16)
-            if overlap_end <= overlap_start:
+            i = j
+            continue
+        if c == "[":
+            label_end = _parse_link_label(text, i)
+            if label_end != -1 and label_end + 1 < n and text[label_end + 1] == "(":
+                dest = _parse_link_dest(text, label_end + 1)
+                if dest is not None:
+                    i = dest[1] + 1
+                    continue
+        if c == ch:
+            j = i
+            while j < n and text[j] == ch:
+                j += 1
+            run_len = j - i
+            if mlen == 1:
+                if run_len == 2:
+                    inner_double_open = not inner_double_open
+                    i = j
+                    continue
+                if run_len == 3 and inner_double_open:
+                    close_pos = j - 1
+                    if close_pos > start and not text[close_pos - 1].isspace():
+                        after_ch = text[j] if j < n else ""
+                        if not (word_bounded and _is_word_char(after_ch)):
+                            return close_pos
+                if run_len != 1:
+                    i = j
+                    continue
+            if run_len >= mlen:
+                # For '**' inside '**bold and *italic***', prefer the tail of
+                # the run so the inner '*' still closes '*italic*'.
+                close_pos = j - mlen if (mlen == 2 and run_len == 3) else i
+                if close_pos > start and not text[close_pos - 1].isspace():
+                    after_ch = text[close_pos + mlen] if close_pos + mlen < n else ""
+                    if not (word_bounded and _is_word_char(after_ch)):
+                        return close_pos
+            i = j
+            continue
+        i += 1
+    return -1
+
+
+def _consume_bare_t3_thread_url(text: str, start: int) -> int:
+    """Consume a bare ``t3-thread://...`` URL, keeping trailing punctuation."""
+    n = len(text)
+    i = start + len("t3-thread://")
+    while i < n and text[i] not in " \t\n<>)\"'\\]":
+        i += 1
+    while i > start + len("t3-thread://") and text[i - 1] in ".,;:!?":
+        i -= 1
+    return i
+
+
+def _render_inline(text: str) -> str:
+    """Render inline Markdown to Telegram-safe HTML in a single recursive pass."""
+    parts: list[str] = []
+    n = len(text)
+    i = 0
+    stripped_bare_url = False
+
+    while i < n:
+        ch = text[i]
+
+        # Backslash escape for Markdown punctuation only.
+        if ch == "\\" and i + 1 < n and text[i + 1] in _ESCAPABLE_MD_CHARS:
+            parts.append(html.escape(text[i + 1], quote=False))
+            i += 2
+            continue
+
+        # Inline code span (no Markdown parsing inside).
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            tick_len = j - i
+            close = _find_inline_code_end(text, j, tick_len)
+            if close != -1:
+                code = text[j:close]
+                if len(code) >= 2 and code[0] == " " and code[-1] == " " and code.strip():
+                    code = code[1:-1]
+                parts.append(f"<code>{html.escape(code, quote=False)}</code>")
+                i = close + tick_len
                 continue
-            sliced = dict(entity)
-            sliced["offset"] = overlap_start - start_u16
-            sliced["length"] = overlap_end - overlap_start
-            chunk_entities.append(sliced)
-        chunks.append((chunk_text, chunk_entities))
+            parts.append("`" * tick_len)
+            i = j
+            continue
+
+        # Bare t3-thread:// URL outside markdown link syntax.
+        if (
+            (ch == "t" or ch == "T")
+            and text[i : i + 12].lower() == "t3-thread://"
+        ):
+            end = _consume_bare_t3_thread_url(text, i)
+            stripped_bare_url = True
+            i = end
+            continue
+
+        # Markdown link: [label](url).
+        if ch == "[":
+            label_end = _parse_link_label(text, i)
+            if (
+                label_end != -1
+                and label_end + 1 < n
+                and text[label_end + 1] == "("
+            ):
+                dest = _parse_link_dest(text, label_end + 1)
+                if dest is not None:
+                    raw_label = text[i + 1 : label_end]
+                    raw_url, close_paren = dest
+                    url = raw_url.strip()
+                    lowered = url.lower()
+                    if (
+                        lowered.startswith(_SAFE_URL_SCHEMES)
+                        and not any(c.isspace() for c in url)
+                    ):
+                        rendered_label = (
+                            _render_inline(raw_label)
+                            if raw_label.strip()
+                            else html.escape(url, quote=False)
+                        )
+                        if rendered_label:
+                            safe_href = html.escape(url, quote=True)
+                            parts.append(
+                                f'<a href="{safe_href}">{rendered_label}</a>'
+                            )
+                    else:
+                        # Internal schemes (t3-thread://, file://, etc.) never
+                        # become href links; keep only a clean bold label.
+                        rendered_label = _render_inline(raw_label).strip()
+                        if rendered_label:
+                            parts.append(_wrap_tag("b", rendered_label))
+                    i = close_paren + 1
+                    continue
+
+        # Emphasis delimiters: ***, **, __, *, _.
+        if ch == "*":
+            j = i
+            while j < n and text[j] == "*":
+                j += 1
+            run = j - i
+            if run >= 3 and j < n and not text[j].isspace():
+                close = _find_emphasis_end(text, j, "***")
+                if close != -1:
+                    inner = _render_inline(text[j:close])
+                    parts.append(_wrap_tag("b", _wrap_tag("i", inner)))
+                    i = close + 3
+                    continue
+            if run == 2 and j < n and not text[j].isspace():
+                close = _find_emphasis_end(text, j, "**")
+                if close != -1:
+                    inner = _render_inline(text[j:close])
+                    parts.append(_wrap_tag("b", inner))
+                    i = close + 2
+                    continue
+            if run == 1 and j < n and not text[j].isspace():
+                close = _find_emphasis_end(text, j, "*")
+                if close != -1:
+                    inner = _render_inline(text[j:close])
+                    parts.append(_wrap_tag("i", inner))
+                    i = close + 1
+                    continue
+            parts.append("*" * run)
+            i = j
+            continue
+
+        if ch == "_":
+            prev_ch = text[i - 1] if i > 0 else ""
+            j = i
+            while j < n and text[j] == "_":
+                j += 1
+            run = j - i
+            if not _is_word_char(prev_ch) and j < n and not text[j].isspace():
+                if run == 2:
+                    close = _find_emphasis_end(
+                        text, j, "__", word_bounded=True
+                    )
+                    if close != -1:
+                        inner = _render_inline(text[j:close])
+                        parts.append(_wrap_tag("b", inner))
+                        i = close + 2
+                        continue
+                if run == 1:
+                    close = _find_emphasis_end(
+                        text, j, "_", word_bounded=True
+                    )
+                    if close != -1:
+                        inner = _render_inline(text[j:close])
+                        parts.append(_wrap_tag("i", inner))
+                        i = close + 1
+                        continue
+            parts.append("_" * run)
+            i = j
+            continue
+
+        parts.append(html.escape(ch, quote=False))
+        i += 1
+
+    rendered = "".join(parts)
+    if stripped_bare_url:
+        # Clean up empty parens and doubled horizontal spaces left by removal.
+        rendered = re.sub(r"\([ \t]*\)", "", rendered)
+        rendered = _MULTI_SPACE_RE.sub(" ", rendered)
+        rendered = re.sub(r"[ \t]+([.,;:!?])", r"\1", rendered)
+        rendered = rendered.strip()
+    return rendered
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Convert Markdown text to clean, escaped Telegram HTML.
+
+    Uses ``<b>``, ``<i>``, ``<code>``, ``<pre><code>``, ``<a>`` (http/https
+    only), and ``<blockquote>``.  Custom schemes such as ``t3-thread://`` and
+    ``file://`` are converted to bold labels (or stripped if bare).
+    """
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.strip():
+        return ""
+
+    lines = normalized.split("\n")
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+
+    def ensure_blank_line() -> None:
+        if out and out[-1] != "":
+            out.append("")
+
+    while i < n:
+        line = lines[i]
+
+        # Fenced code block (``` or ~~~).
+        fence_match = _FENCE_RE.match(line)
+        if fence_match:
+            fence_indent, fence_marker, fence_info = fence_match.groups()
+            fence_char = fence_marker[0]
+            fence_len = len(fence_marker)
+            # Single-line inline code such as ```code``` is not a code fence.
+            if fence_char != "`" or "`" not in fence_info:
+                close_re = re.compile(
+                    rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+                )
+                code_lines: list[str] = []
+                indent_strip = len(fence_indent)
+                i += 1
+                while i < n and not close_re.match(lines[i]):
+                    code_line = lines[i]
+                    if indent_strip and code_line.startswith(fence_indent):
+                        code_line = code_line[indent_strip:]
+                    code_lines.append(code_line)
+                    i += 1
+                if i < n:
+                    i += 1
+                code_body = "\n".join(code_lines)
+                if code_body:
+                    escaped_code = html.escape(code_body, quote=False)
+                    out.append(f"<pre><code>{escaped_code}</code></pre>")
+                continue
+
+        # Blank line (collapse runs to at most one blank line).
+        if not line.strip():
+            ensure_blank_line()
+            i += 1
+            continue
+
+        # Heading -> bold section title with blank-line separation above.
+        heading_match = _HEADING_RE.match(line)
+        if heading_match:
+            raw_heading = _TRAILING_HEADING_HASH_RE.sub(
+                "", heading_match.group(2).strip()
+            ).strip()
+            rendered_heading = _render_inline(raw_heading)
+            if rendered_heading:
+                ensure_blank_line()
+                out.append(_wrap_tag("b", rendered_heading))
+            i += 1
+            continue
+
+        # Blockquote -> <blockquote>...</blockquote>.
+        bq_match = _BLOCKQUOTE_RE.match(line)
+        if bq_match:
+            quote_lines: list[str] = []
+            while i < n:
+                m = _BLOCKQUOTE_RE.match(lines[i])
+                if not m:
+                    break
+                rendered_q = _render_inline(m.group(1))
+                quote_lines.append(rendered_q)
+                i += 1
+            quote_body = "\n".join(q for q in quote_lines if q != "")
+            if quote_body:
+                out.append(f"<blockquote>{quote_body}</blockquote>")
+            continue
+
+        # Bullet list item -> tidy "• " item preserving nesting.
+        bullet_match = _BULLET_RE.match(line)
+        if bullet_match:
+            raw_indent, _, item_text = bullet_match.groups()
+            spaces = min(6, (len(raw_indent.expandtabs(4)) // 2) * 2)
+            rendered_item = _render_inline(item_text)
+            if rendered_item:
+                out.append(f"{' ' * spaces}• {rendered_item}")
+            i += 1
+            continue
+
+        # Regular line.
+        rendered_line = _render_inline(line)
+        if rendered_line:
+            out.append(rendered_line)
+        elif line.strip():
+            # Line contained only a stripped bare t3-thread:// URL.
+            pass
+        i += 1
+
+    while out and out[0] == "":
+        out.pop(0)
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out)
+
+
+def html_to_plain_text(html_text: str) -> str:
+    """Strip Telegram HTML tags and decode entities for HTTP 400 fallback."""
+    without_tags = _HTML_TAG_STRIP_RE.sub("", html_text or "")
+    return html.unescape(without_tags)
+
+
+def _tokenize_html(html_text: str) -> list[tuple[str, str]]:
+    """Tokenize HTML into atomic ``open``, ``close``, ``entity``, or ``text``."""
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    for match in _HTML_TOKEN_RE.finditer(html_text):
+        start, end = match.span()
+        if start > pos:
+            for ch in html_text[pos:start]:
+                tokens.append(("text", ch))
+        raw = match.group(0)
+        if raw.startswith("</"):
+            tag_match = _HTML_TAG_NAME_RE.match(raw)
+            name = tag_match.group(1).lower() if tag_match else ""
+            tokens.append(("close", f"{name}|{raw}"))
+        elif raw.startswith("<"):
+            tag_match = _HTML_TAG_NAME_RE.match(raw)
+            name = tag_match.group(1).lower() if tag_match else ""
+            tokens.append(("open", f"{name}|{raw}"))
+        else:
+            tokens.append(("entity", raw))
+        pos = end
+    if pos < len(html_text):
+        for ch in html_text[pos:]:
+            tokens.append(("text", ch))
+    return tokens
+
+
+def _closing_tags(stack: list[tuple[str, str]]) -> str:
+    return "".join(f"</{name}>" for name, _ in reversed(stack))
+
+
+def _reopen_tags(stack: list[tuple[str, str]]) -> str:
+    return "".join(raw for _, raw in stack)
+
+
+def _apply_stack_token(
+    stack: list[tuple[str, str]], kind: str, value: str
+) -> list[tuple[str, str]]:
+    if kind == "open":
+        name, raw = value.split("|", 1)
+        next_stack = list(stack)
+        next_stack.append((name, raw))
+        return next_stack
+    if kind == "close":
+        name, _ = value.split("|", 1)
+        next_stack = list(stack)
+        for idx in range(len(next_stack) - 1, -1, -1):
+            if next_stack[idx][0] == name:
+                del next_stack[idx]
+                break
+        return next_stack
+    return stack
+
+
+def _token_raw(kind: str, value: str) -> str:
+    if kind in ("open", "close"):
+        return value.split("|", 1)[1]
+    return value
+
+
+def _split_telegram_html_tokens(
+    tokens: list[tuple[str, str]], limit: int
+) -> list[str]:
+    chunks: list[str] = []
+    n = len(tokens)
+    pos = 0
+    open_stack: list[tuple[str, str]] = []
+    min_preferred = max(1, min(256, limit // 4))
+
+    while pos < n:
+        # Skip leading blank newlines at top level between chunks.
+        if not open_stack:
+            while (
+                pos < n
+                and tokens[pos][0] == "text"
+                and tokens[pos][1] == "\n"
+            ):
+                pos += 1
+            if pos >= n:
+                break
+
+        prefix = _reopen_tags(open_stack)
+        prefix_u16 = utf16_len(prefix)
+        stack = list(open_stack)
+        cur_u16 = prefix_u16
+        has_content = False
+        body_parts: list[str] = []
+
+        # Track best split boundary per priority tier (1 = best, 10 = hard cut).
+        # Each entry is (end_body_len, next_pos, stack_snapshot, cur_u16_at_cut).
+        candidates: dict[int, tuple[int, int, list[tuple[str, str]], int]] = {}
+        prev_text_ch = ""
+        last_non_ws_ch = ""
+
+        idx = pos
+        while idx < n:
+            kind, value = tokens[idx]
+            raw = _token_raw(kind, value)
+            tok_u16 = utf16_len(raw)
+            next_stack = _apply_stack_token(stack, kind, value)
+            close_u16 = utf16_len(_closing_tags(next_stack))
+            if cur_u16 + tok_u16 + close_u16 > limit:
+                break
+
+            body_parts.append(raw)
+            cur_u16 += tok_u16
+            stack = next_stack
+            if kind in ("text", "entity"):
+                has_content = True
+
+            if has_content:
+                at_top = not stack
+                next_pos = idx + 1
+                stack_copy = list(stack)
+                body_len = len(body_parts)
+                next_kind = tokens[next_pos][0] if next_pos < n else ""
+
+                if kind == "text":
+                    if value == "\n" and prev_text_ch == "\n":
+                        candidates[1 if at_top else 6] = (
+                            body_len,
+                            next_pos,
+                            stack_copy,
+                            cur_u16,
+                        )
+                    elif value == "\n":
+                        candidates[2 if at_top else 7] = (
+                            body_len,
+                            next_pos,
+                            stack_copy,
+                            cur_u16,
+                        )
+                    elif value == " " and last_non_ws_ch in ".!?":
+                        candidates[3 if at_top else 8] = (
+                            body_len,
+                            next_pos,
+                            stack_copy,
+                            cur_u16,
+                        )
+                    elif value == " ":
+                        candidates[4 if at_top else 9] = (
+                            body_len,
+                            next_pos,
+                            stack_copy,
+                            cur_u16,
+                        )
+                if at_top and next_kind == "open":
+                    candidates[5] = (body_len, next_pos, stack_copy, cur_u16)
+                candidates[10] = (body_len, next_pos, stack_copy, cur_u16)
+
+            if kind == "text":
+                prev_text_ch = value
+                if not value.isspace():
+                    last_non_ws_ch = value
+            elif kind == "entity":
+                prev_text_ch = ""
+                last_non_ws_ch = value[-1]
+            idx += 1
+
+        if idx >= n:
+            body = "".join(body_parts)
+            chunk = prefix + body + _closing_tags(stack)
+            if body.strip():
+                chunks.append(chunk)
+            break
+
+        if not candidates:
+            # Extremely tight limit: emit a single atomic token with wrappers.
+            kind, value = tokens[pos]
+            raw = _token_raw(kind, value)
+            next_stack = _apply_stack_token(open_stack, kind, value)
+            chunk = prefix + raw + _closing_tags(next_stack)
+            chunks.append(chunk)
+            open_stack = next_stack
+            pos += 1
+            continue
+
+        chosen: tuple[int, int, list[tuple[str, str]], int] | None = None
+        for tier in range(1, 11):
+            cand = candidates.get(tier)
+            if cand is not None and cand[3] >= min_preferred:
+                chosen = cand
+                break
+        if chosen is None:
+            for tier in range(1, 11):
+                cand = candidates.get(tier)
+                if cand is not None:
+                    chosen = cand
+                    break
+
+        assert chosen is not None
+        body_len, next_pos, cut_stack, _ = chosen
+        body = "".join(body_parts[:body_len])
+        if not cut_stack:
+            body = body.rstrip("\n")
+        elif body.endswith("\n"):
+            # Avoid adding a spurious trailing blank line inside reopened <pre>.
+            body = body[:-1]
+        chunk = prefix + body + _closing_tags(cut_stack)
+        if body.strip():
+            chunks.append(chunk)
+        open_stack = cut_stack
+        pos = next_pos
+
     return chunks
 
 
-def render_telegram_markdown(text: str) -> tuple[str, list[dict[str, Any]]]:
-    """Render Markdown to plain text + entities; fall back to raw text safely."""
-    if markdown_to_telegram is None:
-        return text, []
-    try:
-        rendered, entities = markdown_to_telegram(text)
-    except Exception:
-        return text, []
-    if not isinstance(rendered, str):
-        return text, []
-    entity_dicts: list[dict[str, Any]] = []
-    for entity in entities or []:
-        if hasattr(entity, "to_dict"):
-            raw = entity.to_dict()
-        elif isinstance(entity, dict):
-            raw = dict(entity)
-        else:
-            continue
-        if isinstance(raw, dict):
-            entity_dicts.append(raw)
-    return rendered, entity_dicts
+def split_telegram_html(
+    html_text: str, limit: int = TELEGRAM_HTML_MAX_CHARS
+) -> list[str]:
+    """Split Telegram HTML into balanced chunks within ``limit`` UTF-16 units.
+
+    Never splits inside an HTML tag or entity, prefers paragraph/line/sentence
+    boundaries outside open tags, and closes/reopens any tag (such as
+    ``<pre><code>...</code></pre>``) that must span chunks.
+    """
+    if limit < 32:
+        raise ValueError("limit must be at least 32 UTF-16 code units")
+    if not html_text or not html_text.strip():
+        return []
+    if utf16_len(html_text) <= limit:
+        return [html_text]
+    return _split_telegram_html_tokens(_tokenize_html(html_text), limit)
+
+
+def _is_html_parse_error(error: TelegramError) -> bool:
+    """Return True only for Telegram HTTP 400 HTML entity parse errors."""
+    if error.code != 400:
+        return False
+    desc = (error.description or "").lower()
+    return any(marker in desc for marker in _HTML_PARSE_ERROR_MARKERS)
 
 
 class TelegramClient:
@@ -708,47 +1383,40 @@ class TelegramClient:
         chat = str(chat_id or self.owner_id)
         if not chat:
             raise ValueError("chat_id is required")
-        rendered, entities = render_telegram_markdown(text or "")
-        if not rendered:
+        rendered_html = markdown_to_telegram_html(text or "")
+        if not rendered_html:
             return []
         message_ids: list[int] = []
-        for chunk_text, chunk_entities in split_telegram_message(
-            rendered, entities
+        for chunk_html in split_telegram_html(
+            rendered_html, TELEGRAM_HTML_MAX_CHARS
         ):
-            result = self._send_chunk(
-                chat, chunk_text, chunk_entities
-            )
+            result = self._send_chunk(chat, chunk_html)
             if isinstance(result, dict) and isinstance(
                 result.get("message_id"), int
             ):
                 message_ids.append(result["message_id"])
         return message_ids
 
-    def _send_chunk(
-        self,
-        chat: str,
-        text: str,
-        entities: list[dict[str, Any]],
-    ) -> Any:
-        plain = not entities
+    def _send_chunk(self, chat: str, html_text: str) -> Any:
+        plain = False
         attempts = 0
         while True:
             payload: dict[str, Any] = {
                 "chat_id": chat,
-                "text": text,
+                "text": html_to_plain_text(html_text) if plain else html_text,
                 "disable_web_page_preview": True,
             }
             if not plain:
-                payload["entities"] = entities
+                payload["parse_mode"] = "HTML"
             try:
                 return self._call("sendMessage", payload)
             except TelegramError as error:
-                if error.code == 400 and not plain:
+                if not plain and _is_html_parse_error(error):
                     plain = True
                     log_event(
-                        "telegram_entities_fallback",
+                        "telegram_html_fallback",
                         status_code=400,
-                        char_count=len(text),
+                        char_count=len(html_text),
                     )
                     continue
                 if error.transient and attempts < self.max_attempts - 1:

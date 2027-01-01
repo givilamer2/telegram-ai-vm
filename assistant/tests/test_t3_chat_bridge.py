@@ -1,4 +1,5 @@
 import contextlib
+import html.parser
 import io
 import json
 import os
@@ -401,7 +402,7 @@ class T3ChatBridgeTests(unittest.TestCase):
             self.assertLessEqual(bridge.utf16_len(chunk), 4096)
             self.assertEqual(chunk, "😀" * (bridge.utf16_len(chunk) // 2))
 
-    def test_telegram_send_chunks_and_falls_back_from_entities(self):
+    def test_telegram_send_html_chunks_and_falls_back_on_parse_error(self):
         client = bridge.TelegramClient(
             BOT_TOKEN,
             owner_id=OWNER_ID,
@@ -410,64 +411,77 @@ class T3ChatBridgeTests(unittest.TestCase):
             backoff_base=0,
         )
         payloads = []
-        successful_payloads = []
-        entity_failure = {"done": False}
+        parse_failure = {"done": False}
 
         def fake_call(method, payload, timeout=None):
             payloads.append((method, dict(payload)))
             if (
-                "entities" in payload
-                and not entity_failure["done"]
+                payload.get("parse_mode") == "HTML"
+                and not parse_failure["done"]
             ):
-                entity_failure["done"] = True
+                parse_failure["done"] = True
                 raise bridge.TelegramError(
-                    "sendMessage", code=400, description="bad entities"
+                    "sendMessage",
+                    code=400,
+                    description="Bad Request: can't parse entities: Unsupported start tag",
                 )
-            successful_payloads.append((method, dict(payload)))
             return {"message_id": len(payloads)}
 
         client._call = fake_call
-        text = ("line one\n" * 600) + "tail"
-        with mock.patch.object(
-            bridge,
-            "render_telegram_markdown",
-            return_value=(
-                text,
-                [{"type": "bold", "offset": 0, "length": 8}],
-            ),
-        ):
-            ids = client.send_message(text)
+        text = "**Header** & <tag>\n\n" + ("\n".join(f"line {i}" for i in range(700)))
+        ids = client.send_message(text)
         self.assertGreater(len(ids), 1)
         self.assertEqual(len(payloads), len(ids) + 1)
-        self.assertEqual(payloads[0][1].get("entities")[0]["length"], 8)
-        self.assertNotIn("entities", payloads[1][1])
+        first_method, first_payload = payloads[0]
+        retry_method, retry_payload = payloads[1]
+        self.assertEqual(first_method, "sendMessage")
+        self.assertEqual(retry_method, "sendMessage")
+        self.assertEqual(first_payload.get("parse_mode"), "HTML")
+        self.assertTrue(first_payload.get("disable_web_page_preview"))
+        self.assertIn("<b>Header</b> &amp; &lt;tag&gt;", first_payload["text"])
+        self.assertNotIn("parse_mode", retry_payload)
+        self.assertTrue(retry_payload.get("disable_web_page_preview"))
+        self.assertIn("Header & <tag>", retry_payload["text"])
+        self.assertNotIn("<b>", retry_payload["text"])
+        # Subsequent chunks still attempt HTML mode.
+        self.assertEqual(payloads[2][1].get("parse_mode"), "HTML")
         for _, payload in payloads:
             self.assertLessEqual(
                 bridge.utf16_len(payload["text"]), 4096
             )
             self.assertEqual(payload["chat_id"], OWNER_ID)
-        joined = "".join(
-            payload["text"] for _, payload in successful_payloads
-        )
-        self.assertEqual(joined, text)
+            self.assertTrue(payload["disable_web_page_preview"])
 
-    def test_entity_offsets_are_remapped_across_chunks(self):
-        text = ("x" * 18) + " " + ("y" * 18)
-        chunks = bridge.split_telegram_message(
-            text,
-            [{"type": "bold", "offset": 17, "length": 5}],
-            limit=20,
-        )
-        self.assertEqual(len(chunks), 2)
-        self.assertEqual(chunks[0][0], ("x" * 18) + " ")
-        self.assertEqual(chunks[1][0], "y" * 18)
-        self.assertEqual(
-            chunks[0][1][0]["offset"],
-            17,
-        )
-        self.assertEqual(chunks[0][1][0]["length"], 2)
-        self.assertEqual(chunks[1][1][0]["offset"], 0)
-        self.assertEqual(chunks[1][1][0]["length"], 3)
+    def test_telegram_no_fallback_on_non_parse_400_429_or_500(self):
+        for code, desc in (
+            (400, "Bad Request: chat not found"),
+            (400, "Bad Request: message text is empty"),
+            (429, "Too Many Requests"),
+            (500, "Internal Server Error"),
+        ):
+            with self.subTest(code=code, desc=desc):
+                client = bridge.TelegramClient(
+                    BOT_TOKEN,
+                    owner_id=OWNER_ID,
+                    sleep_fn=lambda _: None,
+                    max_attempts=1,
+                    backoff_base=0,
+                )
+                calls = []
+
+                def fake_call(method, payload, timeout=None):
+                    calls.append(dict(payload))
+                    raise bridge.TelegramError(
+                        method, code=code, description=desc
+                    )
+
+                client._call = fake_call
+                with self.assertRaises(bridge.TelegramError) as ctx:
+                    client.send_message("**hello**")
+                self.assertEqual(ctx.exception.code, code)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].get("parse_mode"), "HTML")
+                self.assertTrue(calls[0].get("disable_web_page_preview"))
 
     def test_telegram_retries_transient_429_and_5xx_bounded(self):
         sleeps = []
@@ -785,6 +799,283 @@ class T3ChatBridgeTests(unittest.TestCase):
         self.assertNotIn(BOT_TOKEN, line)
         self.assertNotIn(MCP_TOKEN, line)
         self.assertIn("[redacted]", line)
+
+
+class _TagBalanceChecker(html.parser.HTMLParser):
+    ALLOWED = {"b", "i", "code", "pre", "a", "blockquote"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.stack = []
+        self.errors = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.ALLOWED:
+            self.errors.append(f"disallowed tag <{tag}>")
+        if tag == "a":
+            hrefs = [v for k, v in attrs if k == "href"]
+            if not hrefs or not hrefs[0].lower().startswith(("http://", "https://")):
+                self.errors.append(f"unsafe href {hrefs!r}")
+        self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if not self.stack or self.stack[-1] != tag:
+            self.errors.append(f"mismatched </{tag}> (stack={self.stack})")
+            return
+        self.stack.pop()
+
+
+def _assert_balanced_telegram_html(testcase, chunk):
+    checker = _TagBalanceChecker()
+    checker.feed(chunk)
+    checker.close()
+    testcase.assertEqual(checker.errors, [], f"HTML errors in {chunk!r}")
+    testcase.assertEqual(checker.stack, [], f"Unclosed tags in {chunk!r}")
+
+
+class TelegramHtmlFormattingTests(unittest.TestCase):
+    def test_escaping_outside_and_inside_code(self):
+        md = "Compare a < b && c > d and `x < y & z > 0`."
+        rendered = bridge.markdown_to_telegram_html(md)
+        self.assertEqual(
+            rendered,
+            "Compare a &lt; b &amp;&amp; c &gt; d and <code>x &lt; y &amp; z &gt; 0</code>.",
+        )
+        _assert_balanced_telegram_html(self, rendered)
+
+    def test_bold_italic_and_snake_case_preserved(self):
+        md = (
+            "Use **bold**, *italic*, _also italic_, ***both***, __strong__, "
+            "and keep parse_mode, t3_chat_bridge, disable_web_page_preview, "
+            "foo_bar_baz intact (_note_)."
+        )
+        rendered = bridge.markdown_to_telegram_html(md)
+        self.assertEqual(
+            rendered,
+            "Use <b>bold</b>, <i>italic</i>, <i>also italic</i>, "
+            "<b><i>both</i></b>, <b>strong</b>, and keep parse_mode, "
+            "t3_chat_bridge, disable_web_page_preview, foo_bar_baz intact "
+            "(<i>note</i>).",
+        )
+        _assert_balanced_telegram_html(self, rendered)
+
+    def test_nested_emphasis_and_math_stars(self):
+        self.assertEqual(
+            bridge.markdown_to_telegram_html("**bold and *italic***"),
+            "<b>bold and <i>italic</i></b>",
+        )
+        self.assertEqual(
+            bridge.markdown_to_telegram_html("*italic and **bold***"),
+            "<i>italic and <b>bold</b></i>",
+        )
+        self.assertEqual(
+            bridge.markdown_to_telegram_html("2 * 3 * 4"),
+            "2 * 3 * 4",
+        )
+
+    def test_inline_and_fenced_code_suppress_markdown(self):
+        md = (
+            "Inline `**not bold** _not italic_ [link](https://x.com) <tag>` "
+            "and `` with `tick` ``.\n\n"
+            "```python\n"
+            "# Not a heading\n"
+            "**not bold** _not italic_\n"
+            'if a < b and c > d: print("x & y")\n'
+            "t3-thread://keep-literal-in-code\n"
+            "```"
+        )
+        rendered = bridge.markdown_to_telegram_html(md)
+        self.assertIn(
+            "<code>**not bold** _not italic_ [link](https://x.com) &lt;tag&gt;</code>",
+            rendered,
+        )
+        self.assertIn("<code>with `tick`</code>", rendered)
+        self.assertIn(
+            "<pre><code># Not a heading\n"
+            "**not bold** _not italic_\n"
+            'if a &lt; b and c &gt; d: print("x &amp; y")\n'
+            "t3-thread://keep-literal-in-code</code></pre>",
+            rendered,
+        )
+        _assert_balanced_telegram_html(self, rendered)
+
+    def test_unclosed_fence_still_escaped_and_closed(self):
+        md = "```sh\necho <ok> & **raw**"
+        rendered = bridge.markdown_to_telegram_html(md)
+        self.assertEqual(
+            rendered,
+            "<pre><code>echo &lt;ok&gt; &amp; **raw**</code></pre>",
+        )
+        _assert_balanced_telegram_html(self, rendered)
+
+    def test_headings_lists_and_blockquotes(self):
+        md = (
+            "# Title\n"
+            "\n\n\n"
+            "Intro line.\n"
+            "## **Section** [Chief](t3-thread://abc)\n"
+            "- one\n"
+            "* two\n"
+            "+ three\n"
+            "  - nested\n"
+            "*italic start*\n"
+            "> note with a < b\n"
+        )
+        rendered = bridge.markdown_to_telegram_html(md)
+        self.assertEqual(
+            rendered,
+            "<b>Title</b>\n\n"
+            "Intro line.\n\n"
+            "<b>Section Chief</b>\n"
+            "• one\n"
+            "• two\n"
+            "• three\n"
+            "  • nested\n"
+            "<i>italic start</i>\n"
+            "<blockquote>note with a &lt; b</blockquote>",
+        )
+        _assert_balanced_telegram_html(self, rendered)
+
+    def test_http_links_escape_href_and_handle_parens(self):
+        md = (
+            '[A & B](https://example.com/search?q="hi"&p=1) '
+            "[Wiki](https://en.wikipedia.org/wiki/Foo_(bar)) "
+            '[Titled](http://example.com "title")'
+        )
+        rendered = bridge.markdown_to_telegram_html(md)
+        self.assertEqual(
+            rendered,
+            '<a href="https://example.com/search?q=&quot;hi&quot;&amp;p=1">A &amp; B</a> '
+            '<a href="https://en.wikipedia.org/wiki/Foo_(bar)">Wiki</a> '
+            '<a href="http://example.com">Titled</a>',
+        )
+        _assert_balanced_telegram_html(self, rendered)
+
+    def test_t3_thread_and_non_http_links_never_leak_schemes(self):
+        md = (
+            "Ping [Chief of Staff](t3-thread://mcp:launch:abc123) and "
+            "[**Ops**](t3-thread://xyz) or [](t3-thread://empty).\n"
+            "Bare ref t3-thread://deadbeef. And (t3-thread://parenthesized).\n"
+            "See [hosts](file:///etc/hosts) and [mail](mailto:a@b.test) "
+            "and [bad](javascript:alert(1))."
+        )
+        rendered = bridge.markdown_to_telegram_html(md)
+        self.assertNotIn("t3-thread://", rendered)
+        self.assertNotIn("file://", rendered)
+        self.assertNotIn("mailto:", rendered)
+        self.assertNotIn("javascript:", rendered)
+        self.assertNotIn("href=", rendered)
+        self.assertIn("<b>Chief of Staff</b>", rendered)
+        self.assertIn("<b>Ops</b>", rendered)
+        self.assertIn("<b>hosts</b>", rendered)
+        self.assertIn("<b>mail</b>", rendered)
+        self.assertIn("<b>bad</b>", rendered)
+        self.assertIn("Bare ref.", rendered)
+        _assert_balanced_telegram_html(self, rendered)
+
+    def test_send_message_sets_html_parse_mode_and_disables_preview(self):
+        client = bridge.TelegramClient(
+            BOT_TOKEN,
+            owner_id=OWNER_ID,
+            sleep_fn=lambda _: None,
+            max_attempts=1,
+        )
+        captured = []
+        client._call = lambda method, payload, timeout=None: (
+            captured.append((method, dict(payload))) or {"message_id": 7}
+        )
+        ids = client.send_message(
+            "Check [docs](https://example.com) and [Chief](t3-thread://id1)"
+        )
+        self.assertEqual(ids, [7])
+        self.assertEqual(len(captured), 1)
+        method, payload = captured[0]
+        self.assertEqual(method, "sendMessage")
+        self.assertEqual(payload["parse_mode"], "HTML")
+        self.assertTrue(payload["disable_web_page_preview"])
+        self.assertEqual(
+            payload["text"],
+            'Check <a href="https://example.com">docs</a> and <b>Chief</b>',
+        )
+
+    def test_empty_after_stripping_t3_thread_url_sends_nothing(self):
+        client = bridge.TelegramClient(
+            BOT_TOKEN, owner_id=OWNER_ID, max_attempts=1
+        )
+        client._call = mock.Mock(side_effect=AssertionError("should not call"))
+        self.assertEqual(client.send_message("t3-thread://only-link"), [])
+        self.assertEqual(client.send_message("[](t3-thread://only-link)"), [])
+
+    def test_chunking_prefers_paragraphs_and_keeps_inline_tags_whole(self):
+        p1 = "First paragraph. " * 20
+        p2 = "Second paragraph with <b>important bold phrase</b>. " * 15
+        p3 = "Third paragraph."
+        html_text = f"{p1}\n\n{p2}\n\n{p3}"
+        chunks = bridge.split_telegram_html(html_text, limit=600)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(bridge.utf16_len(chunk), 600)
+            _assert_balanced_telegram_html(self, chunk)
+        self.assertTrue(chunks[0].startswith("First paragraph."))
+        self.assertIn("Third paragraph.", chunks[-1])
+
+    def test_chunking_never_splits_inline_tag_when_top_level_break_exists(self):
+        prefix = "a " * 40
+        tagged = "<b>" + ("important" * 2) + "</b>"
+        suffix = " " + ("z " * 40)
+        html_text = prefix + tagged + suffix
+        chunks = bridge.split_telegram_html(html_text, limit=95)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(bridge.utf16_len(chunk), 95)
+            _assert_balanced_telegram_html(self, chunk)
+        self.assertTrue(any(tagged in chunk for chunk in chunks))
+
+    def test_chunking_balances_oversized_pre_code_block(self):
+        lines = [f"row_{i:03d}: x < y & z > {i}" for i in range(250)]
+        md = "```python\n" + "\n".join(lines) + "\n```"
+        rendered = bridge.markdown_to_telegram_html(md)
+        chunks = bridge.split_telegram_html(rendered, limit=1200)
+        self.assertGreater(len(chunks), 2)
+        for chunk in chunks:
+            self.assertLessEqual(bridge.utf16_len(chunk), 1200)
+            self.assertTrue(chunk.startswith("<pre><code>"))
+            self.assertTrue(chunk.endswith("</code></pre>"))
+            _assert_balanced_telegram_html(self, chunk)
+        recovered = "\n".join(
+            chunk[len("<pre><code>") : -len("</code></pre>")]
+            for chunk in chunks
+        )
+        self.assertEqual(
+            recovered,
+            rendered[len("<pre><code>") : -len("</code></pre>")],
+        )
+
+    def test_chunking_never_splits_entities_or_surrogates(self):
+        md = "```txt\n" + ("a<b&c>d" * 1000) + "\n```"
+        rendered = bridge.markdown_to_telegram_html(md)
+        chunks = bridge.split_telegram_html(rendered, limit=4000)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(bridge.utf16_len(chunk), 4000)
+            self.assertLessEqual(len(chunk), 4096)
+            _assert_balanced_telegram_html(self, chunk)
+        # Reassembling strips per-chunk wrappers cleanly with intact entities.
+        joined = "".join(
+            chunk[len("<pre><code>") : -len("</code></pre>")]
+            for chunk in chunks
+        )
+        self.assertEqual(
+            joined,
+            rendered[len("<pre><code>") : -len("</code></pre>")],
+        )
+
+        emoji_html = "<b>" + ("😀" * 2500) + "</b>"
+        emoji_chunks = bridge.split_telegram_html(emoji_html, limit=4000)
+        self.assertGreater(len(emoji_chunks), 1)
+        for chunk in emoji_chunks:
+            self.assertLessEqual(bridge.utf16_len(chunk), 4000)
+            _assert_balanced_telegram_html(self, chunk)
 
 
 if __name__ == "__main__":
