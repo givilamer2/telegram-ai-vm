@@ -193,6 +193,31 @@ calendar sync/alerts, aurora checks, watches, and the GCP credit watch.
 The legacy `telegram_stream_proxy.py` and `telegram_reactions.py` scripts remain
 for reference but are not part of the active relay deployment.
 
+### Bidirectional owner DM bridge
+
+The `t3-chat-bridge` sidecar (`scripts/t3_chat_bridge.py`) adds a minimal
+deterministic bridge from the owner's Telegram private DM to the Chief of
+Staff T3 Code thread:
+
+- **Inbound:** long-polls `getUpdates`, accepts only the owner's private DM
+  (`OWNER_ID` from `secrets.env`, strict chat/user allowlist), deduplicates by
+  `update_id`, and calls `t3_thread_send` with `mode="auto"` and
+  `clientRequestId=tg-<update_id>`. Phase 1 handles text only; media messages
+  receive a brief phase-2 notice.
+- **Outbound:** polls `t3_thread_read` for completed local
+  `assistant_message` items only (never tool calls, reasoning, user messages,
+  or subagent chatter), seeds the cursor to the current latest thread item on
+  first start or thread repoint, chunks replies for Telegram's 4096-character
+  limit, renders Markdown entities with plain-text fallback, and retries
+  transient Telegram 429/5xx responses.
+- **State:** `telegram_offset`, `outbound_thread_id`, `outbound_cursor`, and
+  `seen_item_ids` are stored atomically in
+  `state/t3-chat-bridge.json` on `/var/lib/telegram-assistant` (uid 994).
+  Health status is written to `/tmp/t3-chat-bridge-health.json` for probes.
+- **Repoint:** update `T3_MCP_URL` and `T3_THREAD_ID` in the `oracle-vm`
+  Deployment; the changed thread id triggers a fresh cursor seed without
+  replaying history. Attachments and voice notes are phase 2.
+
 ## Models
 
 Default: GitHub Copilot GPT-4.1, using ZeroClaw's native Copilot provider and
