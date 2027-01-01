@@ -8,8 +8,11 @@ The owner talks to the Chief of Staff thread through Telegram private DMs:
   messages to T3 with ``t3_thread_send`` (``mode="auto"`` and a
   ``tg-<update_id>`` client request id).
 * Outbound: poll the configured T3 thread with ``t3_thread_read`` and forward
-  only completed local ``assistant_message`` items to Telegram.  Tool calls,
-  reasoning, user messages, and subagent chatter are never mirrored.
+  completed local ``assistant_message`` items to Telegram only when
+  ``active_channel == "telegram"``.  Tool calls, reasoning, user messages, and
+  subagent chatter are never mirrored.  ``active_channel`` defaults to ``"t3"``
+  (silent) until the owner sends a message or media from Telegram, and flips
+  back to ``"t3"`` when a human owner ``user_message`` is observed from T3 UI.
 
 State is persisted atomically in a single JSON file on the assistant state
 volume.  On first start (or when the configured T3 thread changes) the
@@ -62,6 +65,18 @@ STATUS_LOG_INTERVAL = 60.0
 MAX_PAGE_ITEMS = 100
 MAX_CHARS_PER_ITEM = 20000
 MAX_SEEN_ITEM_IDS = 1000
+MAX_BRIDGE_IDS = 500
+DEFAULT_ACTIVE_CHANNEL = "t3"
+ACTIVE_CHANNELS = frozenset({"t3", "telegram"})
+NON_HUMAN_CREATION_SOURCES = frozenset({"mcp", "server", "provider"})
+NON_HUMAN_USER_MESSAGE_PREFIXES = (
+    "[T3 Code:",
+    "Delegated task finished.",
+    "Delegated tasks finished.",
+)
+_DELEGATED_TASK_QUESTION_RE = re.compile(
+    r"^Delegated task \S+ (?:asked a question|is blocked on a question)\b"
+)
 MAX_ATTEMPTS = 3
 BACKOFF_BASE = 1.0
 MAX_BACKOFF = 10.0
@@ -337,6 +352,9 @@ class StateStore:
             "outbound_thread_id": None,
             "outbound_cursor": None,
             "seen_item_ids": [],
+            "active_channel": DEFAULT_ACTIVE_CHANNEL,
+            "bridge_message_ids": [],
+            "bridge_run_ids": [],
         }
 
     def _load(self) -> dict[str, Any]:
@@ -372,10 +390,34 @@ class StateStore:
             data["seen_item_ids"] = [
                 item for item in seen if isinstance(item, str)
             ][-MAX_SEEN_ITEM_IDS:]
+        active_channel = raw.get("active_channel")
+        if isinstance(active_channel, str) and active_channel in ACTIVE_CHANNELS:
+            data["active_channel"] = active_channel
+        bridge_message_ids = raw.get("bridge_message_ids")
+        if isinstance(bridge_message_ids, list):
+            data["bridge_message_ids"] = [
+                item for item in bridge_message_ids if isinstance(item, str) and item
+            ][-MAX_BRIDGE_IDS:]
+        bridge_run_ids = raw.get("bridge_run_ids")
+        if isinstance(bridge_run_ids, list):
+            data["bridge_run_ids"] = [
+                item for item in bridge_run_ids if isinstance(item, str) and item
+            ][-MAX_BRIDGE_IDS:]
         return data
 
     def _save_locked(self) -> None:
         atomic_write_json(self.path, self._data)
+
+    def _append_bounded_id_locked(self, key: str, value: Any) -> None:
+        if not isinstance(value, str) or not value:
+            return
+        ids = [
+            item
+            for item in self._data.get(key, [])
+            if isinstance(item, str) and item and item != value
+        ]
+        ids.append(value)
+        self._data[key] = ids[-MAX_BRIDGE_IDS:]
 
     def save(self) -> None:
         with self._lock:
@@ -384,6 +426,53 @@ class StateStore:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return copy.deepcopy(self._data)
+
+    def active_channel(self) -> str:
+        with self._lock:
+            channel = self._data.get("active_channel")
+            return channel if channel in ACTIVE_CHANNELS else DEFAULT_ACTIVE_CHANNEL
+
+    def set_active_channel(self, channel: str) -> bool:
+        if channel not in ACTIVE_CHANNELS:
+            raise ValueError(f"invalid active_channel: {channel!r}")
+        with self._lock:
+            previous = self._data.get("active_channel")
+            if previous not in ACTIVE_CHANNELS:
+                previous = DEFAULT_ACTIVE_CHANNEL
+            if previous == channel:
+                return False
+            self._data["active_channel"] = channel
+            self._save_locked()
+            return True
+
+    def record_bridge_inbound(
+        self, message_id: str | None = None, run_id: str | None = None
+    ) -> bool:
+        with self._lock:
+            previous = self._data.get("active_channel")
+            if previous not in ACTIVE_CHANNELS:
+                previous = DEFAULT_ACTIVE_CHANNEL
+            self._append_bounded_id_locked("bridge_message_ids", message_id)
+            self._append_bounded_id_locked("bridge_run_ids", run_id)
+            self._data["active_channel"] = "telegram"
+            self._save_locked()
+            return previous != "telegram"
+
+    def is_bridge_originated(self, item: dict[str, Any]) -> bool:
+        client_request_id = item.get("clientRequestId")
+        if isinstance(client_request_id, str) and client_request_id.startswith("tg-"):
+            return True
+        with self._lock:
+            bridge_message_ids = set(self._data.get("bridge_message_ids", []))
+            bridge_run_ids = set(self._data.get("bridge_run_ids", []))
+        for field in ("id", "itemId", "messageId"):
+            value = item.get(field)
+            if isinstance(value, str) and value and value in bridge_message_ids:
+                return True
+        run_id = item.get("runId")
+        if isinstance(run_id, str) and run_id and run_id in bridge_run_ids:
+            return True
+        return False
 
     def telegram_offset(self) -> int:
         with self._lock:
@@ -403,9 +492,16 @@ class StateStore:
 
     def seed_outbound(self, thread_id: str, cursor: int) -> None:
         with self._lock:
+            previous_thread = self._data.get("outbound_thread_id")
             self._data["outbound_thread_id"] = thread_id
             self._data["outbound_cursor"] = int(cursor)
             self._data["seen_item_ids"] = []
+            if previous_thread is not None:
+                self._data["active_channel"] = DEFAULT_ACTIVE_CHANNEL
+                self._data["bridge_message_ids"] = []
+                self._data["bridge_run_ids"] = []
+            elif self._data.get("active_channel") not in ACTIVE_CHANNELS:
+                self._data["active_channel"] = DEFAULT_ACTIVE_CHANNEL
             self._save_locked()
 
     def is_seen(self, item_id: str) -> bool:
@@ -2218,6 +2314,43 @@ class MCPClient:
         )
 
 
+def is_non_human_user_message_text(text: Any) -> bool:
+    """Return True if user_message text matches a known T3 agent/automated prefix."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    if stripped.startswith(NON_HUMAN_USER_MESSAGE_PREFIXES):
+        return True
+    return bool(_DELEGATED_TASK_QUESTION_RE.match(stripped))
+
+
+def is_human_t3_user_message(item: dict[str, Any]) -> bool:
+    """Return True if a ``t3_thread_read`` ``user_message`` came from T3 UI.
+
+    Callers must also check ``StateStore.is_bridge_originated(item)`` to ignore
+    echoes of messages forwarded by this bridge.
+    """
+    if item.get("type") != "user_message":
+        return False
+    if item.get("subagentId") is not None:
+        return False
+    if item.get("visibility") not in (None, "local"):
+        return False
+    created_by = item.get("createdBy")
+    if created_by is not None and created_by != "user":
+        return False
+    if item.get("creationSource") in NON_HUMAN_CREATION_SOURCES:
+        return False
+    sender_thread_id = item.get("senderThreadId")
+    if isinstance(sender_thread_id, str) and sender_thread_id:
+        return False
+    if is_non_human_user_message_text(item.get("text")):
+        return False
+    return True
+
+
 class Bridge:
     def __init__(
         self,
@@ -2240,6 +2373,7 @@ class Bridge:
         self._health_lock = threading.Lock()
         self._health: dict[str, Any] = {
             "status": "starting",
+            "active_channel": state.active_channel(),
             "outbound_seeded": (
                 state.outbound_cursor(config.thread_id) is not None
             ),
@@ -2565,7 +2699,23 @@ class Bridge:
             )
             return "retry"
 
+        previous_channel = self.state.active_channel()
+        channel_changed = self.state.record_bridge_inbound(
+            result.get("messageId"),
+            result.get("runId"),
+        )
         self.state.set_telegram_offset(update_id + 1)
+        if channel_changed:
+            self._log(
+                "active_channel_changed",
+                from_channel=previous_channel,
+                to_channel="telegram",
+                reason="telegram_inbound_media",
+                update_id=update_id,
+                message_id=result.get("messageId"),
+                run_id=result.get("runId"),
+            )
+        self.write_health(active_channel="telegram")
         log_fields: dict[str, Any] = {
             "update_id": update_id,
             "client_request_id": request_id,
@@ -2633,7 +2783,23 @@ class Bridge:
                 latency_ms=round((self._clock() - started) * 1000),
             )
             return "retry"
+        previous_channel = self.state.active_channel()
+        channel_changed = self.state.record_bridge_inbound(
+            result.get("messageId"),
+            result.get("runId"),
+        )
         self.state.set_telegram_offset(update_id + 1)
+        if channel_changed:
+            self._log(
+                "active_channel_changed",
+                from_channel=previous_channel,
+                to_channel="telegram",
+                reason="telegram_inbound_text",
+                update_id=update_id,
+                message_id=result.get("messageId"),
+                run_id=result.get("runId"),
+            )
+        self.write_health(active_channel="telegram")
         self._log(
             "inbound_forwarded",
             update_id=update_id,
@@ -2762,7 +2928,9 @@ class Bridge:
         existing = self.state.outbound_cursor(self.config.thread_id)
         if existing is not None:
             self.write_health(
-                outbound_seeded=True, outbound_cursor=existing
+                active_channel=self.state.active_channel(),
+                outbound_seeded=True,
+                outbound_cursor=existing,
             )
             return existing
         started = self._clock()
@@ -2784,14 +2952,28 @@ class Bridge:
             and not isinstance(item.get("position"), bool)
         ]
         cursor = max(positions) if positions else -1
+        previous_channel = self.state.active_channel()
         self.state.seed_outbound(self.config.thread_id, cursor)
+        active_channel = self.state.active_channel()
+        if active_channel != previous_channel:
+            self._log(
+                "active_channel_changed",
+                from_channel=previous_channel,
+                to_channel=active_channel,
+                reason="thread_repoint_seed",
+                thread_id=self.config.thread_id,
+                cursor=cursor,
+            )
         self.write_health(
-            outbound_seeded=True, outbound_cursor=cursor
+            active_channel=active_channel,
+            outbound_seeded=True,
+            outbound_cursor=cursor,
         )
         self._log(
             "outbound_cursor_seeded",
             thread_id=self.config.thread_id,
             cursor=cursor,
+            active_channel=active_channel,
             items_scanned=len(positions),
             latency_ms=round((self._clock() - started) * 1000),
         )
@@ -2888,6 +3070,26 @@ class Bridge:
                     if isinstance(item.get("itemId"), str)
                     else None
                 )
+                if item_type == "user_message":
+                    if (
+                        not self.state.is_bridge_originated(item)
+                        and is_human_t3_user_message(item)
+                    ):
+                        previous_channel = self.state.active_channel()
+                        if self.state.set_active_channel("t3"):
+                            self._log(
+                                "active_channel_changed",
+                                from_channel=previous_channel,
+                                to_channel="t3",
+                                reason="t3_user_message",
+                                item_id=item_id,
+                                position=position,
+                            )
+                        self.write_health(active_channel="t3")
+                    cursor = position
+                    self.state.advance_outbound(thread_id, cursor)
+                    progressed = True
+                    continue
                 if (
                     item_type != "assistant_message"
                     or item.get("subagentId") is not None
@@ -2913,6 +3115,21 @@ class Bridge:
                     cursor = position
                     self.state.advance_outbound(thread_id, cursor)
                     progressed = True
+                    continue
+                active_channel = self.state.active_channel()
+                if active_channel != "telegram":
+                    cursor = position
+                    self.state.advance_outbound(
+                        thread_id, cursor, item_id
+                    )
+                    progressed = True
+                    self._log(
+                        "outbound_suppressed",
+                        reason="active_channel_t3",
+                        active_channel=active_channel,
+                        item_id=item_id,
+                        position=position,
+                    )
                     continue
                 started = self._clock()
                 text = self._read_full_item_text(item)
@@ -2995,6 +3212,7 @@ class Bridge:
             if not progressed:
                 break
         self.write_health(
+            active_channel=self.state.active_channel(),
             outbound_seeded=True,
             outbound_cursor=self.state.outbound_cursor(thread_id),
         )
@@ -3012,6 +3230,7 @@ class Bridge:
                     self.config.thread_id
                 )
                 self.write_health(
+                    active_channel=self.state.active_channel(),
                     outbound_ok=True,
                     outbound_seeded=True,
                     outbound_cursor=cursor,
@@ -3158,6 +3377,7 @@ def main(argv: list[str] | None = None) -> int:
         "startup",
         thread_id=config.thread_id,
         owner_configured=bool(config.owner_id),
+        active_channel=state.active_channel(),
         state_file=str(config.state_file),
         health_file=str(config.health_file),
         poll_interval=config.poll_interval,
@@ -3165,6 +3385,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     bridge.write_health(
         status="starting",
+        active_channel=state.active_channel(),
         outbound_seeded=(
             state.outbound_cursor(config.thread_id) is not None
         ),
@@ -3192,6 +3413,7 @@ def main(argv: list[str] | None = None) -> int:
         raise
     bridge.write_health(
         status="running",
+        active_channel=state.active_channel(),
         outbound_seeded=(
             state.outbound_cursor(config.thread_id) is not None
         ),

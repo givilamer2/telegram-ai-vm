@@ -410,9 +410,8 @@ class T3ChatBridgeTests(unittest.TestCase):
         first = self.bridge.poll_outbound_once()
         self.assertEqual(first, 0)
         self.assertEqual(self.telegram.sent, [])
-        self.assertEqual(
-            self.bridge.state.outbound_cursor(THREAD_ID), 42
-        )
+        self.assertEqual(self.bridge.state.outbound_cursor(THREAD_ID), 42)
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
         seed_call = self.mcp.calls[0]
         self.assertEqual(seed_call[0], "t3_thread_read")
         self.assertEqual(seed_call[1]["view"], "activity")
@@ -422,21 +421,42 @@ class T3ChatBridgeTests(unittest.TestCase):
         self.assertEqual(poll_call[1]["afterPosition"], 42)
         self.assertIn("outbound_cursor_seeded", self.event_names())
 
+        # Default active_channel is "t3", so outbound replies stay silent.
         self.mcp.message_pages.append(
             {
                 "items": [
-                    assistant_item(43, "new reply after seed", item_id="new-1")
+                    assistant_item(43, "silent reply on t3", item_id="silent-1")
                 ],
                 "nextPosition": 43,
                 "hasMore": False,
             }
         )
+        self.assertEqual(self.bridge.poll_outbound_once(), 0)
+        self.assertEqual(self.telegram.sent, [])
+        self.assertEqual(self.bridge.state.outbound_cursor(THREAD_ID), 43)
+        self.assertTrue(self.bridge.state.is_seen("silent-1"))
+
+        # Once the owner chats in Telegram, subsequent replies mirror.
+        self.assertEqual(
+            self.bridge.process_update(owner_update(101, "ping from tg")),
+            "forwarded",
+        )
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    assistant_item(44, "new reply after tg", item_id="new-1")
+                ],
+                "nextPosition": 44,
+                "hasMore": False,
+            }
+        )
         self.assertEqual(self.bridge.poll_outbound_once(), 1)
         self.assertEqual(
-            self.telegram.sent, [(OWNER_ID, "new reply after seed")]
+            self.telegram.sent, [(OWNER_ID, "new reply after tg")]
         )
         self.assertEqual(
-            self.bridge.state.outbound_cursor(THREAD_ID), 43
+            self.bridge.state.outbound_cursor(THREAD_ID), 44
         )
         # A second poll of the same cursor must not duplicate.
         self.assertEqual(self.bridge.poll_outbound_once(), 0)
@@ -628,6 +648,7 @@ class T3ChatBridgeTests(unittest.TestCase):
 
     def test_outbound_skips_non_assistant_and_waits_for_running(self):
         self.bridge.state.seed_outbound(THREAD_ID, 10)
+        self.bridge.state.set_active_channel("telegram")
         self.mcp.message_pages.extend(
             [
                 {
@@ -636,6 +657,8 @@ class T3ChatBridgeTests(unittest.TestCase):
                             "position": 11,
                             "itemId": "u-11",
                             "type": "user_message",
+                            "createdBy": "agent",
+                            "creationSource": "mcp",
                             "status": "completed",
                             "text": "owner text",
                         },
@@ -714,6 +737,7 @@ class T3ChatBridgeTests(unittest.TestCase):
 
     def test_outbound_reassembles_truncated_text(self):
         self.bridge.state.seed_outbound(THREAD_ID, 20)
+        self.bridge.state.set_active_channel("telegram")
         self.mcp.message_pages.append(
             {
                 "items": [
@@ -839,6 +863,9 @@ class T3ChatBridgeTests(unittest.TestCase):
         self.assertEqual(raw["outbound_thread_id"], THREAD_ID)
         self.assertEqual(raw["outbound_cursor"], 22)
         self.assertEqual(raw["seen_item_ids"], ["item-21", "item-22"])
+        self.assertEqual(raw["active_channel"], "t3")
+        self.assertEqual(raw["bridge_message_ids"], [])
+        self.assertEqual(raw["bridge_run_ids"], [])
         self.assertEqual(
             os.stat(self.state_file).st_mode & 0o777, 0o600
         )
@@ -874,6 +901,7 @@ class T3ChatBridgeTests(unittest.TestCase):
             self.health_file.read_text(encoding="utf-8")
         )
         self.assertTrue(health["outbound_seeded"])
+        self.assertEqual(health["active_channel"], "t3")
         self.assertEqual(health["outbound_cursor"], 55)
         self.assertEqual(health["telegram_offset"], 12)
         serialized = json.dumps(health)
@@ -1759,6 +1787,551 @@ class TelegramHtmlFormattingTests(unittest.TestCase):
         for chunk in emoji_chunks:
             self.assertLessEqual(bridge.utf16_len(chunk), 4000)
             _assert_balanced_telegram_html(self, chunk)
+
+
+class ActiveChannelGatingTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.state_file = self.root / "state" / "t3-chat-bridge.json"
+        self.health_file = self.root / "health.json"
+        self.logs = []
+        self.telegram = FakeTelegram()
+        self.mcp = FakeMCP()
+        self.config = bridge.BridgeConfig(
+            telegram_token=BOT_TOKEN,
+            owner_id=OWNER_ID,
+            mcp_url="http://127.0.0.1:3773/mcp",
+            mcp_token=MCP_TOKEN,
+            thread_id=THREAD_ID,
+            state_file=self.state_file,
+            health_file=self.health_file,
+            poll_interval=0.01,
+            long_poll_timeout=0,
+            max_attempts=2,
+            backoff_base=0.0,
+            max_backoff=0.0,
+        )
+        self.bridge = self.make_bridge()
+
+    def make_bridge(self, *, thread_id=THREAD_ID, state=None):
+        config = bridge.BridgeConfig(
+            telegram_token=BOT_TOKEN,
+            owner_id=OWNER_ID,
+            mcp_url="http://127.0.0.1:3773/mcp",
+            mcp_token=MCP_TOKEN,
+            thread_id=thread_id,
+            state_file=self.state_file,
+            health_file=self.health_file,
+            poll_interval=0.01,
+            long_poll_timeout=0,
+            max_attempts=2,
+            backoff_base=0.0,
+            max_backoff=0.0,
+        )
+        return bridge.Bridge(
+            config,
+            state or bridge.StateStore(self.state_file),
+            self.telegram,
+            self.mcp,
+            clock=lambda: 100.0,
+            sleep_fn=lambda _: None,
+            log_fn=lambda event, **fields: self.logs.append(
+                {"event": event, **fields}
+            ),
+        )
+
+    @staticmethod
+    def user_item(
+        position,
+        text,
+        *,
+        item_id=None,
+        message_id=None,
+        run_id=None,
+        created_by="user",
+        creation_source="web",
+        sender_thread_id=None,
+        visibility="local",
+        client_request_id=None,
+    ):
+        item = {
+            "position": position,
+            "itemId": item_id or f"u-item-{position}",
+            "type": "user_message",
+            "status": "completed",
+            "visibility": visibility,
+            "text": text,
+        }
+        if message_id is not None:
+            item["messageId"] = message_id
+        if run_id is not None:
+            item["runId"] = run_id
+        if created_by is not None:
+            item["createdBy"] = created_by
+        if creation_source is not None:
+            item["creationSource"] = creation_source
+        if sender_thread_id is not None:
+            item["senderThreadId"] = sender_thread_id
+        if client_request_id is not None:
+            item["clientRequestId"] = client_request_id
+        return item
+
+    def test_default_and_legacy_upgrade_state_is_t3_silent(self):
+        # Fresh start defaults to "t3" and suppresses replies.
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+        self.bridge.state.seed_outbound(THREAD_ID, 10)
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    assistant_item(
+                        11, "secret reply body", item_id="a-11"
+                    )
+                ],
+                "nextPosition": 11,
+                "hasMore": False,
+            }
+        )
+        self.assertEqual(self.bridge.poll_outbound_once(), 0)
+        self.assertEqual(self.telegram.sent, [])
+        self.assertEqual(self.bridge.state.outbound_cursor(THREAD_ID), 11)
+        self.assertTrue(self.bridge.state.is_seen("a-11"))
+        suppressed = [
+            e for e in self.logs if e["event"] == "outbound_suppressed"
+        ]
+        self.assertEqual(len(suppressed), 1)
+        self.assertEqual(suppressed[0]["reason"], "active_channel_t3")
+        self.assertEqual(suppressed[0]["active_channel"], "t3")
+        self.assertEqual(suppressed[0]["item_id"], "a-11")
+        self.assertEqual(suppressed[0]["position"], 11)
+        self.assertNotIn("secret reply body", json.dumps(self.logs))
+
+        # Legacy v1 state file without active_channel / bridge_*_ids upgrades to "t3".
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        self.state_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "telegram_offset": 77,
+                    "outbound_thread_id": THREAD_ID,
+                    "outbound_cursor": 20,
+                    "seen_item_ids": ["old-1"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        upgraded = bridge.StateStore(self.state_file)
+        self.assertEqual(upgraded.active_channel(), "t3")
+        self.assertEqual(upgraded.telegram_offset(), 77)
+        self.assertEqual(upgraded.outbound_cursor(THREAD_ID), 20)
+        self.assertTrue(upgraded.is_seen("old-1"))
+        self.assertFalse(upgraded.is_bridge_originated({"messageId": "m-1"}))
+
+        upgraded_bridge = self.make_bridge(state=upgraded)
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    assistant_item(21, "still silent after upgrade", item_id="a-21")
+                ],
+                "nextPosition": 21,
+                "hasMore": False,
+            }
+        )
+        self.assertEqual(upgraded_bridge.poll_outbound_once(), 0)
+        self.assertEqual(self.telegram.sent, [])
+        self.assertEqual(upgraded.outbound_cursor(THREAD_ID), 21)
+
+    def test_owner_chats_in_t3_ui_stays_silent(self):
+        self.bridge.state.seed_outbound(THREAD_ID, 1)
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    self.user_item(2, "hello from web", creation_source="web"),
+                    assistant_item(3, "reply in web", item_id="a-3"),
+                    self.user_item(4, "hello from mobile", creation_source="mobile"),
+                    assistant_item(5, "reply in mobile", item_id="a-5"),
+                ],
+                "nextPosition": 5,
+                "hasMore": False,
+            }
+        )
+        self.assertEqual(self.bridge.poll_outbound_once(), 0)
+        self.assertEqual(self.telegram.sent, [])
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+        self.assertEqual(self.bridge.state.outbound_cursor(THREAD_ID), 5)
+
+    def test_telegram_text_flips_channel_persists_and_mirrors_followups(self):
+        self.bridge.state.seed_outbound(THREAD_ID, 10)
+        self.mcp.send_result = {
+            "threadId": THREAD_ID,
+            "messageId": "m-tg-1",
+            "runId": "r-tg-1",
+            "status": "running",
+            "delivery": "started",
+        }
+        self.assertEqual(
+            self.bridge.process_update(owner_update(900, "hi from telegram")),
+            "forwarded",
+        )
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
+        health = json.loads(self.health_file.read_text(encoding="utf-8"))
+        self.assertEqual(health["active_channel"], "telegram")
+        changed = [
+            e for e in self.logs if e["event"] == "active_channel_changed"
+        ]
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(changed[0]["from_channel"], "t3")
+        self.assertEqual(changed[0]["to_channel"], "telegram")
+        self.assertEqual(changed[0]["message_id"], "m-tg-1")
+        self.assertEqual(changed[0]["run_id"], "r-tg-1")
+        self.assertNotIn("hi from telegram", json.dumps(self.logs))
+
+        # Reloading from disk preserves active_channel and bridge ids.
+        reloaded = self.make_bridge()
+        self.assertEqual(reloaded.state.active_channel(), "telegram")
+        self.assertTrue(
+            reloaded.state.is_bridge_originated({"messageId": "m-tg-1"})
+        )
+        self.assertTrue(
+            reloaded.state.is_bridge_originated({"runId": "r-tg-1"})
+        )
+
+        # Chief of Staff reply AND follow-up update both mirror to Telegram.
+        self.mcp.message_pages.extend(
+            [
+                {
+                    "items": [
+                        assistant_item(11, "first reply", item_id="a-11")
+                    ],
+                    "nextPosition": 11,
+                    "hasMore": False,
+                },
+                {
+                    "items": [
+                        assistant_item(12, "follow-up reply", item_id="a-12")
+                    ],
+                    "nextPosition": 12,
+                    "hasMore": False,
+                },
+            ]
+        )
+        self.assertEqual(reloaded.poll_outbound_once(), 1)
+        self.assertEqual(reloaded.poll_outbound_once(), 1)
+        self.assertEqual(
+            self.telegram.sent,
+            [(OWNER_ID, "first reply"), (OWNER_ID, "follow-up reply")],
+        )
+
+    def test_telegram_media_flips_channel_and_records_ids(self):
+        self.bridge.state.seed_outbound(THREAD_ID, 20)
+        photo_bytes = b"\xff\xd8\xff\xe0photo"
+        self.telegram.files["pic-1"] = {
+            "file_id": "pic-1",
+            "file_path": "photos/pic.jpg",
+            "file_size": len(photo_bytes),
+        }
+        self.telegram.file_bytes["photos/pic.jpg"] = photo_bytes
+        self.mcp.send_attachments_result = {
+            "threadId": THREAD_ID,
+            "messageId": "m-media-1",
+            "runId": "r-media-1",
+            "status": "running",
+        }
+        update = {
+            "update_id": 910,
+            "message": {
+                "message_id": 911,
+                "from": {"id": int(OWNER_ID), "is_bot": False},
+                "chat": {"id": int(OWNER_ID), "type": "private"},
+                "photo": [{"file_id": "pic-1", "width": 100, "height": 100}],
+            },
+        }
+        self.assertEqual(self.bridge.process_update(update), "forwarded")
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
+        self.assertTrue(
+            self.bridge.state.is_bridge_originated({"messageId": "m-media-1"})
+        )
+        self.assertTrue(
+            self.bridge.state.is_bridge_originated({"runId": "r-media-1"})
+        )
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    assistant_item(21, "saw your photo", item_id="a-21")
+                ],
+                "nextPosition": 21,
+                "hasMore": False,
+            }
+        )
+        self.assertEqual(self.bridge.poll_outbound_once(), 1)
+        self.assertEqual(self.telegram.sent, [(OWNER_ID, "saw your photo")])
+
+    def test_owner_t3_text_and_attachment_only_flip_back_to_t3(self):
+        # Case 1: T3 UI text message flips back to "t3".
+        self.bridge.state.seed_outbound(THREAD_ID, 30)
+        self.bridge.state.record_bridge_inbound("m-1", "r-1")
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    self.user_item(31, "switching back to t3"),
+                    assistant_item(32, "should not mirror", item_id="a-32"),
+                ],
+                "nextPosition": 32,
+                "hasMore": False,
+            }
+        )
+        self.assertEqual(self.bridge.poll_outbound_once(), 0)
+        self.assertEqual(self.telegram.sent, [])
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+        health = json.loads(self.health_file.read_text(encoding="utf-8"))
+        self.assertEqual(health["active_channel"], "t3")
+
+        # Case 2: T3 UI attachment-only message (empty / None text) also flips back to "t3".
+        for pos, empty_text in ((33, ""), (35, None)):
+            self.bridge.state.record_bridge_inbound(f"m-{pos}", f"r-{pos}")
+            self.assertEqual(self.bridge.state.active_channel(), "telegram")
+            self.mcp.message_pages.append(
+                {
+                    "items": [
+                        self.user_item(pos, empty_text, created_by="user", creation_source="web"),
+                        assistant_item(pos + 1, "silent reply", item_id=f"a-{pos+1}"),
+                    ],
+                    "nextPosition": pos + 1,
+                    "hasMore": False,
+                }
+            )
+            self.assertEqual(self.bridge.poll_outbound_once(), 0)
+            self.assertEqual(self.telegram.sent, [])
+            self.assertEqual(self.bridge.state.active_channel(), "t3")
+
+        # Normal human text mentioning "Delegated tasks" still flips back to "t3".
+        self.bridge.state.record_bridge_inbound("m-40", "r-40")
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    self.user_item(37, "Delegated tasks look good today"),
+                    assistant_item(38, "silent reply", item_id="a-38"),
+                ],
+                "nextPosition": 38,
+                "hasMore": False,
+            }
+        )
+        self.assertEqual(self.bridge.poll_outbound_once(), 0)
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+        self.assertEqual(self.telegram.sent, [])
+
+    def test_inter_agent_and_automated_messages_do_not_flip_telegram(self):
+        self.bridge.state.seed_outbound(THREAD_ID, 50)
+        self.bridge.state.record_bridge_inbound("m-tg-50", "r-tg-50")
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    # Real T3 MCP inter-agent message (raw text, no prefix)
+                    self.user_item(
+                        51,
+                        "status update from worker",
+                        created_by="agent",
+                        creation_source="mcp",
+                        sender_thread_id="mcp:launch:worker-1",
+                    ),
+                    # Inter-agent prefix defense-in-depth (even without metadata)
+                    self.user_item(
+                        52,
+                        '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.]\n\nHi',
+                        created_by=None,
+                        creation_source=None,
+                    ),
+                    # T3 tools prefix defense-in-depth (even without metadata)
+                    self.user_item(
+                        53,
+                        "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\nPing",
+                        created_by=None,
+                        creation_source=None,
+                    ),
+                    # Scheduled task prefix defense-in-depth
+                    self.user_item(
+                        54,
+                        '[T3 Code: scheduled task "sched-1" sent this prompt, not the user typing in this chat.]\n\nCheck',
+                        created_by=None,
+                        creation_source=None,
+                    ),
+                    # System message (moe(d) -> createdBy: "system")
+                    self.user_item(
+                        55,
+                        "system note",
+                        created_by="system",
+                        creation_source="server",
+                    ),
+                    # Server resume / automated user-role message
+                    self.user_item(
+                        56,
+                        "",
+                        created_by="user",
+                        creation_source="server",
+                    ),
+                    # Delegated task completion as notification item
+                    {
+                        "position": 57,
+                        "itemId": "notif-57",
+                        "type": "notification",
+                        "status": "completed",
+                        "text": 'Delegated task finished. Read the result with task_status {"taskId":"t-1"}',
+                    },
+                    # Delegated task completion / question as user_message without metadata
+                    self.user_item(
+                        58,
+                        'Delegated task finished. Read the result with task_status {"taskId":"t-2"}',
+                        created_by=None,
+                        creation_source=None,
+                    ),
+                    self.user_item(
+                        59,
+                        "Delegated task t-3 asked a question and is still working.",
+                        created_by=None,
+                        creation_source=None,
+                    ),
+                    # Inherited user_message from fork/handoff
+                    self.user_item(
+                        60,
+                        "historical inherited prompt",
+                        visibility="inherited",
+                    ),
+                    assistant_item(
+                        61, "still mirroring to telegram", item_id="a-61"
+                    ),
+                ],
+                "nextPosition": 61,
+                "hasMore": False,
+            }
+        )
+        self.assertEqual(self.bridge.poll_outbound_once(), 1)
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
+        self.assertEqual(
+            self.telegram.sent, [(OWNER_ID, "still mirroring to telegram")]
+        )
+
+    def test_mixed_page_ordering_forwards_before_flip_and_suppresses_after(self):
+        self.bridge.state.seed_outbound(THREAD_ID, 70)
+        self.bridge.state.record_bridge_inbound("m-tg-70", "r-tg-70")
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    assistant_item(71, "for telegram", item_id="a-71"),
+                    self.user_item(72, "now chatting in t3"),
+                    assistant_item(
+                        73,
+                        "for t3 only",
+                        item_id="a-73",
+                        truncated=True,
+                        next_offset=11,
+                    ),
+                ],
+                "nextPosition": 73,
+                "hasMore": False,
+            }
+        )
+        self.assertEqual(self.bridge.poll_outbound_once(), 1)
+        self.assertEqual(self.telegram.sent, [(OWNER_ID, "for telegram")])
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+        self.assertEqual(self.bridge.state.outbound_cursor(THREAD_ID), 73)
+        self.assertTrue(self.bridge.state.is_seen("a-71"))
+        self.assertTrue(self.bridge.state.is_seen("a-73"))
+        # Must not fetch continuation chunks for suppressed assistant message.
+        self.assertFalse(
+            any(
+                name == "t3_thread_read" and "itemId" in args
+                for name, args in self.mcp.calls
+            )
+        )
+
+    def test_bridge_originated_echo_does_not_flip_telegram(self):
+        self.bridge.state.seed_outbound(THREAD_ID, 80)
+        self.bridge.state.record_bridge_inbound("m-echo", "r-echo")
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    # Matches recorded messageId (even if createdBy/creationSource omitted)
+                    self.user_item(
+                        81,
+                        "echo by messageId",
+                        message_id="m-echo",
+                        created_by=None,
+                        creation_source=None,
+                    ),
+                    # Matches recorded runId
+                    self.user_item(
+                        82,
+                        "echo by runId",
+                        run_id="r-echo",
+                        created_by=None,
+                        creation_source=None,
+                    ),
+                    # Matches clientRequestId prefix "tg-"
+                    self.user_item(
+                        83,
+                        "echo by clientRequestId",
+                        client_request_id="tg-999",
+                        created_by=None,
+                        creation_source=None,
+                    ),
+                    assistant_item(84, "reply after echoes", item_id="a-84"),
+                ],
+                "nextPosition": 84,
+                "hasMore": False,
+            }
+        )
+        self.assertEqual(self.bridge.poll_outbound_once(), 1)
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
+        self.assertEqual(
+            self.telegram.sent, [(OWNER_ID, "reply after echoes")]
+        )
+
+    def test_thread_repoint_resets_channel_and_clears_bridge_ids(self):
+        self.bridge.state.seed_outbound(THREAD_ID, 10)
+        self.bridge.state.record_bridge_inbound("m-old", "r-old")
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
+
+        new_mcp = FakeMCP()
+        new_mcp.seed_items = [
+            {"position": 5, "itemId": "seed-new", "type": "checkpoint"}
+        ]
+        self.mcp = new_mcp
+        repointed = self.make_bridge(thread_id="mcp:launch:new-thread")
+        self.assertEqual(repointed.poll_outbound_once(), 0)
+        self.assertEqual(repointed.state.active_channel(), "t3")
+        self.assertFalse(
+            repointed.state.is_bridge_originated({"messageId": "m-old"})
+        )
+        self.assertFalse(
+            repointed.state.is_bridge_originated({"runId": "r-old"})
+        )
+
+    def test_initial_seed_preserves_concurrent_inbound_telegram_flip(self):
+        # Inbound Telegram arrives before the very first seed completes.
+        self.bridge.state.record_bridge_inbound("m-early", "r-early")
+        self.mcp.seed_items = [
+            {"position": 10, "itemId": "seed-10", "type": "checkpoint"}
+        ]
+        self.assertEqual(self.bridge.seed_outbound_cursor(), 10)
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
+        self.assertTrue(
+            self.bridge.state.is_bridge_originated({"messageId": "m-early"})
+        )
+
+    def test_bridge_id_lists_are_bounded(self):
+        store = bridge.StateStore(self.state_file)
+        for i in range(bridge.MAX_BRIDGE_IDS + 25):
+            store.record_bridge_inbound(f"m-{i}", f"r-{i}")
+        snap = store.snapshot()
+        self.assertEqual(len(snap["bridge_message_ids"]), bridge.MAX_BRIDGE_IDS)
+        self.assertEqual(len(snap["bridge_run_ids"]), bridge.MAX_BRIDGE_IDS)
+        self.assertFalse(store.is_bridge_originated({"messageId": "m-0"}))
+        self.assertTrue(
+            store.is_bridge_originated(
+                {"messageId": f"m-{bridge.MAX_BRIDGE_IDS + 24}"}
+            )
+        )
 
 
 if __name__ == "__main__":
