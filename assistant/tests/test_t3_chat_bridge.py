@@ -37,6 +37,10 @@ class FakeTelegram:
         self.send_error = None
         self.send_error_once = False
         self.updates = []
+        self.files = {}
+        self.file_bytes = {}
+        self.get_file_error = None
+        self.download_error = None
 
     def get_me(self):
         self.calls.append(("getMe",))
@@ -49,6 +53,30 @@ class FakeTelegram:
     def get_updates(self, *, offset, timeout, allowed_updates=("message",)):
         self.calls.append(("getUpdates", offset, timeout))
         return list(self.updates)
+
+    def get_file(self, file_id):
+        self.calls.append(("getFile", file_id))
+        if self.get_file_error is not None:
+            raise self.get_file_error
+        return dict(self.files[file_id])
+
+    def download_file(self, file_path, *, max_bytes=bridge.TELEGRAM_MAX_FILE_BYTES):
+        self.calls.append(("downloadFile", file_path, max_bytes))
+        if self.download_error is not None:
+            raise self.download_error
+        data = self.file_bytes[file_path]
+        if len(data) > max_bytes:
+            raise bridge.MediaRejectedError(
+                "too_large",
+                "That file is too large. Telegram bots can only download "
+                "files up to 20 MiB.",
+            )
+        if not data:
+            raise bridge.MediaRejectedError(
+                "empty",
+                "That file appears to be empty, so I couldn't forward it.",
+            )
+        return data
 
     def send_message(self, text, *, chat_id=None):
         self.sent.append((str(chat_id), text))
@@ -64,6 +92,7 @@ class FakeTelegram:
 class FakeMCP:
     def __init__(self):
         self.calls = []
+        self.uploads = []
         self.seed_items = []
         self.message_pages = []
         self.continuations = {}
@@ -75,6 +104,66 @@ class FakeMCP:
             "delivery": "started",
         }
         self.send_error = None
+        self.prepare_result = None
+        self.prepare_error = None
+        self.upload_error = None
+        self.send_attachments_result = {
+            "threadId": THREAD_ID,
+            "messageId": "m-att-1",
+            "runId": "r-att-1",
+            "status": "running",
+        }
+        self.send_attachments_error = None
+
+    def prepare_attachment_upload(
+        self, *, attachment_type, name, mime_type, size_bytes
+    ):
+        self.calls.append(
+            (
+                "t3_attachment_prepare_upload",
+                {
+                    "upload": {
+                        "type": attachment_type,
+                        "name": name,
+                        "mimeType": mime_type,
+                        "sizeBytes": size_bytes,
+                    }
+                },
+            )
+        )
+        if self.prepare_error is not None:
+            raise self.prepare_error
+        if self.prepare_result is not None:
+            return dict(self.prepare_result)
+        return {
+            "attachmentId": f"pending-{len(self.calls)}",
+            "relativeUrl": f"/api/attachments/upload/tok-{len(self.calls)}",
+            "uploadUrl": f"http://127.0.0.1:3773/api/attachments/upload/tok-{len(self.calls)}",
+            "expiresAt": 9999999999999,
+        }
+
+    def upload_attachment_bytes(self, prepared, data, *, mime_type):
+        self.uploads.append((dict(prepared), bytes(data), mime_type))
+        if self.upload_error is not None:
+            raise self.upload_error
+
+    def send_thread_attachments(
+        self, *, thread_id, message, attachments, client_request_id
+    ):
+        self.calls.append(
+            (
+                "t3_thread_send_attachments",
+                {
+                    "threadId": thread_id,
+                    "clientRequestId": client_request_id,
+                    "message": message,
+                    "attachments": [dict(item) for item in attachments],
+                },
+            )
+        )
+        if self.send_attachments_error is not None:
+            raise self.send_attachments_error
+        return dict(self.send_attachments_result)
 
     def call_tool(self, name, arguments):
         self.calls.append((name, dict(arguments)))
@@ -679,38 +768,65 @@ class T3ChatBridgeTests(unittest.TestCase):
         )
 
     def test_media_notice_for_owner_and_ignore_others(self):
-        owner_media = {
+        owner_unsupported = {
             "update_id": 400,
             "message": {
                 "from": {"id": int(OWNER_ID), "is_bot": False},
                 "chat": {"id": int(OWNER_ID), "type": "private"},
-                "voice": {"file_id": "voice-file"},
+                "sticker": {"file_id": "sticker-file"},
             },
         }
         self.assertEqual(
-            self.bridge.process_update(owner_media), "media_notice"
+            self.bridge.process_update(owner_unsupported), "media_notice"
         )
         self.assertEqual(
             self.telegram.sent,
             [(OWNER_ID, bridge.MEDIA_NOTICE)],
         )
+        self.assertIn("photos", bridge.MEDIA_NOTICE)
+        self.assertIn("documents/files", bridge.MEDIA_NOTICE)
+        self.assertIn("voice notes", bridge.MEDIA_NOTICE)
+        self.assertIn("audio", bridge.MEDIA_NOTICE)
         self.assertEqual(self.mcp.calls, [])
         self.assertEqual(self.bridge.state.telegram_offset(), 401)
 
-        other_media = {
+        owner_location = {
             "update_id": 401,
             "message": {
-                "from": {"id": 999, "is_bot": False},
-                "chat": {"id": 999, "type": "private"},
-                "photo": [{"file_id": "photo-file"}],
+                "from": {"id": int(OWNER_ID), "is_bot": False},
+                "chat": {"id": int(OWNER_ID), "type": "private"},
+                "location": {"latitude": 59.9, "longitude": 10.7},
             },
         }
         self.assertEqual(
-            self.bridge.process_update(other_media), "ignored"
+            self.bridge.process_update(owner_location), "media_notice"
         )
-        self.assertEqual(len(self.telegram.sent), 1)
-        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(len(self.telegram.sent), 2)
         self.assertEqual(self.bridge.state.telegram_offset(), 402)
+
+        for offset_id, payload in enumerate(
+            (
+                {"photo": [{"file_id": "photo-file"}]},
+                {"document": {"file_id": "doc-file", "file_name": "a.pdf"}},
+                {"voice": {"file_id": "voice-file"}},
+                {"audio": {"file_id": "audio-file"}},
+            ),
+            start=402,
+        ):
+            other_media = {
+                "update_id": offset_id,
+                "message": {
+                    "from": {"id": 999, "is_bot": False},
+                    "chat": {"id": 999, "type": "private"},
+                    **payload,
+                },
+            }
+            self.assertEqual(
+                self.bridge.process_update(other_media), "ignored"
+            )
+        self.assertEqual(len(self.telegram.sent), 2)
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(self.bridge.state.telegram_offset(), 406)
 
     def test_state_persistence_is_atomic_and_reloads(self):
         store = bridge.StateStore(self.state_file)
@@ -799,6 +915,573 @@ class T3ChatBridgeTests(unittest.TestCase):
         self.assertNotIn(BOT_TOKEN, line)
         self.assertNotIn(MCP_TOKEN, line)
         self.assertIn("[redacted]", line)
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body, *, status=200, headers=None):
+        self._buf = io.BytesIO(body)
+        self.status = status
+        self.headers = headers or {}
+
+    def read(self, n=-1):
+        return self._buf.read(n)
+
+    def getcode(self):
+        return self.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class InboundMediaTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.state_file = self.root / "state" / "t3-chat-bridge.json"
+        self.health_file = self.root / "health.json"
+        self.logs = []
+        self.telegram = FakeTelegram()
+        self.mcp = FakeMCP()
+        self.config = bridge.BridgeConfig(
+            telegram_token=BOT_TOKEN,
+            owner_id=OWNER_ID,
+            mcp_url="http://100.86.181.21:3773/mcp",
+            mcp_token=MCP_TOKEN,
+            thread_id=THREAD_ID,
+            state_file=self.state_file,
+            health_file=self.health_file,
+            poll_interval=0.01,
+            long_poll_timeout=0,
+            max_attempts=2,
+            backoff_base=0.0,
+            max_backoff=0.0,
+        )
+        self.bridge = bridge.Bridge(
+            self.config,
+            bridge.StateStore(self.state_file),
+            self.telegram,
+            self.mcp,
+            clock=lambda: 100.0,
+            sleep_fn=lambda _: None,
+            log_fn=lambda event, **fields: self.logs.append(
+                {"event": event, **fields}
+            ),
+        )
+
+    def _owner_media_update(self, update_id, **fields):
+        return {
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id + 1,
+                "from": {"id": int(OWNER_ID), "is_bot": False},
+                "chat": {"id": int(OWNER_ID), "type": "private"},
+                **fields,
+            },
+        }
+
+    def test_inbound_photo_picks_highest_res_and_forwards_with_caption(self):
+        photo_bytes = b"\xff\xd8\xff\xe0fake-jpeg-data"
+        self.telegram.files["hi-res"] = {
+            "file_id": "hi-res",
+            "file_path": "photos/file_42.jpg",
+            "file_size": len(photo_bytes),
+        }
+        self.telegram.file_bytes["photos/file_42.jpg"] = photo_bytes
+        update = self._owner_media_update(
+            800,
+            photo=[
+                {"file_id": "thumb", "width": 90, "height": 90, "file_size": 500},
+                {"file_id": "hi-res", "width": 1280, "height": 960, "file_size": 1000},
+            ],
+            caption="  look at this sensitive caption  ",
+        )
+        self.assertEqual(self.bridge.process_update(update), "forwarded")
+        self.assertEqual(self.bridge.state.telegram_offset(), 801)
+        self.assertEqual(
+            self.telegram.calls,
+            [
+                ("getFile", "hi-res"),
+                ("downloadFile", "photos/file_42.jpg", bridge.TELEGRAM_MAX_FILE_BYTES),
+            ],
+        )
+        self.assertEqual(len(self.mcp.uploads), 1)
+        _, uploaded_bytes, uploaded_mime = self.mcp.uploads[0]
+        self.assertEqual(uploaded_bytes, photo_bytes)
+        self.assertEqual(uploaded_mime, "image/jpeg")
+
+        prepare_name, prepare_args = self.mcp.calls[0]
+        self.assertEqual(prepare_name, "t3_attachment_prepare_upload")
+        self.assertEqual(
+            prepare_args,
+            {
+                "upload": {
+                    "type": "image",
+                    "name": "telegram-photo-800.jpg",
+                    "mimeType": "image/jpeg",
+                    "sizeBytes": len(photo_bytes),
+                }
+            },
+        )
+        send_name, send_args = self.mcp.calls[1]
+        self.assertEqual(send_name, "t3_thread_send_attachments")
+        self.assertEqual(send_args["threadId"], THREAD_ID)
+        self.assertEqual(send_args["clientRequestId"], "tg-800")
+        self.assertEqual(send_args["message"], "look at this sensitive caption")
+        self.assertEqual(
+            send_args["attachments"],
+            [
+                {
+                    "type": "image",
+                    "id": "pending-1",
+                    "name": "telegram-photo-800.jpg",
+                    "mimeType": "image/jpeg",
+                    "sizeBytes": len(photo_bytes),
+                }
+            ],
+        )
+        serialized = json.dumps(self.logs)
+        self.assertNotIn("sensitive caption", serialized)
+        self.assertNotIn("fake-jpeg-data", serialized)
+        self.assertNotIn("uploadUrl", serialized)
+        self.assertEqual(self.logs[-1]["event"], "inbound_media_forwarded")
+        self.assertEqual(self.logs[-1]["media_kind"], "photo")
+        self.assertEqual(self.logs[-1]["mime_type"], "image/jpeg")
+        self.assertEqual(self.logs[-1]["size_bytes"], len(photo_bytes))
+
+    def test_inbound_photo_without_caption_uses_default_and_png_path(self):
+        png_bytes = b"\x89PNG\r\n\x1a\npng-payload"
+        self.telegram.files["p1"] = {
+            "file_id": "p1",
+            "file_path": "photos/shot.png",
+            "file_size": len(png_bytes),
+        }
+        self.telegram.file_bytes["photos/shot.png"] = png_bytes
+        update = self._owner_media_update(
+            801,
+            photo=[{"file_id": "p1", "width": 640, "height": 480}],
+        )
+        self.assertEqual(self.bridge.process_update(update), "forwarded")
+        prepare_args = self.mcp.calls[0][1]["upload"]
+        self.assertEqual(prepare_args["type"], "image")
+        self.assertEqual(prepare_args["name"], "telegram-photo-801.png")
+        self.assertEqual(prepare_args["mimeType"], "image/png")
+        send_args = self.mcp.calls[1][1]
+        self.assertEqual(send_args["message"], "[Photo sent from Telegram]")
+
+    def test_inbound_documents_image_vs_file_and_oversized_image_downgrade(self):
+        cases = [
+            ("doc-png", "screen.png", "image/png", b"png-bytes", "image", "image/png", "screen.png"),
+            ("doc-webp", "pic.webp", "image/webp", b"webp-bytes", "image", "image/webp", "pic.webp"),
+            ("doc-pdf", "../dir/report.pdf", "application/pdf", b"%PDF-1.7", "file", "application/pdf", "report.pdf"),
+            ("doc-heic", "photo.heic", "image/heic", b"heic-bytes", "file", "image/heic", "photo.heic"),
+            ("doc-missing", None, None, b"raw-bytes", "file", "application/octet-stream", "file-814"),
+        ]
+        for idx, (fid, fname, mime, payload, expected_type, expected_mime, expected_name) in enumerate(cases, start=810):
+            self.mcp.calls.clear()
+            self.mcp.uploads.clear()
+            self.telegram.files[fid] = {
+                "file_id": fid,
+                "file_path": f"documents/{fid}",
+                "file_size": len(payload),
+            }
+            self.telegram.file_bytes[f"documents/{fid}"] = payload
+            doc = {"file_id": fid, "file_size": len(payload)}
+            if fname is not None:
+                doc["file_name"] = fname
+            if mime is not None:
+                doc["mime_type"] = mime
+            self.assertEqual(
+                self.bridge.process_update(self._owner_media_update(idx, document=doc)),
+                "forwarded",
+            )
+            upload_spec = self.mcp.calls[0][1]["upload"]
+            self.assertEqual(upload_spec["type"], expected_type)
+            self.assertEqual(upload_spec["mimeType"], expected_mime)
+            self.assertEqual(upload_spec["name"], expected_name)
+            self.assertEqual(
+                self.mcp.calls[1][1]["message"],
+                f"[File sent from Telegram: {expected_name}]",
+            )
+
+        # 12 MiB PNG exceeds T3's 10 MiB image limit -> downgrade to type="file"
+        self.mcp.calls.clear()
+        self.mcp.uploads.clear()
+        big_png = b"x" * (12 * 1024 * 1024)
+        self.telegram.files["doc-big-png"] = {
+            "file_id": "doc-big-png",
+            "file_path": "documents/big.png",
+            "file_size": len(big_png),
+        }
+        self.telegram.file_bytes["documents/big.png"] = big_png
+        self.assertEqual(
+            self.bridge.process_update(
+                self._owner_media_update(
+                    820,
+                    document={
+                        "file_id": "doc-big-png",
+                        "file_name": "big.png",
+                        "mime_type": "image/png",
+                        "file_size": len(big_png),
+                    },
+                )
+            ),
+            "forwarded",
+        )
+        self.assertEqual(self.mcp.calls[0][1]["upload"]["type"], "file")
+        self.assertEqual(self.mcp.calls[1][1]["attachments"][0]["type"], "file")
+
+    def test_inbound_voice_and_audio_with_and_without_caption(self):
+        ogg_bytes = b"OggS-voice"
+        self.telegram.files["v1"] = {
+            "file_id": "v1",
+            "file_path": "voice/file_1.oga",
+            "file_size": len(ogg_bytes),
+        }
+        self.telegram.file_bytes["voice/file_1.oga"] = ogg_bytes
+        self.assertEqual(
+            self.bridge.process_update(
+                self._owner_media_update(
+                    830,
+                    voice={"file_id": "v1", "duration": 7, "mime_type": "audio/ogg"},
+                )
+            ),
+            "forwarded",
+        )
+        self.assertEqual(self.mcp.calls[0][1]["upload"]["type"], "file")
+        self.assertEqual(self.mcp.calls[0][1]["upload"]["mimeType"], "audio/ogg")
+        self.assertEqual(self.mcp.calls[0][1]["upload"]["name"], "voice-830.ogg")
+        self.assertEqual(
+            self.mcp.calls[1][1]["message"], "[Voice note sent from Telegram]"
+        )
+        self.assertEqual(self.logs[-1]["duration_s"], 7)
+
+        self.mcp.calls.clear()
+        mp3_bytes = b"ID3-audio"
+        self.telegram.files["a1"] = {
+            "file_id": "a1",
+            "file_path": "music/clip.mp3",
+            "file_size": len(mp3_bytes),
+        }
+        self.telegram.file_bytes["music/clip.mp3"] = mp3_bytes
+        self.assertEqual(
+            self.bridge.process_update(
+                self._owner_media_update(
+                    831,
+                    audio={"file_id": "a1", "duration": 15, "file_name": "clip.mp3"},
+                    caption="listen to this",
+                )
+            ),
+            "forwarded",
+        )
+        self.assertEqual(self.mcp.calls[0][1]["upload"]["type"], "file")
+        self.assertEqual(self.mcp.calls[0][1]["upload"]["mimeType"], "audio/mpeg")
+        self.assertEqual(self.mcp.calls[0][1]["upload"]["name"], "clip.mp3")
+        self.assertEqual(self.mcp.calls[1][1]["message"], "listen to this")
+
+        self.mcp.calls.clear()
+        self.assertEqual(
+            self.bridge.process_update(
+                self._owner_media_update(
+                    832,
+                    audio={"file_id": "a1", "mime_type": "audio/mpeg"},
+                )
+            ),
+            "forwarded",
+        )
+        self.assertEqual(self.mcp.calls[0][1]["upload"]["name"], "audio-832.mp3")
+        self.assertEqual(
+            self.mcp.calls[1][1]["message"], "[Audio sent from Telegram]"
+        )
+
+    def test_resolve_upload_url_prefers_relative_url_over_loopback(self):
+        mcp_url = "http://100.86.181.21:3773/mcp"
+        self.assertEqual(
+            bridge.resolve_upload_url(
+                mcp_url,
+                {
+                    "relativeUrl": "/api/attachments/upload/abc.sig",
+                    "uploadUrl": "http://127.0.0.1:3773/api/attachments/upload/abc.sig",
+                },
+            ),
+            "http://100.86.181.21:3773/api/attachments/upload/abc.sig",
+        )
+        self.assertEqual(
+            bridge.resolve_upload_url(
+                mcp_url,
+                {"relativeUrl": "/api/attachments/upload/abc.sig"},
+            ),
+            "http://100.86.181.21:3773/api/attachments/upload/abc.sig",
+        )
+        self.assertEqual(
+            bridge.resolve_upload_url(
+                mcp_url,
+                {"uploadUrl": "https://uploads.example.test/api/attachments/upload/abc"},
+            ),
+            "https://uploads.example.test/api/attachments/upload/abc",
+        )
+        with self.assertRaises(bridge.MCPError):
+            bridge.resolve_upload_url(mcp_url, {"relativeUrl": "//evil.test/x"})
+
+    def test_mcp_upload_attachment_bytes_posts_raw_bytes_without_auth_and_retries(self):
+        client = bridge.MCPClient(
+            "http://100.86.181.21:3773/mcp",
+            MCP_TOKEN,
+            max_attempts=2,
+            backoff_base=0.0,
+            sleep_fn=lambda _: None,
+        )
+        captured = []
+        calls = {"count": 0}
+
+        def fake_urlopen(request, timeout=None):
+            captured.append(
+                (
+                    request.full_url,
+                    request.get_method(),
+                    dict(request.header_items()),
+                    request.data,
+                )
+            )
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise bridge.urllib.error.HTTPError(
+                    request.full_url,
+                    503,
+                    "Service Unavailable",
+                    {},
+                    io.BytesIO(b"busy"),
+                )
+            return _FakeHTTPResponse(b"", status=204)
+
+        with mock.patch.object(bridge.urllib.request, "urlopen", side_effect=fake_urlopen):
+            client.upload_attachment_bytes(
+                {
+                    "relativeUrl": "/api/attachments/upload/signed-tok",
+                    "uploadUrl": "http://127.0.0.1:3773/api/attachments/upload/signed-tok",
+                },
+                b"hello",
+                mime_type="text/plain",
+            )
+        self.assertEqual(len(captured), 2)
+        url, method, headers, body = captured[0]
+        self.assertEqual(
+            url, "http://100.86.181.21:3773/api/attachments/upload/signed-tok"
+        )
+        self.assertEqual(method, "POST")
+        self.assertEqual(body, b"hello")
+        lowered = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(lowered["content-type"], "text/plain")
+        self.assertEqual(lowered["content-length"], "5")
+        self.assertNotIn("authorization", lowered)
+
+    def test_size_guards_reject_pre_download_getfile_and_streaming_overlimit(self):
+        # 1) Pre-download file_size > 20 MiB never calls getFile or downloadFile
+        self.assertEqual(
+            self.bridge.process_update(
+                self._owner_media_update(
+                    840,
+                    document={
+                        "file_id": "too-big",
+                        "file_name": "huge.zip",
+                        "mime_type": "application/zip",
+                        "file_size": bridge.TELEGRAM_MAX_FILE_BYTES + 1,
+                    },
+                )
+            ),
+            "media_rejected",
+        )
+        self.assertEqual(self.telegram.calls, [("sendMessage", OWNER_ID, mock.ANY)])
+        self.assertIn("20 MiB", self.telegram.sent[-1][1])
+        self.assertEqual(self.bridge.state.telegram_offset(), 841)
+        self.assertEqual(self.logs[-1]["event"], "inbound_media_rejected")
+
+        # 2) Telegram getFile returns HTTP 400 "file is too big"
+        self.telegram.calls.clear()
+        self.telegram.get_file_error = bridge.TelegramError(
+            "getFile", code=400, description="Bad Request: file is too big"
+        )
+        self.assertEqual(
+            self.bridge.process_update(
+                self._owner_media_update(
+                    841,
+                    document={"file_id": "big-server", "file_name": "x.bin"},
+                )
+            ),
+            "media_rejected",
+        )
+        self.assertEqual(self.bridge.state.telegram_offset(), 842)
+        self.telegram.get_file_error = None
+
+        # 3) Real download_file enforces Content-Length header before reading
+        tg = bridge.TelegramClient(
+            BOT_TOKEN,
+            owner_id=OWNER_ID,
+            max_attempts=1,
+            sleep_fn=lambda _: None,
+        )
+        with mock.patch.object(
+            bridge.urllib.request,
+            "urlopen",
+            return_value=_FakeHTTPResponse(
+                b"abc", headers={"Content-Length": "100"}
+            ),
+        ):
+            with self.assertRaises(bridge.MediaRejectedError) as ctx:
+                tg.download_file("docs/a.bin", max_bytes=10)
+            self.assertEqual(ctx.exception.reason, "too_large")
+
+        # 4) Real download_file aborts streaming when Content-Length is missing
+        read_sizes = []
+
+        class _EndlessStream:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n):
+                read_sizes.append(n)
+                return b"a" * n
+
+        with mock.patch.object(
+            bridge.urllib.request, "urlopen", return_value=_EndlessStream()
+        ):
+            with self.assertRaises(bridge.MediaRejectedError) as ctx:
+                tg.download_file("docs/stream.bin", max_bytes=1024)
+            self.assertEqual(ctx.exception.reason, "too_large")
+        self.assertEqual(read_sizes, [1025])
+
+        # 5) Empty 0-byte download raises MediaRejectedError("empty")
+        with mock.patch.object(
+            bridge.urllib.request,
+            "urlopen",
+            return_value=_FakeHTTPResponse(b"", headers={"Content-Length": "0"}),
+        ):
+            with self.assertRaises(bridge.MediaRejectedError) as ctx:
+                tg.download_file("docs/empty.bin", max_bytes=1024)
+            self.assertEqual(ctx.exception.reason, "empty")
+
+        # 6) Path traversal rejected before network request
+        with self.assertRaises(bridge.TelegramError):
+            tg.download_file("../secret/token")
+
+    def test_transient_media_failures_do_not_advance_offset_and_retry(self):
+        data = b"photo-bytes"
+        self.telegram.files["p-retry"] = {
+            "file_id": "p-retry",
+            "file_path": "photos/retry.jpg",
+            "file_size": len(data),
+        }
+        self.telegram.file_bytes["photos/retry.jpg"] = data
+        update = self._owner_media_update(
+            850,
+            photo=[{"file_id": "p-retry", "width": 100, "height": 100}],
+        )
+
+        # Transient getFile error
+        self.telegram.get_file_error = bridge.TelegramError("getFile", code=502)
+        self.assertEqual(self.bridge.process_update(update), "retry")
+        self.assertEqual(self.bridge.state.telegram_offset(), 0)
+        self.telegram.get_file_error = None
+
+        # Transient upload error
+        self.mcp.upload_error = bridge.MCPError(
+            status=503, message="storage busy", transient=True
+        )
+        self.assertEqual(self.bridge.process_update(update), "retry")
+        self.assertEqual(self.bridge.state.telegram_offset(), 0)
+        self.mcp.upload_error = None
+
+        # Transient send_thread_attachments error
+        self.mcp.send_attachments_error = bridge.MCPError(
+            status=500, message="server error", transient=True
+        )
+        self.assertEqual(self.bridge.process_update(update), "retry")
+        self.assertEqual(self.bridge.state.telegram_offset(), 0)
+        self.mcp.send_attachments_error = None
+
+        # Next attempt succeeds with idempotent clientRequestId
+        self.assertEqual(self.bridge.process_update(update), "forwarded")
+        self.assertEqual(self.bridge.state.telegram_offset(), 851)
+        sends = [
+            args
+            for name, args in self.mcp.calls
+            if name == "t3_thread_send_attachments"
+        ]
+        self.assertEqual([s["clientRequestId"] for s in sends], ["tg-850", "tg-850"])
+
+    def test_download_error_and_media_logs_redact_tokens_and_captions(self):
+        tg = bridge.TelegramClient(
+            BOT_TOKEN,
+            owner_id=OWNER_ID,
+            max_attempts=1,
+            sleep_fn=lambda _: None,
+        )
+        secret_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/photos/secret.jpg"
+        with mock.patch.object(
+            bridge.urllib.request,
+            "urlopen",
+            side_effect=bridge.urllib.error.URLError(f"boom {secret_url}"),
+        ):
+            with self.assertRaises(bridge.TelegramError) as ctx:
+                tg.download_file("photos/secret.jpg")
+        self.assertNotIn(BOT_TOKEN, ctx.exception.description)
+        self.assertNotIn("photos/secret.jpg", ctx.exception.description)
+
+        with mock.patch.object(
+            bridge.urllib.request,
+            "urlopen",
+            side_effect=bridge.urllib.error.HTTPError(
+                secret_url, 404, f"Not Found {secret_url}", {}, io.BytesIO(b"nope")
+            ),
+        ):
+            with self.assertRaises(bridge.TelegramError) as ctx:
+                tg.download_file("photos/secret.jpg")
+        self.assertEqual(ctx.exception.code, 404)
+        self.assertNotIn(BOT_TOKEN, ctx.exception.description)
+        self.assertNotIn("photos/secret.jpg", ctx.exception.description)
+
+        self.telegram.files["p-sec"] = {
+            "file_id": "p-sec",
+            "file_path": "photos/secret.jpg",
+            "file_size": 4,
+        }
+        self.telegram.file_bytes["photos/secret.jpg"] = b"1234"
+        self.mcp.upload_error = bridge.MCPError(
+            status=500,
+            message=f"failed with {BOT_TOKEN} and {MCP_TOKEN}",
+            transient=True,
+        )
+        output = io.StringIO()
+        real_log_bridge = bridge.Bridge(
+            self.config,
+            bridge.StateStore(self.state_file),
+            self.telegram,
+            self.mcp,
+            clock=lambda: 100.0,
+            sleep_fn=lambda _: None,
+            log_fn=bridge.log_event,
+        )
+        with contextlib.redirect_stdout(output):
+            real_log_bridge.process_update(
+                self._owner_media_update(
+                    860,
+                    photo=[{"file_id": "p-sec", "width": 10, "height": 10}],
+                    caption="super-private-caption",
+                )
+            )
+        logged = output.getvalue()
+        self.assertNotIn(BOT_TOKEN, logged)
+        self.assertNotIn(MCP_TOKEN, logged)
+        self.assertNotIn("super-private-caption", logged)
+        self.assertNotIn("photos/secret.jpg", logged)
 
 
 class _TagBalanceChecker(html.parser.HTMLParser):

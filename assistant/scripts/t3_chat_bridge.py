@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -66,9 +67,61 @@ BACKOFF_BASE = 1.0
 MAX_BACKOFF = 10.0
 
 MEDIA_NOTICE = (
-    "I can only read text messages right now. "
-    "Photos, files, and voice notes will be supported in phase 2."
+    "I support text messages, photos, documents/files, voice notes, and audio "
+    "right now. Other media types (videos, stickers, locations, contacts, "
+    "polls, etc.) aren't supported yet."
 )
+TELEGRAM_MAX_FILE_BYTES = 20 * 1024 * 1024
+T3_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+T3_MAX_FILE_BYTES = 50 * 1024 * 1024
+T3_MAX_MESSAGE_CHARS = 120000
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
+UPLOAD_TIMEOUT = 60
+ALLOWED_IMAGE_MIME_TYPES = frozenset(
+    {"image/gif", "image/jpeg", "image/png", "image/webp"}
+)
+_MIME_TO_EXT = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/svg+xml": ".svg",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/flac": ".flac",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/webm": ".webm",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+}
+_EXT_TO_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".svg": "image/svg+xml",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+    ".weba": "audio/webm",
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+}
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 MEDIA_KEYS = (
     "photo",
     "voice",
@@ -432,6 +485,270 @@ class MCPToolError(MCPError):
         super().__init__(
             status=None, message=message or f"{tool} returned an error"
         )
+
+
+class MediaRejectedError(Exception):
+    def __init__(self, reason: str, reply_text: str):
+        self.reason = reason
+        self.reply_text = reply_text
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class InboundMedia:
+    kind: str
+    file_id: str
+    file_name: str
+    mime_type: str
+    file_size: int | None = None
+    duration: int | None = None
+    caption: str = ""
+
+
+def _normalize_mime_type(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.split(";", 1)[0].strip().lower()
+
+
+def _infer_mime_from_name(name: str) -> str:
+    ext = Path(name).suffix.lower()
+    return _EXT_TO_MIME.get(ext, "")
+
+
+def _sanitize_filename(name: Any, fallback: str) -> str:
+    if not isinstance(name, str):
+        return fallback
+    cleaned = name.replace("\\", "/").split("/")[-1]
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned).strip()
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    if len(cleaned) > 180:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and len(ext) <= 16:
+            cleaned = stem[: 180 - len(ext) - 1] + "." + ext
+        else:
+            cleaned = cleaned[:180]
+    return cleaned
+
+
+def _sanitize_telegram_file_path(file_path: Any) -> str:
+    if not isinstance(file_path, str):
+        raise TelegramError(
+            "getFile", code=400, description="missing file_path"
+        )
+    cleaned = file_path.strip()
+    if not cleaned or "\x00" in cleaned or "\\" in cleaned or "://" in cleaned:
+        raise TelegramError(
+            "getFile", code=400, description="invalid file_path"
+        )
+    cleaned = cleaned.lstrip("/")
+    if not cleaned:
+        raise TelegramError(
+            "getFile", code=400, description="empty file_path"
+        )
+    segments = cleaned.split("/")
+    if any(seg in {"", ".", ".."} for seg in segments):
+        raise TelegramError(
+            "getFile", code=400, description="invalid file_path"
+        )
+    return "/".join(urllib.parse.quote(seg, safe="-_.~") for seg in segments)
+
+
+def _optional_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def _trim_caption(message: dict[str, Any]) -> str:
+    raw = message.get("caption")
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip()[:T3_MAX_MESSAGE_CHARS]
+
+
+def extract_supported_media(
+    message: dict[str, Any], update_id: int
+) -> InboundMedia | None:
+    caption = _trim_caption(message)
+
+    photos = message.get("photo")
+    if isinstance(photos, list):
+        candidates = [
+            (index, item)
+            for index, item in enumerate(photos)
+            if isinstance(item, dict)
+            and isinstance(item.get("file_id"), str)
+            and item.get("file_id")
+        ]
+        if candidates:
+            _, best = max(
+                candidates,
+                key=lambda pair: (
+                    (_optional_nonneg_int(pair[1].get("width")) or 0)
+                    * (_optional_nonneg_int(pair[1].get("height")) or 0),
+                    _optional_nonneg_int(pair[1].get("file_size")) or 0,
+                    pair[0],
+                ),
+            )
+            return InboundMedia(
+                kind="photo",
+                file_id=best["file_id"],
+                file_name=f"telegram-photo-{update_id}.jpg",
+                mime_type="image/jpeg",
+                file_size=_optional_nonneg_int(best.get("file_size")),
+                caption=caption,
+            )
+
+    document = message.get("document")
+    if (
+        isinstance(document, dict)
+        and isinstance(document.get("file_id"), str)
+        and document.get("file_id")
+    ):
+        file_name = _sanitize_filename(
+            document.get("file_name"), f"file-{update_id}"
+        )
+        mime_type = (
+            _normalize_mime_type(document.get("mime_type"))
+            or _infer_mime_from_name(file_name)
+            or "application/octet-stream"
+        )
+        return InboundMedia(
+            kind="document",
+            file_id=document["file_id"],
+            file_name=file_name,
+            mime_type=mime_type,
+            file_size=_optional_nonneg_int(document.get("file_size")),
+            caption=caption,
+        )
+
+    voice = message.get("voice")
+    if (
+        isinstance(voice, dict)
+        and isinstance(voice.get("file_id"), str)
+        and voice.get("file_id")
+    ):
+        mime_type = _normalize_mime_type(voice.get("mime_type")) or "audio/ogg"
+        ext = _MIME_TO_EXT.get(mime_type, ".ogg")
+        return InboundMedia(
+            kind="voice",
+            file_id=voice["file_id"],
+            file_name=f"voice-{update_id}{ext}",
+            mime_type=mime_type,
+            file_size=_optional_nonneg_int(voice.get("file_size")),
+            duration=_optional_nonneg_int(voice.get("duration")),
+            caption=caption,
+        )
+
+    audio = message.get("audio")
+    if (
+        isinstance(audio, dict)
+        and isinstance(audio.get("file_id"), str)
+        and audio.get("file_id")
+    ):
+        mime_type = _normalize_mime_type(audio.get("mime_type"))
+        raw_name = audio.get("file_name")
+        if not mime_type and isinstance(raw_name, str):
+            mime_type = _infer_mime_from_name(raw_name)
+        mime_type = mime_type or "audio/mpeg"
+        ext = _MIME_TO_EXT.get(mime_type, ".mp3")
+        file_name = _sanitize_filename(raw_name, f"audio-{update_id}{ext}")
+        return InboundMedia(
+            kind="audio",
+            file_id=audio["file_id"],
+            file_name=file_name,
+            mime_type=mime_type,
+            file_size=_optional_nonneg_int(audio.get("file_size")),
+            duration=_optional_nonneg_int(audio.get("duration")),
+            caption=caption,
+        )
+
+    return None
+
+
+def _refine_media_metadata(
+    media: InboundMedia, file_path: str
+) -> tuple[str, str]:
+    file_name = media.file_name
+    mime_type = media.mime_type
+    path_ext = Path(file_path).suffix.lower()
+    if media.kind == "photo" and path_ext:
+        inferred = _EXT_TO_MIME.get(path_ext, "")
+        if inferred in ALLOWED_IMAGE_MIME_TYPES:
+            mime_type = inferred
+            file_name = str(Path(file_name).with_suffix(path_ext))
+    elif (
+        media.kind == "document"
+        and mime_type == "application/octet-stream"
+        and path_ext
+    ):
+        inferred = _EXT_TO_MIME.get(path_ext, "")
+        if inferred:
+            mime_type = inferred
+        if not Path(file_name).suffix and re.fullmatch(
+            r"\.[a-z0-9]{1,12}", path_ext
+        ):
+            file_name = f"{file_name}{path_ext}"
+    return file_name, mime_type
+
+
+def resolve_attachment_type(
+    kind: str, mime_type: str, size_bytes: int
+) -> str:
+    mime = _normalize_mime_type(mime_type)
+    if (
+        kind in {"photo", "document"}
+        and mime in ALLOWED_IMAGE_MIME_TYPES
+        and 1 <= size_bytes <= T3_MAX_IMAGE_BYTES
+    ):
+        return "image"
+    return "file"
+
+
+def default_media_message(kind: str, file_name: str, caption: str) -> str:
+    if caption:
+        return caption[:T3_MAX_MESSAGE_CHARS]
+    if kind == "photo":
+        return "[Photo sent from Telegram]"
+    if kind == "document":
+        return f"[File sent from Telegram: {file_name}]"
+    if kind == "voice":
+        return "[Voice note sent from Telegram]"
+    if kind == "audio":
+        return "[Audio sent from Telegram]"
+    return "[File sent from Telegram]"
+
+
+def resolve_upload_url(mcp_url: str, prepared: dict[str, Any]) -> str:
+    mcp_parts = urllib.parse.urlsplit(mcp_url)
+    if mcp_parts.scheme not in {"http", "https"} or not mcp_parts.netloc:
+        raise MCPError(
+            status=None,
+            message="invalid MCP URL origin",
+            transient=False,
+        )
+    relative_url = prepared.get("relativeUrl")
+    if (
+        isinstance(relative_url, str)
+        and relative_url.startswith("/")
+        and not relative_url.startswith("//")
+    ):
+        return f"{mcp_parts.scheme}://{mcp_parts.netloc}{relative_url}"
+    upload_url = prepared.get("uploadUrl")
+    if isinstance(upload_url, str) and upload_url:
+        upload_parts = urllib.parse.urlsplit(upload_url)
+        if (
+            upload_parts.scheme in {"http", "https"}
+            and upload_parts.netloc
+        ):
+            return upload_url
+    raise MCPError(
+        status=None,
+        message="prepare_upload returned no usable upload URL",
+        transient=False,
+    )
 
 
 def _utf16_units(character: str) -> int:
@@ -1354,6 +1671,103 @@ class TelegramClient:
         result = self._call("getWebhookInfo", {})
         return result if isinstance(result, dict) else {}
 
+    def get_file(self, file_id: str) -> dict[str, Any]:
+        attempts = 0
+        while True:
+            try:
+                result = self._call("getFile", {"file_id": file_id})
+                return result if isinstance(result, dict) else {}
+            except TelegramError as error:
+                if error.transient and attempts < self.max_attempts - 1:
+                    self._sleep_before_retry(attempts, error)
+                    attempts += 1
+                    continue
+                raise
+
+    def download_file(
+        self,
+        file_path: str,
+        *,
+        max_bytes: int = TELEGRAM_MAX_FILE_BYTES,
+        timeout: float | None = None,
+    ) -> bytes:
+        safe_path = _sanitize_telegram_file_path(file_path)
+        url = f"{self.api_base}/file/bot{self.token}/{safe_path}"
+        attempts = 0
+        while True:
+            request = urllib.request.Request(url, method="GET")
+            try:
+                with urllib.request.urlopen(
+                    request, timeout=timeout or self.timeout
+                ) as response:
+                    content_length = response.headers.get("Content-Length")
+                    if content_length is not None:
+                        try:
+                            declared = int(content_length.strip())
+                        except ValueError:
+                            declared = None
+                        if declared is not None and declared > max_bytes:
+                            raise MediaRejectedError(
+                                "too_large",
+                                "That file is too large. Telegram bots can "
+                                "only download files up to 20 MiB.",
+                            )
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        remaining = max_bytes - total
+                        to_read = min(DOWNLOAD_CHUNK_BYTES, remaining + 1)
+                        chunk = response.read(to_read)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise MediaRejectedError(
+                                "too_large",
+                                "That file is too large. Telegram bots can "
+                                "only download files up to 20 MiB.",
+                            )
+                        chunks.append(chunk)
+                    if total == 0:
+                        raise MediaRejectedError(
+                            "empty",
+                            "That file appears to be empty, so I couldn't "
+                            "forward it.",
+                        )
+                    return b"".join(chunks)
+            except MediaRejectedError:
+                raise
+            except urllib.error.HTTPError as error:
+                retry_after = None
+                raw_retry = error.headers.get("Retry-After") if error.headers else None
+                if raw_retry is not None:
+                    try:
+                        retry_after = float(raw_retry.strip())
+                    except ValueError:
+                        retry_after = None
+                tg_error = TelegramError(
+                    "downloadFile",
+                    code=_as_int(error.code) if error.code is not None else None,
+                    description=f"HTTP {error.code}",
+                    retry_after=retry_after,
+                )
+                if tg_error.transient and attempts < self.max_attempts - 1:
+                    self._sleep_before_retry(attempts, tg_error)
+                    attempts += 1
+                    continue
+                raise tg_error from None
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                tg_error = TelegramError(
+                    "downloadFile",
+                    code=None,
+                    description=type(error).__name__,
+                )
+                if tg_error.transient and attempts < self.max_attempts - 1:
+                    self._sleep_before_retry(attempts, tg_error)
+                    attempts += 1
+                    continue
+                raise tg_error from None
+
     def get_updates(
         self,
         *,
@@ -1701,6 +2115,108 @@ class MCPClient:
                         continue
                     raise
 
+    def prepare_attachment_upload(
+        self,
+        *,
+        attachment_type: str,
+        name: str,
+        mime_type: str,
+        size_bytes: int,
+    ) -> dict[str, Any]:
+        return self.call_tool(
+            "t3_attachment_prepare_upload",
+            {
+                "upload": {
+                    "type": attachment_type,
+                    "name": name,
+                    "mimeType": mime_type,
+                    "sizeBytes": int(size_bytes),
+                }
+            },
+        )
+
+    def upload_attachment_bytes(
+        self,
+        prepared: dict[str, Any],
+        data: bytes,
+        *,
+        mime_type: str,
+        timeout: float = UPLOAD_TIMEOUT,
+    ) -> None:
+        upload_url = resolve_upload_url(self.url, prepared)
+        headers = {
+            "Content-Type": mime_type,
+            "Content-Length": str(len(data)),
+        }
+        attempts = 0
+        while True:
+            request = urllib.request.Request(
+                upload_url,
+                data=data,
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(
+                    request, timeout=timeout
+                ) as response:
+                    status = getattr(response, "status", None)
+                    if status is None:
+                        status = response.getcode()
+                    if status is not None and not (200 <= int(status) < 300):
+                        raise MCPError(
+                            status=int(status),
+                            message=f"upload returned HTTP {status}",
+                            transient=int(status) == 429 or int(status) >= 500,
+                        )
+                    return
+            except urllib.error.HTTPError as error:
+                raw_error = ""
+                try:
+                    raw_error = error.read(1024).decode("utf-8", "replace")
+                except Exception:
+                    pass
+                status = int(error.code)
+                mcp_error = MCPError(
+                    status=status,
+                    message=(raw_error.strip() or f"HTTP {status}")[:300],
+                    transient=status == 429 or status >= 500,
+                )
+                if mcp_error.transient and attempts < self.max_attempts - 1:
+                    self._sleep_before_retry(attempts, mcp_error)
+                    attempts += 1
+                    continue
+                raise mcp_error from None
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                mcp_error = MCPError(
+                    status=None,
+                    message=type(error).__name__,
+                    transient=True,
+                )
+                if mcp_error.transient and attempts < self.max_attempts - 1:
+                    self._sleep_before_retry(attempts, mcp_error)
+                    attempts += 1
+                    continue
+                raise mcp_error from None
+
+    def send_thread_attachments(
+        self,
+        *,
+        thread_id: str,
+        message: str,
+        attachments: list[dict[str, Any]],
+        client_request_id: str,
+    ) -> dict[str, Any]:
+        return self.call_tool(
+            "t3_thread_send_attachments",
+            {
+                "threadId": thread_id,
+                "clientRequestId": client_request_id,
+                "message": message,
+                "attachments": attachments,
+            },
+        )
+
 
 class Bridge:
     def __init__(
@@ -1814,6 +2330,9 @@ class Bridge:
         text = message.get("text")
         if isinstance(text, str) and text.strip():
             return self._forward_inbound_text(update_id, text)
+        media = extract_supported_media(message, update_id)
+        if media is not None:
+            return self._forward_inbound_media(update_id, media)
         if self.has_media(message):
             return self._send_media_notice(update_id)
         self.state.set_telegram_offset(update_id + 1)
@@ -1823,6 +2342,246 @@ class Bridge:
             reason="unsupported_message",
         )
         return "ignored"
+
+    def _notify_media_rejected(
+        self,
+        update_id: int,
+        media: InboundMedia,
+        reason: str,
+        reply_text: str,
+        started: float,
+    ) -> str:
+        try:
+            self.telegram.send_message(reply_text, chat_id=self.config.owner_id)
+        except TelegramError as error:
+            if not error.permanent:
+                self._log(
+                    "inbound_media_error",
+                    update_id=update_id,
+                    media_kind=media.kind,
+                    mime_type=media.mime_type,
+                    size_bytes=media.file_size,
+                    status_code=error.code,
+                    error="notify_transient_error",
+                    retry=True,
+                    latency_ms=round((self._clock() - started) * 1000),
+                )
+                return "retry"
+        self.state.set_telegram_offset(update_id + 1)
+        self._log(
+            "inbound_media_rejected",
+            update_id=update_id,
+            media_kind=media.kind,
+            mime_type=media.mime_type,
+            size_bytes=media.file_size,
+            reason=reason,
+            latency_ms=round((self._clock() - started) * 1000),
+        )
+        return "media_rejected"
+
+    def _forward_inbound_media(
+        self, update_id: int, media: InboundMedia
+    ) -> str:
+        started = self._clock()
+        request_id = f"tg-{update_id}"
+        mime_type = media.mime_type
+        file_name = media.file_name
+        size_bytes = media.file_size
+
+        if size_bytes is not None and size_bytes > TELEGRAM_MAX_FILE_BYTES:
+            return self._notify_media_rejected(
+                update_id,
+                media,
+                "too_large",
+                "That file is too large. Telegram bots can only download "
+                "files up to 20 MiB.",
+                started,
+            )
+        if size_bytes == 0:
+            return self._notify_media_rejected(
+                update_id,
+                media,
+                "empty",
+                "That file appears to be empty, so I couldn't forward it.",
+                started,
+            )
+
+        try:
+            file_info = self.telegram.get_file(media.file_id)
+            reported_size = _optional_nonneg_int(file_info.get("file_size"))
+            if reported_size is not None:
+                size_bytes = reported_size
+                if reported_size > TELEGRAM_MAX_FILE_BYTES:
+                    raise MediaRejectedError(
+                        "too_large",
+                        "That file is too large. Telegram bots can only "
+                        "download files up to 20 MiB.",
+                    )
+                if reported_size == 0:
+                    raise MediaRejectedError(
+                        "empty",
+                        "That file appears to be empty, so I couldn't "
+                        "forward it.",
+                    )
+            file_path = file_info.get("file_path")
+            if not isinstance(file_path, str) or not file_path.strip():
+                raise TelegramError(
+                    "getFile", code=400, description="missing file_path"
+                )
+            file_name, mime_type = _refine_media_metadata(media, file_path)
+            data = self.telegram.download_file(
+                file_path, max_bytes=TELEGRAM_MAX_FILE_BYTES
+            )
+            size_bytes = len(data)
+            attachment_type = resolve_attachment_type(
+                media.kind, mime_type, size_bytes
+            )
+            prepared = self.mcp.prepare_attachment_upload(
+                attachment_type=attachment_type,
+                name=file_name,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+            )
+            attachment_id = prepared.get("attachmentId")
+            if not isinstance(attachment_id, str) or not attachment_id:
+                raise MCPError(
+                    status=None,
+                    message="prepare_upload returned no attachmentId",
+                    transient=True,
+                )
+            self.mcp.upload_attachment_bytes(
+                prepared, data, mime_type=mime_type
+            )
+            result = self.mcp.send_thread_attachments(
+                thread_id=self.config.thread_id,
+                message=default_media_message(
+                    media.kind, file_name, media.caption
+                ),
+                attachments=[
+                    {
+                        "type": attachment_type,
+                        "id": attachment_id,
+                        "name": file_name,
+                        "mimeType": mime_type,
+                        "sizeBytes": size_bytes,
+                    }
+                ],
+                client_request_id=request_id,
+            )
+        except MediaRejectedError as error:
+            return self._notify_media_rejected(
+                update_id,
+                InboundMedia(
+                    kind=media.kind,
+                    file_id=media.file_id,
+                    file_name=file_name,
+                    mime_type=mime_type,
+                    file_size=size_bytes,
+                    duration=media.duration,
+                    caption=media.caption,
+                ),
+                error.reason,
+                error.reply_text,
+                started,
+            )
+        except TelegramError as error:
+            if (
+                error.code == 400
+                and "file is too big" in (error.description or "").lower()
+            ):
+                return self._notify_media_rejected(
+                    update_id,
+                    media,
+                    "too_large",
+                    "That file is too large. Telegram bots can only download "
+                    "files up to 20 MiB.",
+                    started,
+                )
+            if error.permanent:
+                self.state.set_telegram_offset(update_id + 1)
+                self._log(
+                    "inbound_media_error",
+                    update_id=update_id,
+                    media_kind=media.kind,
+                    mime_type=mime_type,
+                    size_bytes=size_bytes,
+                    status_code=error.code,
+                    error=(error.description or "")[:160],
+                    retry=False,
+                    latency_ms=round((self._clock() - started) * 1000),
+                )
+                return "error"
+            self._log(
+                "inbound_media_error",
+                update_id=update_id,
+                media_kind=media.kind,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+                status_code=error.code,
+                error=(error.description or "")[:160],
+                retry=True,
+                latency_ms=round((self._clock() - started) * 1000),
+            )
+            return "retry"
+        except MCPToolError as error:
+            self.state.set_telegram_offset(update_id + 1)
+            self._log(
+                "inbound_media_error",
+                update_id=update_id,
+                media_kind=media.kind,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+                status="tool_error",
+                error=error.message[:160],
+                retry=False,
+                latency_ms=round((self._clock() - started) * 1000),
+            )
+            return "error"
+        except MCPError as error:
+            if not error.transient and error.status in {400, 404, 405, 422}:
+                self.state.set_telegram_offset(update_id + 1)
+                self._log(
+                    "inbound_media_error",
+                    update_id=update_id,
+                    media_kind=media.kind,
+                    mime_type=mime_type,
+                    size_bytes=size_bytes,
+                    status=error.status,
+                    error=error.message[:160],
+                    retry=False,
+                    latency_ms=round((self._clock() - started) * 1000),
+                )
+                return "error"
+            self._log(
+                "inbound_media_error",
+                update_id=update_id,
+                media_kind=media.kind,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+                status=error.status,
+                error=error.message[:160],
+                retry=True,
+                latency_ms=round((self._clock() - started) * 1000),
+            )
+            return "retry"
+
+        self.state.set_telegram_offset(update_id + 1)
+        log_fields: dict[str, Any] = {
+            "update_id": update_id,
+            "client_request_id": request_id,
+            "media_kind": media.kind,
+            "attachment_type": attachment_type,
+            "mime_type": mime_type,
+            "size_bytes": size_bytes,
+            "message_id": result.get("messageId"),
+            "run_id": result.get("runId"),
+            "status": result.get("status"),
+            "latency_ms": round((self._clock() - started) * 1000),
+        }
+        if media.duration is not None:
+            log_fields["duration_s"] = media.duration
+        self._log("inbound_media_forwarded", **log_fields)
+        return "forwarded"
 
     def _forward_inbound_text(
         self, update_id: int, text: str
