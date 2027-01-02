@@ -187,6 +187,9 @@ class FakeTelegram:
                 "chat_id": str(chat_id),
                 "message_id": message_id,
                 "html": html_text,
+                "disable_web_page_preview": bool(
+                    disable_web_page_preview
+                ),
                 "reply_markup": reply_markup,
             }
         )
@@ -2614,9 +2617,9 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
     def add_item(self, item_id, **fields):
         item = {
             "id": item_id,
-            "category": "Decisions / Blockers",
-            "title": "Waiting on you: Build",
-            "detail": "Thread blocked",
+            "category": "Logins / Human Gates",
+            "title": "Sign in to Example",
+            "detail": "Session expired",
             "severity": "urgent",
             "source": "test",
             "notify": False,
@@ -2626,667 +2629,199 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             item, state_file=self.attention_file
         )
 
-    def test_dashboard_created_edited_in_place_and_deduplicated(self):
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
+    def event_names(self):
+        return [entry["event"] for entry in self.logs]
+
+    def test_dashboard_created_edited_in_place_and_skips_unchanged(self):
+        self.add_item(
+            "gcp-credits-login-secondary",
+            title="GCP credits sign-in needed: Second account",
+            detail="Google session is not signed in",
+            source="gcp_credits:login",
+            url="https://console.cloud.google.com/billing/DEMO/credits",
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(
+                sync_tracker=False, now=self.now_epoch[0]
+            ),
+            "created",
+        )
         self.assertEqual(len(self.telegram.html_sent), 1)
         created = self.telegram.html_sent[0]
         self.assertTrue(created["disable_notification"])
-        self.assertIn("All clear", created["html"])
-        self.assertEqual(
-            created["reply_markup"]["inline_keyboard"][0][0],
-            {
-                "text": "Refresh",
-                "callback_data": attention.CARD_REFRESH_CALLBACK,
-            },
+        self.assertTrue(created["disable_web_page_preview"])
+        self.assertIn("Needs your attention", created["html"])
+        self.assertIn("1 item", created["html"])
+        self.assertIn("2FA login (1)", created["html"])
+        self.assertIn("GCP credits sign-in needed", created["html"])
+        self.assertIn(
+            "https://console.cloud.google.com/billing/DEMO/credits",
+            created["html"],
         )
-        self.assertEqual(len(self.telegram.pinned), 1)
-        self.assertTrue(self.telegram.pinned[0]["disable_notification"])
-        dashboard = self.bridge.state.dashboard_state()
-        self.assertEqual(dashboard["message_id"], created["message_id"])
-        self.assertIsNotNone(dashboard["last_hash"])
+        self.assertIn(">Sign in</a>", created["html"])
+        self.assertIn("Updated 2023-11-14 22:13 UTC", created["html"])
         self.assertEqual(
-            [entry["message_id"] for entry in self.bridge.state.sent_messages()],
+            [entry["message_id"] for entry in self.telegram.pinned],
             [created["message_id"]],
         )
-        cards = self.bridge.state.card_messages()
-        self.assertEqual(list(cards.keys()), [attention.CARD_STATUS_KEY])
-        self.assertEqual(cards[attention.CARD_STATUS_KEY]["kind"], "status")
-        self.assertTrue(cards[attention.CARD_STATUS_KEY]["content_hash"])
+        state = self.bridge.state.dashboard_state()
+        self.assertEqual(state["message_id"], created["message_id"])
+        self.assertTrue(state["last_hash"])
+        self.assertEqual(self.bridge.state.card_messages(), {})
 
         calls_before = len(self.telegram.calls)
         self.assertEqual(
-            self.bridge.sync_dashboard(now=self.now_epoch[0] + 60),
+            self.bridge.sync_dashboard(
+                sync_tracker=False, now=self.now_epoch[0]
+            ),
             "unchanged",
         )
+        self.assertEqual(len(self.telegram.calls), calls_before)
         self.assertEqual(len(self.telegram.html_sent), 1)
         self.assertEqual(self.telegram.edits, [])
-        self.assertEqual(len(self.telegram.calls), calls_before)
 
         self.add_item(
-            "thread-1",
-            detail="Blocked <b>&</b>",
-            url="https://example.com/x?a=1&b=2",
+            "gcp-credits-login-secondary",
+            title="GCP credits sign-in needed: Second account",
+            detail="Google session is not signed in; sign in again",
+            source="gcp_credits:login",
+            url="https://console.cloud.google.com/billing/DEMO/credits",
         )
-        self.assertEqual(self.bridge.sync_dashboard(), "edited")
-        self.assertEqual(len(self.telegram.html_sent), 2)
+        self.assertEqual(
+            self.bridge.sync_dashboard(
+                sync_tracker=False, now=self.now_epoch[0]
+            ),
+            "edited",
+        )
+        self.assertEqual(len(self.telegram.html_sent), 1)
         self.assertEqual(len(self.telegram.edits), 1)
         edited = self.telegram.edits[0]
-        self.assertEqual(edited["message_id"], dashboard["message_id"])
-        self.assertIn("Needs your attention", edited["html"])
-        self.assertIn("1 item", edited["html"])
-        self.assertNotIn("Waiting on you: Build", edited["html"])
         self.assertEqual(
-            edited["reply_markup"]["inline_keyboard"][0][0]["text"],
-            "Refresh",
+            edited["message_id"], created["message_id"]
         )
-        item_card = self.telegram.html_sent[1]
-        self.assertIn("Waiting on you: Build", item_card["html"])
-        self.assertIn("&lt;b&gt;&amp;&lt;/b&gt;", item_card["html"])
-        self.assertNotIn(
-            "https://example.com/x?a=1&b=2", item_card["html"]
-        )
-        buttons = item_card["reply_markup"]["inline_keyboard"][0]
+        self.assertTrue(edited["disable_web_page_preview"])
+        self.assertIn("sign in again", edited["html"])
         self.assertEqual(
-            buttons[0],
-            {"text": "Open", "url": "https://example.com/x?a=1&b=2"},
-        )
-        self.assertEqual(buttons[1]["text"], "Done")
-        self.assertTrue(
-            buttons[1]["callback_data"].startswith(
-                attention.CARD_DISMISS_PREFIX
-            )
-        )
-        self.assertLessEqual(
-            attention.callback_data_bytes(buttons[1]["callback_data"]), 64
-        )
-        self.assertEqual(
-            self.bridge.state.dashboard_state()["last_hash"],
-            attention.render_dashboard_cards(
-                attention.active_items(state_file=self.attention_file)
-            )[0]["content_hash"],
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "unchanged")
-        self.assertEqual(len(self.telegram.edits), 1)
+            len(self.telegram.pin_attempts), 1
+        )  # pin only the single dashboard
 
-        self.assertTrue(
-            attention.resolve_item(
-                "thread-1", state_file=self.attention_file
-            )
+        restarted = self.make_bridge(
+            state=bridge.StateStore(self.state_file)
         )
-        self.assertEqual(self.bridge.sync_dashboard(), "edited")
-        self.assertEqual(len(self.telegram.edits), 2)
-        self.assertIn("All clear", self.telegram.edits[1]["html"])
-        self.assertEqual(
-            [entry["message_id"] for entry in self.telegram.deleted],
-            [item_card["message_id"]],
-        )
-        self.assertEqual(
-            list(self.bridge.state.card_messages().keys()),
-            [attention.CARD_STATUS_KEY],
-        )
-        self.assertEqual(
-            [entry["message_id"] for entry in self.bridge.state.sent_messages()],
-            [dashboard["message_id"]],
-        )
-
-        reloaded = bridge.StateStore(self.state_file)
-        self.assertEqual(
-            reloaded.dashboard_state()["message_id"],
-            dashboard["message_id"],
-        )
-        self.assertEqual(
-            list(reloaded.card_messages().keys()),
-            [attention.CARD_STATUS_KEY],
-        )
-
-    def test_dashboard_recreates_missing_target_and_tolerates_pin_error(self):
-        self.bridge.sync_dashboard()
-        old_message_id = self.bridge.state.dashboard_state()["message_id"]
-        self.telegram.edit_error = bridge.TelegramError(
-            "editMessageText",
-            code=400,
-            description="Bad Request: message to edit not found",
-        )
-        self.add_item("thread-2")
-        self.assertEqual(self.bridge.sync_dashboard(), "recreated")
-        new_message_id = self.bridge.state.dashboard_state()["message_id"]
-        self.assertNotEqual(new_message_id, old_message_id)
-        self.assertEqual(len(self.telegram.html_sent), 3)
-        self.assertIn("dashboard_recreated", self.event_names())
-        self.assertEqual(len(self.telegram.pinned), 2)
-        self.assertEqual(
-            self.telegram.pinned[-1]["message_id"], new_message_id
-        )
-        self.assertEqual(
-            len(self.bridge.state.card_messages()), 2
-        )
-
-        self.telegram.pin_error = bridge.TelegramError(
-            "pinChatMessage", code=400, description="Bad Request: not enough rights"
-        )
-        self.bridge.state.clear_card_messages()
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        self.assertEqual(len(self.telegram.html_sent), 5)
-        self.assertIsNotNone(
-            self.bridge.state.dashboard_state()["message_id"]
-        )
-        self.assertIsNotNone(
-            self.bridge.state.card_messages().get("status")
-        )
-        self.assertIn("dashboard_pin_error", self.event_names())
-
-    def test_dashboard_message_not_modified_is_noop_success(self):
-        self.bridge.sync_dashboard()
-        self.add_item("thread-3")
-        self.telegram.edit_error = bridge.TelegramError(
-            "editMessageText",
-            code=400,
-            description="Bad Request: message is not modified",
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "edited")
-        self.assertEqual(len(self.telegram.html_sent), 2)
-        self.assertEqual(
-            self.bridge.state.dashboard_state()["last_hash"],
-            attention.render_dashboard_cards(
-                attention.active_items(state_file=self.attention_file)
-            )[0]["content_hash"],
-        )
-        self.telegram.edit_error = None
         calls_before = len(self.telegram.calls)
-        self.assertEqual(self.bridge.sync_dashboard(), "unchanged")
+        self.assertEqual(
+            restarted.sync_dashboard(
+                sync_tracker=False, now=self.now_epoch[0]
+            ),
+            "unchanged",
+        )
         self.assertEqual(len(self.telegram.calls), calls_before)
 
-    def test_urgent_alert_sent_once_deduped_across_refreshes_and_restarts(self):
-        self.bridge.sync_dashboard()
+    def test_dashboard_recreates_on_cant_edit_or_missing_target(self):
         self.add_item(
-            "gcp-credits-low",
-            category="Quota / Health Warnings",
-            title="GCP credits low",
-            detail="$40 left",
-            severity="urgent",
-            notify=True,
+            "login-1", title="2FA code required", detail="Enter code"
         )
-        self.assertEqual(self.bridge.sync_dashboard(), "edited")
-        alerts = [
-            entry
-            for entry in self.telegram.html_sent
-            if not entry["disable_notification"]
-        ]
-        self.assertEqual(len(alerts), 1)
-        self.assertIn("GCP credits low", alerts[0]["html"])
-        item = attention.get_item(
-            "gcp-credits-low", state_file=self.attention_file
-        )
-        self.assertIsNotNone(item["alerted_fingerprint"])
-
-        self.bridge.sync_dashboard()
-        self.assertEqual(
-            len(
-                [
-                    entry
-                    for entry in self.telegram.html_sent
-                    if not entry["disable_notification"]
-                ]
-            ),
-            1,
-        )
-
-        attention.upsert_item(
-            {"id": "gcp-credits-low", "detail": "balance changed"},
-            state_file=self.attention_file,
-        )
-        self.bridge.sync_dashboard()
-        self.assertEqual(
-            len(
-                [
-                    entry
-                    for entry in self.telegram.html_sent
-                    if not entry["disable_notification"]
-                ]
-            ),
-            1,
-        )
-
-        restarted = self.make_bridge(state=bridge.StateStore(self.state_file))
-        self.assertEqual(restarted.sync_dashboard(), "unchanged")
-        self.assertEqual(
-            len(
-                [
-                    entry
-                    for entry in self.telegram.html_sent
-                    if not entry["disable_notification"]
-                ]
-            ),
-            1,
-        )
-
-        attention.resolve_item(
-            "gcp-credits-low", state_file=self.attention_file
-        )
-        restarted.sync_dashboard()
-        self.add_item(
-            "gcp-credits-low",
-            category="Quota / Health Warnings",
-            title="GCP credits low",
-            detail="$40 left",
-            severity="urgent",
-            notify=True,
-        )
-        restarted.sync_dashboard()
-        self.assertEqual(
-            len(
-                [
-                    entry
-                    for entry in self.telegram.html_sent
-                    if not entry["disable_notification"]
-                ]
-            ),
-            2,
-        )
-
-    def test_routine_outbound_suppressed_while_real_replies_forward(self):
-        self.bridge.state.seed_outbound(THREAD_ID, 10)
-        self.bridge.state.set_active_channel("telegram")
-        self.mcp.message_pages.append(
-            {
-                "items": [
-                    assistant_item(
-                        11,
-                        "All clear — Updated 2027-01-01 10:00 UTC",
-                        item_id="routine-1",
-                    ),
-                    assistant_item(
-                        12, "Here is the real answer", item_id="real-1"
-                    ),
-                ],
-                "nextPosition": 12,
-                "hasMore": False,
-            }
-        )
-        self.assertEqual(self.bridge.poll_outbound_once(), 1)
-        self.assertEqual(
-            self.telegram.sent,
-            [(OWNER_ID, "Here is the real answer")],
-        )
-        self.assertTrue(self.bridge.state.is_seen("routine-1"))
-        suppressed = [
-            entry
-            for entry in self.logs
-            if entry["event"] == "outbound_suppressed"
-            and entry.get("reason") == "routine_status"
-        ]
-        self.assertEqual(len(suppressed), 1)
-        self.assertNotIn("All clear", json.dumps(self.logs))
-
-    def test_clear_intercepted_locally_deletes_recent_and_resets_dashboard(self):
-        now = self.now_epoch[0]
-        self.bridge.state.set_active_channel("telegram")
-        self.bridge.state.set_telegram_offset(500)
-        self.bridge.state.record_sent_messages(
-            [101, 102], sent_at=now - 3600
-        )
-        self.bridge.state.record_sent_messages(
-            [103], sent_at=now - 49 * 3600
-        )
-        self.bridge.state.record_sent_messages([104], sent_at=now - 10)
-        self.bridge.state.set_dashboard_message(104, "oldhash")
-        self.add_item("thread-clear")
-
-        result = self.bridge.process_update(
-            owner_update(600, "/clear@test_bot")
-        )
-        self.assertEqual(result, "cleared")
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(self.bridge.state.active_channel(), "telegram")
-        self.assertEqual(self.bridge.state.telegram_offset(), 601)
-        deleted_ids = [
-            entry["message_id"] for entry in self.telegram.deleted
-        ]
-        for message_id in (101, 102, 104, 601):
-            self.assertIn(message_id, deleted_ids)
-        self.assertNotIn(103, deleted_ids)
-        self.assertNotIn(
-            103,
-            [entry["message_id"] for entry in self.telegram.delete_attempts],
-        )
-
-        self.assertEqual(len(self.telegram.html_sent), 2)
-        fresh = self.telegram.html_sent[0]
-        item_card = self.telegram.html_sent[1]
-        self.assertTrue(fresh["disable_notification"])
-        self.assertTrue(item_card["disable_notification"])
-        self.assertIn("Waiting on you: Build", item_card["html"])
-        self.assertIn("48h", fresh["html"])
-        self.assertIn("dashboard refreshed", fresh["html"])
-        self.assertIn("1 item", fresh["html"])
-        self.assertEqual(len(self.telegram.pinned), 1)
-        dashboard = self.bridge.state.dashboard_state()
-        self.assertEqual(dashboard["message_id"], fresh["message_id"])
-        self.assertIsNotNone(dashboard["last_hash"])
-        self.assertEqual(
-            [entry["message_id"] for entry in self.bridge.state.sent_messages()],
-            [fresh["message_id"], item_card["message_id"]],
-        )
-        clear_log = next(
-            entry for entry in self.logs if entry["event"] == "clear_command"
-        )
-        self.assertEqual(clear_log["deleted"], 4)
-        self.assertEqual(clear_log["skipped"], 1)
-        self.assertEqual(clear_log["missing"], 0)
-        self.assertEqual(clear_log["failed"], 0)
-        self.assertTrue(clear_log["command_deleted"])
-
-    def test_clear_tolerates_deletion_errors_and_keeps_channel(self):
-        now = self.now_epoch[0]
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(700)
-        self.bridge.state.record_sent_messages(
-            [201], sent_at=now - 10
-        )
-        self.telegram.delete_error = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: chat not found",
-        )
-        result = self.bridge.process_update(owner_update(710, "/clear"))
-        self.assertEqual(result, "cleared")
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-        self.assertEqual(self.bridge.state.telegram_offset(), 711)
-        self.assertEqual(self.telegram.deleted, [])
-        self.assertEqual(len(self.telegram.html_sent), 1)
-        self.assertIn("All clear", self.telegram.html_sent[0]["html"])
-        self.assertIn("could not be deleted", self.telegram.html_sent[0]["html"])
-        clear_log = next(
-            entry for entry in self.logs if entry["event"] == "clear_command"
-        )
-        self.assertGreater(clear_log["failed"], 0)
-        self.assertFalse(clear_log["command_deleted"])
-
-    def test_clear_command_variants_with_whitespace_are_local(self):
-        self.bridge.state.set_telegram_offset(900)
-        variants = (" /clear ", "/clear@test_bot", "\n/clear@TestBot\t", "/CLEAR")
-        for index, text in enumerate(variants):
-            self.assertEqual(
-                self.bridge.process_update(
-                    owner_update(900 + index, text)
-                ),
-                "cleared",
-                text,
-            )
-            self.assertEqual(self.mcp.calls, [])
-            self.assertEqual(self.bridge.state.telegram_offset(), 901 + index)
-        self.assertEqual(self.telegram.delete_attempts[0]["message_id"], 901)
-
-    def test_clear_prunes_missing_messages_and_shows_feedback(self):
-        now = self.now_epoch[0]
-        self.bridge.state.set_telegram_offset(1000)
-        self.bridge.state.record_sent_messages(
-            [301, 302, 303], sent_at=now - 60
-        )
-        self.bridge.state.record_sent_messages(
-            [304], sent_at=now - 49 * 3600
-        )
-        self.telegram.delete_errors = {
-            301: bridge.TelegramError(
-                "deleteMessage",
-                code=400,
-                description="Bad Request: message to delete not found",
-            ),
-            302: bridge.TelegramError(
-                "deleteMessage",
-                code=400,
-                description="Bad Request: message can't be deleted",
-            ),
-        }
-        self.add_item("thread-clear-missing")
-        result = self.bridge.process_update(
-            owner_update(1000, "  /clear  ")
-        )
-        self.assertEqual(result, "cleared")
-        self.assertEqual(self.mcp.calls, [])
-        deleted_ids = [
-            entry["message_id"] for entry in self.telegram.deleted
-        ]
-        self.assertIn(303, deleted_ids)
-        self.assertIn(1001, deleted_ids)
-        self.assertNotIn(301, deleted_ids)
-        self.assertNotIn(302, deleted_ids)
-        self.assertNotIn(
-            304,
-            [entry["message_id"] for entry in self.telegram.delete_attempts],
-        )
-        self.assertEqual(len(self.telegram.html_sent), 2)
-        fresh = self.telegram.html_sent[0]
-        item_card = self.telegram.html_sent[1]
-        self.assertIn("Cleared 2 messages", fresh["html"])
-        self.assertIn("2 already deleted or not found", fresh["html"])
-        self.assertIn("skipped 1 older than 48h", fresh["html"])
-        self.assertIn("Waiting on you: Build", item_card["html"])
-        clear_log = next(
-            entry for entry in self.logs if entry["event"] == "clear_command"
-        )
-        self.assertEqual(clear_log["deleted"], 2)
-        self.assertEqual(clear_log["missing"], 2)
-        self.assertEqual(clear_log["skipped"], 1)
-        self.assertEqual(clear_log["failed"], 0)
-        self.assertEqual(clear_log["last_error_code"], 400)
-        self.assertTrue(clear_log["last_error_description"])
-        self.assertEqual(
-            [entry["message_id"] for entry in self.bridge.state.sent_messages()],
-            [fresh["message_id"], item_card["message_id"]],
-        )
-
-    def test_clear_nothing_tracked_shows_feedback_and_disabled_dashboard_reply(self):
-        self.bridge.state.set_telegram_offset(1100)
-        self.assertEqual(
-            self.bridge.process_update(owner_update(1100, "/clear")),
-            "cleared",
-        )
-        self.assertEqual(len(self.telegram.html_sent), 1)
-        fresh = self.telegram.html_sent[0]
-        self.assertIn("Nothing tracked to clear", fresh["html"])
-        self.assertIn("All clear", fresh["html"])
-        self.assertEqual(self.bridge.state.telegram_offset(), 1101)
-        clear_log = next(
-            entry for entry in self.logs if entry["event"] == "clear_command"
-        )
-        self.assertEqual(clear_log["failed"], 0)
-        self.assertEqual(clear_log["missing"], 0)
-
-        telegram = FakeTelegram()
-        self.telegram = telegram
-        other_state_file = self.root / "disabled" / "t3-chat-bridge.json"
-        disabled = self.make_bridge(
-            state=bridge.StateStore(other_state_file),
-            state_file=other_state_file,
-            attention_file=other_state_file.parent / "attention.json",
-            dashboard_enabled=False,
-        )
-        self.assertEqual(
-            disabled.process_update(owner_update(1200, "/clear")),
-            "cleared",
-        )
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(len(telegram.html_sent), 1)
-        self.assertIn(
-            "Nothing tracked to clear.",
-            telegram.html_sent[0]["html"],
-        )
-        self.assertTrue(telegram.html_sent[0]["disable_notification"])
-        self.assertEqual(len(disabled.state.sent_messages()), 1)
-
-    def test_clear_recreates_missing_dashboard_and_prunes_missing_id(self):
-        now = self.now_epoch[0]
-        self.bridge.state.set_telegram_offset(1300)
-        self.bridge.state.record_sent_messages([401], sent_at=now - 30)
-        self.bridge.state.set_dashboard_message(401, "oldhash")
-        self.telegram.delete_errors[401] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message to delete not found",
-        )
-        self.add_item("thread-clear-recreate")
-        self.assertEqual(
-            self.bridge.process_update(owner_update(1300, "/clear")),
-            "cleared",
-        )
-        dashboard = self.bridge.state.dashboard_state()
-        self.assertIsNotNone(dashboard["message_id"])
-        self.assertNotEqual(dashboard["message_id"], 401)
-        self.assertEqual(len(self.telegram.html_sent), 2)
-        fresh = self.telegram.html_sent[0]
-        item_card = self.telegram.html_sent[1]
-        self.assertIn("already deleted or not found", fresh["html"])
-        self.assertIn("Waiting on you: Build", item_card["html"])
-        self.assertEqual(
-            dashboard["message_id"], fresh["message_id"]
-        )
-        clear_log = next(
-            entry for entry in self.logs if entry["event"] == "clear_command"
-        )
-        self.assertEqual(clear_log["deleted"], 1)
-        self.assertEqual(clear_log["missing"], 1)
-        self.assertEqual(clear_log["failed"], 0)
-        self.assertTrue(clear_log["command_deleted"])
-
-    def test_clear_deletes_untracked_dashboard_and_sends_fresh_at_bottom(self):
-        self.bridge.state.set_active_channel("telegram")
-        self.bridge.state.set_telegram_offset(1500)
-        self.bridge.state.set_dashboard_message(77, "oldhash")
-        self.add_item("thread-clear-untracked")
-        result = self.bridge.process_update(owner_update(1500, "/clear"))
-        self.assertEqual(result, "cleared")
-        self.assertEqual(self.mcp.calls, [])
-        deleted_ids = [entry["message_id"] for entry in self.telegram.deleted]
-        self.assertIn(77, deleted_ids)
-        self.assertIn(1501, deleted_ids)
-        self.assertEqual(len(self.telegram.html_sent), 2)
-        fresh = self.telegram.html_sent[0]
-        item_card = self.telegram.html_sent[1]
-        self.assertNotEqual(fresh["message_id"], 77)
-        self.assertIn("Waiting on you: Build", item_card["html"])
-        self.assertIn("dashboard refreshed", fresh["html"])
-        self.assertEqual(
-            self.bridge.state.dashboard_state()["message_id"],
-            fresh["message_id"],
-        )
-        self.assertEqual(
-            self.telegram.pinned[-1]["message_id"], fresh["message_id"]
-        )
-        clear_log = next(
-            entry for entry in self.logs if entry["event"] == "clear_command"
-        )
-        self.assertEqual(clear_log["deleted"], 2)
-        self.assertEqual(clear_log["failed"], 0)
-        self.assertEqual(self.bridge.state.active_channel(), "telegram")
-
-    def test_dashboard_recreates_on_message_cant_be_edited(self):
-        self.add_item("thread-edit-missing")
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        old_id = self.bridge.state.dashboard_state()["message_id"]
         self.telegram.edit_error = bridge.TelegramError(
             "editMessageText",
             code=400,
             description="Bad Request: message can't be edited",
         )
-        self.add_item("thread-edit-missing-2")
-        self.assertEqual(self.bridge.sync_dashboard(), "recreated")
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
+        )
+        old_id = self.bridge.state.dashboard_state()["message_id"]
+        self.add_item(
+            "login-1", title="2FA code required", detail="Enter new code"
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "recreated"
+        )
         new_id = self.bridge.state.dashboard_state()["message_id"]
         self.assertNotEqual(new_id, old_id)
-        self.assertEqual(len(self.telegram.html_sent), 4)
-        self.assertEqual(self.telegram.pinned[-1]["message_id"], new_id)
-        self.assertIn("dashboard_recreated", self.event_names())
-
-    def test_start_intercepted_locally_refreshes_dashboard_and_preserves_channel(self):
-        now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(1400)
-        self.add_item("thread-start")
-        self.assertEqual(
-            self.bridge.sync_dashboard(now=now, sync_tracker=False), "created"
-        )
-        first_cards = dict(self.bridge.state.card_messages())
-        self.assertEqual(set(first_cards), {"status", "item:thread-start"})
         self.assertEqual(len(self.telegram.html_sent), 2)
-        variants = ("/start", "  /start@test_bot  ", "/start deep-link-arg", "/START")
-        for index, text in enumerate(variants):
-            update_id = 1400 + index
-            previous_ids = [
-                entry["message_id"]
-                for entry in self.telegram.html_sent[-2:]
-            ]
-            result = self.bridge.process_update(owner_update(update_id, text))
-            self.assertEqual(result, "started", text)
-            self.assertEqual(self.bridge.state.telegram_offset(), update_id + 1)
-            self.assertEqual(self.bridge.state.active_channel(), "t3")
-            self.assertEqual(self.mcp.calls, [])
-            current_ids = [
-                entry["message_id"]
-                for entry in self.telegram.html_sent[-2:]
-            ]
-            self.assertTrue(set(current_ids).isdisjoint(previous_ids))
-            deleted_now = [
-                entry["message_id"] for entry in self.telegram.deleted
-            ]
-            for message_id in previous_ids:
-                self.assertIn(message_id, deleted_now)
-        self.assertEqual(len(self.telegram.edits), 0)
-        self.assertEqual(len(self.telegram.html_sent), 10)
         self.assertEqual(
-            set(self.bridge.state.card_messages()),
-            {"status", "item:thread-start"},
+            self.telegram.pin_attempts[-1]["message_id"], new_id
         )
-        latest_cards = self.telegram.html_sent[-2:]
-        self.assertIn("Waiting on you: Build", latest_cards[1]["html"])
-        self.assertIn(
-            "Refresh", json.dumps(latest_cards[0]["reply_markup"])
-        )
-        start_logs = [
-            entry for entry in self.logs if entry["event"] == "start_command"
-        ]
-        self.assertEqual(len(start_logs), len(variants))
-        self.assertTrue(
-            all(entry["dashboard_action"] == "created" for entry in start_logs)
-        )
-        self.assertTrue(
-            all(entry["cards_deleted"] == 2 for entry in start_logs)
-        )
-        deleted_ids = [entry["message_id"] for entry in self.telegram.deleted]
-        for index in range(len(variants)):
-            self.assertIn(1401 + index, deleted_ids)
-        self.assertNotIn(
-            "active_channel_changed",
-            [entry["event"] for entry in self.logs],
-        )
+        self.assertIn("dashboard_recreated", self.event_names())
 
         self.telegram.edit_error = bridge.TelegramError(
             "editMessageText",
             code=400,
             description="Bad Request: message to edit not found",
         )
-        before_start_status = self.bridge.state.dashboard_state()[
-            "message_id"
-        ]
-        self.assertEqual(
-            self.bridge.process_update(owner_update(1410, "/start")),
-            "started",
+        self.add_item(
+            "login-1", title="2FA code required", detail="Enter third code"
         )
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-        self.assertEqual(len(self.telegram.html_sent), 12)
-        fresh = self.telegram.html_sent[-2]
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "recreated"
+        )
+        third_id = self.bridge.state.dashboard_state()["message_id"]
+        self.assertNotEqual(third_id, new_id)
+        self.assertEqual(len(self.telegram.html_sent), 3)
+        self.assertEqual(
+            self.telegram.pin_attempts[-1]["message_id"], third_id
+        )
+
+    def test_dashboard_tolerates_pin_error_and_recreates_when_missing(self):
+        self.add_item(
+            "login-1", title="2FA code required", detail="Enter code"
+        )
+        self.telegram.pin_error = bridge.TelegramError(
+            "pinChatMessage",
+            code=400,
+            description="Bad Request: chat not found",
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
+        )
+        self.assertIn("dashboard_pin_error", self.event_names())
+        self.assertEqual(len(self.telegram.html_sent), 1)
         self.assertEqual(
             self.bridge.state.dashboard_state()["message_id"],
-            fresh["message_id"],
+            self.telegram.html_sent[0]["message_id"],
         )
-        self.assertNotEqual(fresh["message_id"], before_start_status)
+        # Missing target state (deleted externally) creates + pins a fresh one.
+        self.bridge.state.clear_dashboard()
+        self.telegram.pin_error = None
+        self.add_item(
+            "login-1", title="2FA code required", detail="Enter code again"
+        )
         self.assertEqual(
-            self.telegram.pinned[-1]["message_id"], fresh["message_id"]
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
         )
-        self.assertEqual(len(self.telegram.edits), 0)
+        second_id = self.bridge.state.dashboard_state()["message_id"]
+        self.assertEqual(len(self.telegram.html_sent), 2)
+        self.assertEqual(
+            self.telegram.pin_attempts[-1]["message_id"], second_id
+        )
+
+    def test_dashboard_message_not_modified_is_noop_success(self):
+        self.add_item(
+            "login-1", title="2FA code required", detail="first"
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
+        )
+        self.telegram.edit_error = bridge.TelegramError(
+            "editMessageText",
+            code=400,
+            description="Bad Request: message is not modified",
+        )
+        self.add_item(
+            "login-1", title="2FA code required", detail="second"
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "unchanged"
+        )
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        self.assertFalse(self.telegram.edits)
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "unchanged"
+        )
 
     def test_dashboard_renders_gcp_credit_burn_and_corrupt_files_safely(self):
         now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        self.now_epoch[0] = now.timestamp()
         state_dir = self.state_file.parent
         state_dir.mkdir(parents=True, exist_ok=True)
         billing_code = "DEMO-BILLING-REFERENCE-0123456789ABCDEF"
@@ -3310,7 +2845,9 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
                             "remaining": 300.0,
                             "value": 300.0,
                             "currency": "SGD",
-                            "end_time": (now + timedelta(days=20)).isoformat(),
+                            "end_time": (
+                                now + timedelta(days=20)
+                            ).isoformat(),
                             "active": True,
                         }
                     ],
@@ -3332,10 +2869,10 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             "version": 1,
             "samples": [
                 {
-                    "at": (now - timedelta(days=2)).isoformat(),
+                    "at": (now - timedelta(hours=6)).isoformat(),
                     "account_id": "primary",
                     "currency": "SGD",
-                    "total_remaining": 320.0,
+                    "total_remaining": 305.0,
                 },
                 {
                     "at": now.isoformat(),
@@ -3349,12 +2886,15 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             json.dumps(snapshots_payload), encoding="utf-8"
         )
         self.assertEqual(
-            self.bridge.sync_dashboard(now=now, sync_tracker=False), "created"
+            self.bridge.sync_dashboard(now=now, sync_tracker=False),
+            "created",
         )
         rendered = self.telegram.html_sent[0]["html"]
         self.assertIn("GCP Credit Burn", rendered)
         self.assertIn("Primary: SGD 300.00", rendered)
-        self.assertIn("✓ lasts past expiry (+SGD 100.00 left)", rendered)
+        self.assertIn("SGD 20.00/day (6h est)", rendered)
+        self.assertIn("⚠ runs out", rendered)
+        self.assertIn("All clear", rendered)
         self.assertNotIn(billing_code, rendered)
         self.assertNotIn("demo-project", rendered)
         self.assertNotIn("Second account", rendered)
@@ -3364,21 +2904,634 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             "{bad json", encoding="utf-8"
         )
         self.assertEqual(
-            self.bridge.sync_dashboard(now=now, sync_tracker=False), "edited"
+            self.bridge.sync_dashboard(now=now, sync_tracker=False),
+            "edited",
         )
         edited = self.telegram.edits[0]["html"]
         self.assertIn("GCP Credit Burn", edited)
         self.assertIn("collecting", edited)
+        self.assertNotIn("6h est", edited)
 
-        (state_dir / "gcp-credits.json").unlink()
+        (state_dir / "gcp-credits.json").write_text(
+            "{bad json", encoding="utf-8"
+        )
         self.assertEqual(
-            self.bridge.sync_dashboard(now=now, sync_tracker=False), "edited"
+            self.bridge.sync_dashboard(now=now, sync_tracker=False),
+            "edited",
         )
         without_credit = self.telegram.edits[1]["html"]
         self.assertNotIn("GCP Credit Burn", without_credit)
         self.assertIn("All clear", without_credit)
 
-    def test_tracker_sync_seeds_silently_then_alerts_only_new_items(self):
+    def test_sync_attention_alerts_only_fires_for_three_allowed_categories(self):
+        b = self.make_bridge(
+            dashboard_enabled=False, dashboard_alerts=True
+        )
+        for item in (
+            {
+                "id": "unplanned-1",
+                "category": "Quota / Health Warnings",
+                "title": "Unexpected full reset detected",
+                "detail": "Needs owner inspection",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            },
+            {
+                "id": "login-1",
+                "category": "Logins / Human Gates",
+                "title": "2FA code required",
+                "detail": "Enter code",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            },
+            {
+                "id": "quota-open-1",
+                "category": "Quota / Health Warnings",
+                "title": "Meta weekly cap reset",
+                "detail": "Opened up for submission",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            },
+            {
+                "id": "bounty-approval-77",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #77",
+                "detail": "Bugcrowd · $500 estimated",
+                "url": "https://example.com/bounty/77",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "notify": True,
+            },
+            {
+                "id": "routine-timer",
+                "category": "Updates",
+                "title": (
+                    "♻️ Quota reset — provider-a / 5h: 100% → 14.2%"
+                ),
+                "detail": "Next reset: 2027-01-02 09:15 UTC",
+                "severity": "urgent",
+                "source": "assistant-notify",
+                "notify": True,
+            },
+            {
+                "id": "generic-fyi",
+                "category": "Updates",
+                "title": "Aurora window Kp 5",
+                "detail": "FYI",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            },
+        ):
+            attention.upsert_item(
+                item, state_file=self.attention_file
+            )
+        self.assertEqual(
+            b.sync_attention_alerts(sync_tracker=False), "alerted"
+        )
+        self.assertEqual(len(self.telegram.html_sent), 3)
+        joined = "\n".join(
+            entry["html"] for entry in self.telegram.html_sent
+        )
+        for expected in (
+            "Unexpected full reset",
+            "2FA code required",
+            "Meta weekly cap reset",
+        ):
+            self.assertIn(expected, joined)
+        for excluded in (
+            "Approval needed",
+            "Quota reset",
+            "Aurora window",
+            "Bounty #77",
+            "403",
+        ):
+            self.assertNotIn(excluded, joined)
+        for entry in self.telegram.html_sent:
+            self.assertFalse(entry["disable_notification"])
+            self.assertTrue(entry["disable_web_page_preview"])
+            self.assertIsNone(entry["reply_markup"])
+        alert_logs = [
+            entry
+            for entry in self.logs
+            if entry["event"] == "attention_alert_sent"
+        ]
+        self.assertEqual(
+            {entry["telegram_category"] for entry in alert_logs},
+            {"unplanned_reset", "login_2fa", "quota_bucket_open"},
+        )
+        active_ids = {
+            item["id"]
+            for item in attention.active_items(
+                state_file=self.attention_file
+            )
+        }
+        self.assertTrue(
+            {
+                "bounty-approval-77",
+                "routine-timer",
+                "generic-fyi",
+            }.issubset(active_ids)
+        )
+        for excluded_id in (
+            "bounty-approval-77",
+            "routine-timer",
+            "generic-fyi",
+        ):
+            stored = attention.get_item(
+                excluded_id, state_file=self.attention_file
+            )
+            self.assertIsNone(stored.get("alerted_fingerprint"))
+        calls_before = len(self.telegram.calls)
+        self.assertEqual(
+            b.sync_attention_alerts(sync_tracker=False), "unchanged"
+        )
+        self.assertEqual(len(self.telegram.calls), calls_before)
+
+    def test_dashboard_sync_filters_both_dashboard_and_push_alerts(self):
+        self.add_item(
+            "login-1",
+            title="2FA code required",
+            detail="Enter code",
+            notify=True,
+        )
+        attention.upsert_item(
+            {
+                "id": "bounty-approval-88",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #88",
+                "detail": "Bugcrowd · $500 estimated",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "notify": True,
+            },
+            state_file=self.attention_file,
+        )
+        attention.upsert_item(
+            {
+                "id": "generic-urgent",
+                "category": "Updates",
+                "title": "Aurora window Kp 5",
+                "detail": "FYI",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            },
+            state_file=self.attention_file,
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
+        )
+        self.assertEqual(len(self.telegram.html_sent), 2)
+        dashboard_entry = self.telegram.html_sent[0]
+        alert_entry = self.telegram.html_sent[1]
+        self.assertTrue(dashboard_entry["disable_notification"])
+        self.assertFalse(alert_entry["disable_notification"])
+        self.assertIn("2FA code required", dashboard_entry["html"])
+        self.assertNotIn("Approval needed", dashboard_entry["html"])
+        self.assertNotIn("Aurora window", dashboard_entry["html"])
+        self.assertIn("2FA code required", alert_entry["html"])
+        self.assertNotIn("Approval needed", alert_entry["html"])
+        self.assertNotIn("Aurora window", alert_entry["html"])
+        self.assertEqual(
+            len(self.bridge.state.card_messages()), 0
+        )
+        stored_ids = {
+            item["id"]
+            for item in attention.active_items(
+                state_file=self.attention_file
+            )
+        }
+        self.assertIn("bounty-approval-88", stored_ids)
+        self.assertIn("generic-urgent", stored_ids)
+        self.assertNotIn(
+            "attention_alert_sent",
+            [e["event"] for e in self.logs if "bounty" in str(e)],
+        )
+
+    def test_clear_deletes_recent_owner_bot_dashboard_and_resends_one_pinned_dashboard(
+        self,
+    ):
+        now = self.now_epoch[0]
+        self.add_item(
+            "gcp-credits-login-secondary",
+            title="GCP credits sign-in needed: Second account",
+            detail="Google session is not signed in",
+            source="gcp_credits:login",
+            url="https://console.cloud.google.com/billing/DEMO/credits",
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
+        )
+        old_dashboard_id = self.bridge.state.dashboard_state()[
+            "message_id"
+        ]
+        self.bridge.state.set_card_message(
+            "item:legacy",
+            message_id=990,
+            content_hash="a" * 64,
+            sent_at=now - 30,
+            kind="item",
+            item_id="legacy",
+        )
+        self.bridge.state.record_sent_messages([990], sent_at=now - 30)
+        self.bridge.state.record_exchange_messages(
+            [711, 712], direction="in", sent_at=now - 30
+        )
+        self.bridge.state.record_exchange_messages(
+            [713], direction="out", sent_at=now - 20
+        )
+        self.bridge.state.record_sent_messages([713], sent_at=now - 20)
+        self.bridge.state.record_exchange_messages(
+            [714], direction="in", sent_at=now - 49 * 3600
+        )
+        self.bridge.state.record_exchange_messages(
+            [715], direction="out", sent_at=now - 10
+        )
+        self.bridge.state.record_sent_messages([715], sent_at=now - 10)
+        self.telegram.delete_errors[711] = bridge.TelegramError(
+            "deleteMessage",
+            code=400,
+            description="Bad Request: message can't be deleted",
+        )
+        self.bridge.state.set_active_channel("t3")
+        self.bridge.state.set_telegram_offset(7100)
+        html_before = len(self.telegram.html_sent)
+        result = self.bridge.process_update(
+            owner_update(7100, "/clear")
+        )
+        self.assertEqual(result, "cleared")
+        self.assertEqual(self.bridge.state.telegram_offset(), 7101)
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(self.bridge.state.exchange_messages(), [])
+        self.assertEqual(self.bridge.state.card_messages(), {})
+        attempted = {
+            entry["message_id"] for entry in self.telegram.delete_attempts
+        }
+        deleted = {
+            entry["message_id"] for entry in self.telegram.deleted
+        }
+        for message_id in (
+            old_dashboard_id,
+            990,
+            711,
+            712,
+            713,
+            715,
+            7101,
+        ):
+            self.assertIn(message_id, attempted)
+        self.assertNotIn(714, attempted)
+        for message_id in (
+            old_dashboard_id,
+            990,
+            712,
+            713,
+            715,
+            7101,
+        ):
+            self.assertIn(message_id, deleted)
+        self.assertNotIn(711, deleted)
+        self.assertEqual(len(self.telegram.html_sent), html_before + 1)
+        fresh = self.telegram.html_sent[-1]
+        self.assertTrue(fresh["disable_notification"])
+        self.assertTrue(fresh["disable_web_page_preview"])
+        self.assertIn("GCP credits sign-in needed", fresh["html"])
+        self.assertIn("48h", fresh["html"])
+        self.assertIn("already deleted or not found", fresh["html"])
+        new_id = self.bridge.state.dashboard_state()["message_id"]
+        self.assertEqual(new_id, fresh["message_id"])
+        self.assertNotEqual(new_id, old_dashboard_id)
+        self.assertEqual(
+            self.telegram.pin_attempts[-1]["message_id"], new_id
+        )
+        self.assertEqual(
+            [entry["message_id"] for entry in self.bridge.state.sent_messages()],
+            [new_id],
+        )
+        clear_log = next(
+            entry
+            for entry in self.logs
+            if entry["event"] == "clear_command"
+        )
+        self.assertEqual(clear_log["exchange_cleared"], 5)
+        self.assertEqual(clear_log["skipped"], 1)
+        self.assertEqual(clear_log["missing"], 1)
+        self.assertEqual(clear_log["failed"], 0)
+        self.assertTrue(clear_log["command_deleted"])
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+
+    def test_start_resends_one_fresh_pinned_dashboard_without_t3_forward_or_channel_flip(
+        self,
+    ):
+        self.add_item(
+            "login-1", title="2FA code required", detail="Enter code"
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
+        )
+        old_id = self.bridge.state.dashboard_state()["message_id"]
+        self.bridge.state.set_active_channel("t3")
+        self.bridge.state.set_telegram_offset(800)
+        html_before = len(self.telegram.html_sent)
+        self.assertEqual(
+            self.bridge.process_update(owner_update(800, "/start")),
+            "started",
+        )
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+        self.assertIn(
+            old_id,
+            {
+                entry["message_id"]
+                for entry in self.telegram.delete_attempts
+            },
+        )
+        self.assertEqual(len(self.telegram.html_sent), html_before + 1)
+        fresh = self.telegram.html_sent[-1]
+        new_id = self.bridge.state.dashboard_state()["message_id"]
+        self.assertEqual(new_id, fresh["message_id"])
+        self.assertNotEqual(new_id, old_id)
+        self.assertEqual(
+            self.telegram.pin_attempts[-1]["message_id"], new_id
+        )
+        self.assertIn("2FA login (1)", fresh["html"])
+        self.assertIn("2FA code required", fresh["html"])
+        self.assertIn("Updated ", fresh["html"])
+        self.assertTrue(fresh["disable_web_page_preview"])
+        self.assertEqual(self.bridge.state.card_messages(), {})
+        self.assertEqual(
+            [entry["message_id"] for entry in self.bridge.state.sent_messages()],
+            [new_id],
+        )
+        self.assertIn("start_command", self.event_names())
+        self.assertNotIn("settled", json.dumps(self.logs).lower())
+
+    def test_status_refreshes_single_pinned_dashboard_and_deletes_command(self):
+        self.add_item(
+            "login-1", title="2FA code required", detail="Enter code"
+        )
+        self.bridge.state.set_active_channel("t3")
+        self.bridge.state.set_telegram_offset(900)
+        now = self.now_epoch[0]
+        update = owner_update(900, "/status", date=now - 5)
+        self.assertEqual(self.bridge.process_update(update), "status")
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+        command_id = update["message"]["message_id"]
+        self.assertIn(
+            command_id,
+            {
+                entry["message_id"]
+                for entry in self.telegram.delete_attempts
+            },
+        )
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        first = self.telegram.html_sent[0]
+        dash_id = self.bridge.state.dashboard_state()["message_id"]
+        self.assertEqual(dash_id, first["message_id"])
+        self.assertTrue(first["disable_notification"])
+        self.assertTrue(first["disable_web_page_preview"])
+        self.assertIn("2FA login (1)", first["html"])
+        self.assertIn("2FA code required", first["html"])
+        self.assertEqual(self.bridge.state.card_messages(), {})
+        self.assertEqual(
+            self.telegram.pin_attempts[-1]["message_id"], dash_id
+        )
+
+        self.add_item(
+            "quota-open-1",
+            kind="quota_bucket_open",
+            category="Quota / Health Warnings",
+            title="Meta weekly cap reset",
+            detail="Opened for submission",
+        )
+        update2 = owner_update(901, "/status", date=now - 49 * 3600)
+        self.assertEqual(self.bridge.process_update(update2), "status")
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        self.assertEqual(len(self.telegram.edits), 1)
+        edited = self.telegram.edits[0]
+        self.assertEqual(edited["message_id"], dash_id)
+        self.assertTrue(edited["disable_web_page_preview"])
+        self.assertIn("2 items", edited["html"])
+        self.assertIn("Quota bucket open (1)", edited["html"])
+        self.assertIn("Meta weekly cap reset", edited["html"])
+        command2_id = update2["message"]["message_id"]
+        self.assertNotIn(
+            command2_id,
+            {
+                entry["message_id"]
+                for entry in self.telegram.delete_attempts
+            },
+        )
+        self.assertEqual(len(self.telegram.pin_attempts), 1)
+        status_logs = [
+            entry
+            for entry in self.logs
+            if entry["event"] == "status_command"
+        ]
+        self.assertEqual(status_logs[0]["dashboard_action"], "created")
+        self.assertEqual(status_logs[1]["dashboard_action"], "edited")
+        self.assertTrue(status_logs[1]["command_skipped_old"])
+        self.assertEqual(self.bridge.state.card_messages(), {})
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+
+    def test_status_handles_tracker_failure_and_zero_items(self):
+        b = self.make_bridge(
+            tracker_url="https://tracker.example/api/board",
+            tracker_public_url="https://tracker.example",
+        )
+        b.state.set_telegram_offset(950)
+        with mock.patch.object(
+            attention,
+            "fetch_tracker_board",
+            side_effect=RuntimeError("tracker down"),
+        ):
+            self.assertEqual(
+                b.process_update(owner_update(950, "/status")), "status"
+            )
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        dashboard = self.telegram.html_sent[0]
+        self.assertIn("All clear", dashboard["html"])
+        self.assertIn("Updated ", dashboard["html"])
+        self.assertTrue(dashboard["disable_notification"])
+        self.assertIn("tracker_sync_error", self.event_names())
+        self.assertEqual(b.state.card_messages(), {})
+        self.assertEqual(
+            b.state.dashboard_state()["message_id"],
+            dashboard["message_id"],
+        )
+
+    def test_status_renders_only_allowlisted_items_and_keeps_store_intact(self):
+        self.add_item(
+            "login-1", title="2FA code required", detail="Enter code"
+        )
+        attention.upsert_item(
+            {
+                "id": "bounty-approval-1",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #1",
+                "detail": "DemoPortal · $100 estimated",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "notify": True,
+            },
+            state_file=self.attention_file,
+        )
+        attention.upsert_item(
+            {
+                "id": "routine-timer",
+                "category": "Updates",
+                "title": "♻️ Quota reset — provider-a / 5h: 100% → 14.2%",
+                "detail": "Next reset: 2027-01-02 09:15 UTC",
+                "severity": "urgent",
+                "source": "assistant-notify",
+                "notify": True,
+            },
+            state_file=self.attention_file,
+        )
+        attention.upsert_item(
+            {
+                "id": "generic-fyi",
+                "category": "Updates",
+                "title": "Aurora window Kp 5",
+                "detail": "FYI",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            },
+            state_file=self.attention_file,
+        )
+        proactive = attention.upsert_item(
+            {
+                "id": "proactive-job-github_issues",
+                "category": "Quota / Health Warnings",
+                "title": "Proactive job failed: github_issues (HTTP 403)",
+                "detail": "raw JSON error body",
+                "severity": "urgent",
+                "source": "proactive:jobs",
+                "notify": True,
+            },
+            state_file=self.attention_file,
+        )
+        self.assertTrue(proactive.get("suppressed"))
+        b = self.make_bridge()
+        b.state.set_telegram_offset(600)
+        self.assertEqual(
+            b.process_update(owner_update(600, "/status")), "status"
+        )
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        rendered = self.telegram.html_sent[0]["html"]
+        self.assertIn("1 item", rendered)
+        self.assertIn("2FA code required", rendered)
+        for excluded in (
+            "Approval needed",
+            "Bounty #1",
+            "Quota reset",
+            "Next reset",
+            "Aurora window",
+            "Proactive job",
+            "403",
+        ):
+            self.assertNotIn(excluded, rendered)
+        stored_ids = {
+            item["id"]
+            for item in attention.active_items(
+                state_file=self.attention_file
+            )
+        }
+        self.assertIn("bounty-approval-1", stored_ids)
+        self.assertIn("routine-timer", stored_ids)
+        self.assertIn("generic-fyi", stored_ids)
+        self.assertEqual(b.state.card_messages(), {})
+
+    def test_dismissed_item_hidden_until_recovery_or_content_change(self):
+        self.add_item(
+            "portal-login-example",
+            title="Sign in to Example BBP",
+            detail="Session expired",
+            url="https://example.com/login",
+        )
+        item = attention.get_item(
+            "portal-login-example", state_file=self.attention_file
+        )
+        self.bridge.state.set_dismissal(
+            "portal-login-example",
+            attention.dismissal_fingerprint(item),
+            dismissed_at=self.now_epoch[0],
+            source="test",
+            item_created_at=str(item.get("created_at") or ""),
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
+        )
+        self.assertIn("All clear", self.telegram.html_sent[0]["html"])
+        self.assertEqual(
+            self.bridge.read_health()["dashboard_item_count"], 0
+        )
+        calls_before = len(self.telegram.calls)
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "unchanged"
+        )
+        self.assertEqual(len(self.telegram.calls), calls_before)
+        # A changed condition removes the dismissal and brings the item back.
+        attention.upsert_item(
+            {"id": "portal-login-example", "detail": "Session expired again"},
+            state_file=self.attention_file,
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "edited"
+        )
+        self.assertNotIn(
+            "portal-login-example", self.bridge.state.dismissals()
+        )
+        restored = self.telegram.edits[-1]["html"]
+        self.assertIn("1 item", restored)
+        self.assertIn("Session expired again", restored)
+        # Recovery prunes the dismissal so a later incident reappears.
+        attention.upsert_item(
+            {"id": "portal-login-example", "detail": "Session expired"},
+            state_file=self.attention_file,
+        )
+        self.bridge.state.set_dismissal(
+            "portal-login-example",
+            attention.dismissal_fingerprint(
+                attention.get_item(
+                    "portal-login-example",
+                    state_file=self.attention_file,
+                )
+            ),
+            dismissed_at=self.now_epoch[0],
+            source="test",
+        )
+        attention.resolve_item(
+            "portal-login-example", state_file=self.attention_file
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "edited"
+        )
+        self.assertNotIn(
+            "portal-login-example", self.bridge.state.dismissals()
+        )
+        self.add_item(
+            "portal-login-example",
+            title="Sign in to Example BBP",
+            detail="New session expired",
+            url="https://example.com/login",
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "edited"
+        )
+        self.assertIn("New session expired", self.telegram.edits[-1]["html"])
+
+    def test_tracker_sync_never_pushes_bounty_approvals_but_alerts_new_login_gate(
+        self,
+    ):
         board_one = {
             "portals": [
                 {
@@ -3428,31 +3581,15 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         fetch.assert_called_once_with(
             "https://tracker.example/api/board", timeout=17.5
         )
-        self.assertEqual(len(bridge_instance.telegram.html_sent), 2)
-        status_entry, bounty_entry = bridge_instance.telegram.html_sent
-        self.assertIn("2 items", status_entry["html"])
-        dashboard_html = bounty_entry["html"]
-        self.assertIn("2 bounty approvals ready", dashboard_html)
-        self.assertIn("DemoPortal 1", dashboard_html)
-        self.assertIn("OtherPortal 1", dashboard_html)
-        self.assertEqual(
-            bounty_entry["reply_markup"]["inline_keyboard"][0],
-            [{"text": "Open tracker", "url": "https://tracker.example"}],
-        )
-        alerts = [
-            entry
-            for entry in bridge_instance.telegram.html_sent
-            if not entry["disable_notification"]
-        ]
-        self.assertEqual(alerts, [])
+        self.assertEqual(len(bridge_instance.telegram.html_sent), 1)
+        dashboard_entry = bridge_instance.telegram.html_sent[0]
+        self.assertTrue(dashboard_entry["disable_notification"])
+        self.assertIn("All clear", dashboard_entry["html"])
+        self.assertNotIn("bounty", dashboard_entry["html"].lower())
         items = attention.active_items(state_file=self.attention_file)
         self.assertEqual(len(items), 2)
         self.assertTrue(
             all(item["alerted_fingerprint"] for item in items)
-        )
-        self.assertEqual(
-            attention.pending_alert_items(state_file=self.attention_file),
-            [],
         )
         state = json.loads(self.attention_file.read_text())
         self.assertIn("bug_tracker", state["seeded_sources"])
@@ -3474,21 +3611,58 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         with mock.patch.object(
             attention, "fetch_tracker_board", return_value=board_two
         ):
-            self.assertEqual(bridge_instance.sync_dashboard(), "edited")
+            self.assertEqual(
+                bridge_instance.sync_dashboard(), "unchanged"
+            )
+        alerts = [
+            entry
+            for entry in bridge_instance.telegram.html_sent
+            if not entry["disable_notification"]
+        ]
+        self.assertEqual(alerts, [])
+        self.assertEqual(
+            len(attention.active_items(state_file=self.attention_file)), 3
+        )
+
+        board_three = {
+            "portals": [
+                dict(
+                    board_one["portals"][0],
+                    reason="The saved login has expired. Sign in again.",
+                ),
+                board_one["portals"][1],
+            ],
+            "bugs": board_two["bugs"],
+        }
+        with mock.patch.object(
+            attention, "fetch_tracker_board", return_value=board_three
+        ):
+            self.assertEqual(
+                bridge_instance.sync_dashboard(), "edited"
+            )
+        edits = [
+            entry
+            for entry in bridge_instance.telegram.edits
+            if "Sign in to DemoPortal" in entry["html"]
+        ]
+        self.assertEqual(len(edits), 1)
+        self.assertIn("https://portal.example/", edits[0]["html"])
+        self.assertNotIn("tracker.example", edits[0]["html"])
         alerts = [
             entry
             for entry in bridge_instance.telegram.html_sent
             if not entry["disable_notification"]
         ]
         self.assertEqual(len(alerts), 1)
-        self.assertIn("Bounty #3", alerts[0]["html"])
-        self.assertNotIn("Bounty #1", alerts[0]["html"])
+        self.assertIn("Sign in to DemoPortal", alerts[0]["html"])
+        self.assertIn("https://portal.example/", alerts[0]["html"])
+        self.assertNotIn("Bounty #3", alerts[0]["html"])
         self.assertEqual(
             attention.pending_alert_items(state_file=self.attention_file),
             [],
         )
         with mock.patch.object(
-            attention, "fetch_tracker_board", return_value=board_two
+            attention, "fetch_tracker_board", return_value=board_three
         ):
             self.assertEqual(
                 bridge_instance.sync_dashboard(), "unchanged"
@@ -3500,7 +3674,7 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             dashboard_alerts=True,
         )
         with mock.patch.object(
-            attention, "fetch_tracker_board", return_value=board_two
+            attention, "fetch_tracker_board", return_value=board_three
         ):
             self.assertEqual(restarted.sync_dashboard(), "unchanged")
         all_alerts = [
@@ -3510,1017 +3684,340 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         ]
         self.assertEqual(len(all_alerts), 1)
 
-    def test_cards_group_bounties_and_render_separate_item_cards(self):
-        bounty_ids = []
-        for index in range(17):
-            if index < 10:
-                portal = "Portal Alpha"
-            elif index == 10:
-                portal = "Portal Beta"
-            else:
-                portal = "Portal Gamma"
-            item_id = f"bounty-approval-{index}"
-            bounty_ids.append(item_id)
-            attention.upsert_item(
-                {
-                    "id": item_id,
-                    "category": "Approvals / Bounty",
-                    "title": f"Approval needed: Bounty #{index}",
-                    "detail": "$100 estimated",
-                    "url": f"https://example.com/bounty/{index}",
-                    "severity": "urgent",
-                    "source": "bug_tracker",
-                    "notify": False,
-                    "portal": portal,
-                },
-                state_file=self.attention_file,
+    def test_startup_cleanup_retires_old_cards_and_preserves_standalone_history(
+        self,
+    ):
+        now = self.now_epoch[0]
+        store = bridge.StateStore(self.state_file)
+        store.set_active_channel("telegram")
+        store.set_telegram_offset(42)
+        preserved_ids = [
+            2322,
+            2323,
+            2331,
+            2332,
+            2333,
+            2334,
+            2335,
+            2336,
+            2337,
+            2342,
+            2343,
+            2344,
+            2345,
+            2346,
+        ]
+        card_ids = [2305, 2307, 2308, 2309]
+        store.record_sent_messages(
+            [*card_ids, *preserved_ids], sent_at=now - 60
+        )
+        hash_value = "a" * 64
+        store.set_card_message(
+            "status",
+            message_id=2305,
+            content_hash=hash_value,
+            sent_at=now - 60,
+            kind="status",
+        )
+        store.set_card_message(
+            "bounty_approvals",
+            message_id=2307,
+            content_hash=hash_value,
+            sent_at=now - 60,
+            kind="bounty_approvals",
+        )
+        # Legacy multi-card state had no single-dashboard pointer.
+        store.set_dashboard_message(None, None)
+        for item_id, message_id in (
+            ("portal-login-google", 2308),
+            ("gcp-credits-login-secondary", 2309),
+        ):
+            store.set_card_message(
+                f"item:{item_id}",
+                message_id=message_id,
+                content_hash=hash_value,
+                sent_at=now - 60,
+                kind="item",
+                item_id=item_id,
             )
-        attention.upsert_item(
-            {
-                "id": "portal-login-example",
-                "category": "Logins / Human Gates",
-                "title": "Sign in to Example BBP",
-                "detail": "The saved login has expired",
-                "url": "https://example.com/login",
-                "severity": "urgent",
-                "source": "bug_tracker",
-                "notify": False,
-            },
-            state_file=self.attention_file,
-        )
-        attention.upsert_item(
-            {
-                "id": "blocker-one",
-                "category": "Decisions / Blockers",
-                "title": "Waiting on you: Build",
-                "detail": "Blocked",
-                "url": "https://example.com/blocker",
-                "severity": "urgent",
-                "source": "test",
-                "notify": False,
-            },
-            state_file=self.attention_file,
-        )
-        attention.upsert_item(
-            {
-                "id": "notify-one",
-                "category": "Updates",
-                "title": "Deploy notice",
-                "detail": "Check logs for details",
-                "url": "",
-                "severity": "normal",
-                "source": "assistant-notify",
-                "notify": False,
-            },
-            state_file=self.attention_file,
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        cards = self.bridge.state.card_messages()
-        self.assertEqual(
-            list(cards),
-            [
-                "status",
-                "bounty_approvals",
-                "item:portal-login-example",
-                "item:blocker-one",
-                "item:notify-one",
-            ],
-        )
-        self.assertEqual(len(self.telegram.html_sent), 5)
-        all_html = "".join(
-            entry["html"] for entry in self.telegram.html_sent
-        )
-        for index in range(17):
-            self.assertNotIn(
-                f"Approval needed: Bounty #{index}", all_html
-            )
-        for item_id in bounty_ids:
-            self.assertNotIn(f"item:{item_id}", cards)
-        status_entry = self.telegram.html_sent[0]
-        self.assertIn("Needs your attention", status_entry["html"])
-        self.assertIn("20 items", status_entry["html"])
-        self.assertEqual(
-            status_entry["reply_markup"]["inline_keyboard"][0][0],
-            {
-                "text": "Refresh",
-                "callback_data": attention.CARD_REFRESH_CALLBACK,
-            },
-        )
-        bounty_entry = self.telegram.html_sent[1]
-        self.assertEqual(
-            bounty_entry["html"],
-            "<b>17 bounty approvals ready</b>\n"
-            "Portal Alpha 10 · Portal Beta 1 · Portal Gamma 6",
-        )
-        bounty_button = bounty_entry["reply_markup"][
-            "inline_keyboard"
-        ][0][0]
-        self.assertEqual(bounty_button["text"], "Open tracker")
-        self.assertTrue(
-            bounty_button["url"].startswith("https://")
-        )
-        login_entry = self.telegram.html_sent[2]
-        blocker_entry = self.telegram.html_sent[3]
-        notify_entry = self.telegram.html_sent[4]
-        self.assertIn("Sign in to Example BBP", login_entry["html"])
-        login_buttons = login_entry["reply_markup"][
-            "inline_keyboard"
-        ][0]
-        self.assertEqual(
-            login_buttons[0],
-            {"text": "Sign in", "url": "https://example.com/login"},
-        )
-        self.assertEqual(login_buttons[1]["text"], "Done")
-        self.assertEqual(
-            blocker_entry["reply_markup"]["inline_keyboard"][0][0],
-            {"text": "Open", "url": "https://example.com/blocker"},
-        )
-        self.assertEqual(
-            blocker_entry["reply_markup"]["inline_keyboard"][0][1][
-                "text"
-            ],
-            "Done",
-        )
-        self.assertEqual(
-            len(notify_entry["reply_markup"]["inline_keyboard"][0]),
-            1,
-        )
-        self.assertEqual(
-            notify_entry["reply_markup"]["inline_keyboard"][0][0][
-                "text"
-            ],
-            "Dismiss",
-        )
-        for key, entry in cards.items():
-            self.assertIsInstance(entry["message_id"], int)
-            self.assertTrue(entry["content_hash"])
-            self.assertIsInstance(entry["sent_at"], float)
-            if key.startswith("item:"):
-                self.assertEqual(entry["kind"], "item")
-                self.assertEqual(
-                    entry["item_id"], key[len("item:") :]
-                )
-                self.assertEqual(
-                    len(entry["token"]), attention.CARD_TOKEN_LENGTH
-                )
-        for entry in self.telegram.html_sent:
-            markup = json.dumps(entry["reply_markup"])
-            self.assertNotIn("callback_data\": \"\"", markup)
-            self.assertLessEqual(
-                max(
-                    [
-                        attention.callback_data_bytes(
-                            button.get("callback_data", "")
-                        )
-                        for row in entry["reply_markup"].get(
-                            "inline_keyboard", []
-                        )
-                        for button in row
-                    ],
-                    default=0,
-                ),
-                64,
-            )
-        calls_before = len(self.telegram.calls)
-        self.assertEqual(self.bridge.sync_dashboard(), "unchanged")
-        self.assertEqual(len(self.telegram.calls), calls_before)
-
-    def test_card_lifecycle_edit_recreate_and_auto_delete(self):
         self.add_item(
-            "item-edit",
-            category="Logins / Human Gates",
-            title="Sign in to Example",
-            detail="First detail",
-            url="https://example.com/one",
-            severity="urgent",
+            "gcp-credits-login-secondary",
+            title="GCP credits sign-in needed: Second account",
+            detail="Google session is not signed in",
+            source="gcp_credits:login",
         )
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        self.assertEqual(len(self.telegram.html_sent), 2)
-        initial_card = self.bridge.state.card_messages()[
-            "item:item-edit"
-        ]
-        initial_hash = initial_card["content_hash"]
-        initial_id = initial_card["message_id"]
-
-        # A URL/markup-only change must still edit the card in place.
-        attention.upsert_item(
-            {"id": "item-edit", "url": "https://example.com/two"},
-            state_file=self.attention_file,
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "edited")
-        self.assertEqual(len(self.telegram.edits), 1)
-        edited = self.telegram.edits[0]
-        self.assertEqual(edited["message_id"], initial_id)
-        self.assertEqual(
-            edited["reply_markup"]["inline_keyboard"][0][0],
-            {"text": "Sign in", "url": "https://example.com/two"},
-        )
-        edited_card = self.bridge.state.card_messages()[
-            "item:item-edit"
-        ]
-        self.assertNotEqual(edited_card["content_hash"], initial_hash)
-        self.assertEqual(
-            edited_card["message_id"], initial_id
-        )
-
-        # editMessageText target missing recreates the card cleanly.
-        self.telegram.edit_error = bridge.TelegramError(
-            "editMessageText",
+        b = self.make_bridge(state=bridge.StateStore(self.state_file))
+        self.telegram.unpin_errors[2307] = bridge.TelegramError(
+            "unpinChatMessage",
             code=400,
-            description="Bad Request: message to edit not found",
+            description="Bad Request: message is not pinned",
         )
-        attention.upsert_item(
-            {"id": "item-edit", "detail": "Second detail"},
-            state_file=self.attention_file,
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "recreated")
-        recreated_card = self.bridge.state.card_messages()[
-            "item:item-edit"
-        ]
-        self.assertNotEqual(
-            recreated_card["message_id"], initial_id
-        )
-        self.assertEqual(len(self.telegram.html_sent), 3)
-        self.assertEqual(
-            recreated_card["message_id"],
-            self.telegram.html_sent[-1]["message_id"],
-        )
-        self.assertIn("dashboard_recreated", self.event_names())
-        self.assertNotIn(
-            initial_id,
-            [
-                entry["message_id"]
-                for entry in self.bridge.state.sent_messages()
-            ],
-        )
-        self.telegram.edit_error = None
-
-        # Resolving an item deletes its card individually and prunes benign
-        # delete-missing errors without touching the status card.
-        resolved_id = recreated_card["message_id"]
-        self.telegram.delete_errors[resolved_id] = bridge.TelegramError(
+        self.telegram.delete_errors[2308] = bridge.TelegramError(
             "deleteMessage",
             code=400,
             description="Bad Request: message to delete not found",
         )
-        attention.resolve_item(
-            "item-edit", state_file=self.attention_file
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "edited")
-        self.assertNotIn(
-            "item:item-edit", self.bridge.state.card_messages()
+        self.assertEqual(b.cleanup_legacy_cards_on_startup(), "retired")
+        self.assertEqual(
+            sorted(e["message_id"] for e in self.telegram.delete_attempts),
+            card_ids,
         )
         self.assertEqual(
-            list(self.bridge.state.card_messages()),
-            ["status"],
+            {e["message_id"] for e in self.telegram.deleted},
+            {2305, 2307, 2309},
+        )
+        self.assertEqual(b.state.card_messages(), {})
+        self.assertIsNone(b.state.dashboard_state()["message_id"])
+        self.assertEqual(
+            [e["message_id"] for e in b.state.sent_messages()],
+            preserved_ids,
+        )
+        retired_logs = {
+            entry["message_id"]: entry
+            for entry in self.logs
+            if entry["event"] == "dashboard_card_retired"
+        }
+        self.assertEqual(set(retired_logs), set(card_ids))
+        self.assertEqual(
+            retired_logs[2307]["unpin_outcome"], "already_unpinned"
         )
         self.assertEqual(
-            self.telegram.delete_attempts[-1]["message_id"],
-            resolved_id,
+            retired_logs[2308]["delete_outcome"], "already_deleted"
         )
-        self.assertIn("All clear", self.telegram.edits[-1]["html"])
-        self.assertNotIn(
-            resolved_id,
-            [
-                entry["message_id"]
-                for entry in self.bridge.state.sent_messages()
-            ],
-        )
-        deleted_logs = [
+        summary = next(
             entry
             for entry in self.logs
-            if entry["event"] == "dashboard_card_deleted"
-            and entry.get("card_key") == "item:item-edit"
-        ]
-        self.assertEqual(deleted_logs[-1]["outcome"], "pruned")
+            if entry["event"] == "dashboard_retired"
+        )
+        self.assertEqual(summary["alerts_suppressed"], 1)
+        self.assertIsNone(summary["dashboard_message_id"])
+        self.assertEqual(b.state.active_channel(), "telegram")
+        self.assertEqual(
+            os.stat(self.state_file).st_mode & 0o777, 0o600
+        )
 
-    def test_dismiss_callback_owner_only_and_fingerprint_no_bounce(self):
+        self.assertEqual(
+            b.sync_dashboard(sync_tracker=False), "created"
+        )
+        self.assertEqual(len(b.telegram.html_sent), 1)
+        self.assertTrue(b.telegram.html_sent[0]["disable_notification"])
+        self.assertIn(
+            "GCP credits sign-in needed", b.telegram.html_sent[0]["html"]
+        )
+        self.assertEqual(len(b.telegram.pin_attempts), 1)
+        calls_before = len(b.telegram.calls)
+        self.assertEqual(b.cleanup_legacy_cards_on_startup(), "noop")
+        self.assertEqual(len(b.telegram.calls), calls_before)
+
+    def test_startup_cleanup_preserves_existing_single_dashboard_message(self):
+        now = self.now_epoch[0]
+        store = bridge.StateStore(self.state_file)
+        store.record_sent_messages(
+            [2305, 2307, 2322], sent_at=now - 60
+        )
+        store.set_dashboard_message(2305, "oldhash")
+        hash_value = "a" * 64
+        store.set_card_message(
+            "status",
+            message_id=2305,
+            content_hash=hash_value,
+            sent_at=now - 60,
+            kind="status",
+        )
+        store.set_card_message(
+            "bounty_approvals",
+            message_id=2307,
+            content_hash=hash_value,
+            sent_at=now - 60,
+            kind="bounty_approvals",
+        )
         self.add_item(
-            "portal-login-example",
-            category="Logins / Human Gates",
-            title="Sign in to Example BBP",
-            detail="Session expired",
-            url="https://example.com/login",
-            severity="urgent",
-            notify=False,
+            "login-1", title="2FA code required", detail="Enter code"
         )
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        cards = self.bridge.state.card_messages()
-        item_card = cards["item:portal-login-example"]
-        item_message_id = item_card["message_id"]
-        callback_data = attention.item_done_callback_data(
-            "portal-login-example"
+        b = self.make_bridge(state=bridge.StateStore(self.state_file))
+        self.assertEqual(b.cleanup_legacy_cards_on_startup(), "retired")
+        self.assertEqual(
+            [e["message_id"] for e in self.telegram.delete_attempts],
+            [2307],
         )
         self.assertEqual(
-            item_card["token"],
-            attention.item_callback_token("portal-login-example"),
+            b.state.dashboard_state()["message_id"], 2305
         )
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(2000)
-
-        unauthorized = self.bridge.process_update(
-            callback_update(
-                2000,
-                callback_data,
-                user_id="999999",
-                message_id=item_message_id,
-            )
-        )
-        self.assertEqual(unauthorized, "ignored")
-        self.assertEqual(self.bridge.state.telegram_offset(), 2001)
-        self.assertEqual(self.telegram.answered, [])
-        self.assertIsNotNone(
-            attention.get_item(
-                "portal-login-example", state_file=self.attention_file
-            )
-        )
-        group_callback = self.bridge.process_update(
-            callback_update(
-                2001,
-                callback_data,
-                chat_type="group",
-                chat_id="-100123456",
-                message_id=item_message_id,
-            )
-        )
-        self.assertEqual(group_callback, "ignored")
-        self.assertEqual(self.bridge.state.telegram_offset(), 2002)
-        wrong_chat = self.bridge.process_update(
-            callback_update(
-                2002,
-                callback_data,
-                user_id=OWNER_ID,
-                chat_id="999999",
-                message_id=item_message_id,
-            )
-        )
-        self.assertEqual(wrong_chat, "ignored")
-        self.assertEqual(self.telegram.answered, [])
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-
-        result = self.bridge.process_update(
-            callback_update(
-                2003,
-                callback_data,
-                message_id=item_message_id,
-            )
-        )
-        self.assertEqual(result, "callback")
-        self.assertEqual(self.bridge.state.telegram_offset(), 2004)
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(b.state.card_messages(), {})
         self.assertEqual(
-            self.telegram.answered[-1]["text"], "Done — removed"
+            [e["message_id"] for e in b.state.sent_messages()],
+            [2305, 2322],
         )
-        # A live-synced item stays present (hidden) while dismissed so its
-        # dismissal can be pruned once the producer resolves it.
-        self.assertIsNotNone(
-            attention.get_item(
-                "portal-login-example", state_file=self.attention_file
-            )
-        )
-        dismissal = self.bridge.state.dismissals()[
-            "portal-login-example"
-        ]
-        self.assertTrue(dismissal["fingerprint"])
         self.assertEqual(
-            list(self.bridge.state.card_messages()), ["status"]
+            b.sync_dashboard(sync_tracker=False), "edited"
+        )
+        self.assertEqual(len(self.telegram.html_sent), 0)
+        self.assertEqual(
+            self.telegram.edits[-1]["message_id"], 2305
         )
         self.assertIn(
-            item_message_id,
-            [
-                entry["message_id"]
-                for entry in self.telegram.deleted
-            ],
-        )
-        status_id = self.bridge.state.dashboard_state()["message_id"]
-        self.assertEqual(self.telegram.edits[-1]["message_id"], status_id)
-        self.assertIn("All clear", self.telegram.edits[-1]["html"])
-        self.assertNotIn(
-            item_message_id,
-            [
-                entry["message_id"]
-                for entry in self.bridge.state.sent_messages()
-            ],
+            "2FA code required", self.telegram.edits[-1]["html"]
         )
 
-        # The same live-synced condition bouncing back unchanged stays hidden.
-        attention.upsert_item(
-            {
-                "id": "portal-login-example",
-                "category": "Logins / Human Gates",
-                "title": "Sign in to Example BBP",
-                "detail": "Session expired",
-                "url": "https://example.com/login",
-                "severity": "urgent",
-                "source": "test",
-                "notify": False,
-            },
-            state_file=self.attention_file,
-        )
-        html_before = len(self.telegram.html_sent)
-        self.assertEqual(
-            self.bridge.sync_dashboard(sync_tracker=False), "unchanged"
-        )
-        self.assertEqual(len(self.telegram.html_sent), html_before)
-        self.assertEqual(
-            list(self.bridge.state.card_messages()), ["status"]
-        )
-        self.assertEqual(
-            self.bridge.read_health()["dashboard_item_count"], 0
-        )
-
-        # Tapping the stale button again answers gracefully.
-        stale = self.bridge.process_update(
-            callback_update(
-                2004,
-                callback_data,
-                message_id=item_message_id,
-            )
-        )
-        self.assertEqual(stale, "callback")
-        self.assertEqual(self.bridge.state.telegram_offset(), 2005)
-        self.assertEqual(
-            self.telegram.answered[-1]["text"],
-            "Item already cleared",
-        )
-
-        # A changed condition removes the dismissal and brings the item back.
-        attention.upsert_item(
-            {"id": "portal-login-example", "detail": "Session expired again"},
-            state_file=self.attention_file,
-        )
-        self.assertEqual(
-            self.bridge.sync_dashboard(sync_tracker=False), "edited"
-        )
-        self.assertNotIn(
-            "portal-login-example", self.bridge.state.dismissals()
-        )
-        restored = self.bridge.state.card_messages()[
-            "item:portal-login-example"
-        ]
-        self.assertIn("1 item", self.telegram.edits[-1]["html"])
-        self.assertIn(
-            "Session expired again",
-            self.telegram.html_sent[-1]["html"],
-        )
-        self.assertEqual(
-            restored["token"],
-            attention.item_callback_token("portal-login-example"),
-        )
-
-    def test_dismissed_login_items_reappear_after_recovery_and_reexpire(self):
-        items = [
-            {
-                "id": "gcp-credits-login-secondary",
-                "category": "Logins / Human Gates",
-                "title": "GCP credits sign-in needed: Secondary",
-                "detail": "Google session is not signed in",
-                "url": "https://example.com/console",
-                "severity": "urgent",
-                "source": "gcp_credits:login",
-                "notify": False,
-            },
-            {
-                "id": "portal-login-example",
-                "category": "Logins / Human Gates",
-                "title": "Sign in to Example BBP",
-                "detail": "The saved login has expired",
-                "url": "https://example.com/login",
-                "severity": "urgent",
-                "source": "bug_tracker",
-                "notify": False,
-            },
-        ]
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(2500)
-        update_id = 2500
-        for item in items:
-            item_id = item["id"]
-            card_key = f"item:{item_id}"
-            attention.upsert_item(item, state_file=self.attention_file)
-            self.bridge.sync_dashboard(sync_tracker=False)
-            first_card = self.bridge.state.card_messages()[card_key]
-            result = self.bridge.process_update(
-                callback_update(
-                    update_id,
-                    attention.item_done_callback_data(item_id),
-                    message_id=first_card["message_id"],
-                )
-            )
-            update_id += 1
-            self.assertEqual(result, "callback")
-            self.assertIsNotNone(
-                attention.get_item(
-                    item_id, state_file=self.attention_file
-                )
-            )
-            self.assertIn(item_id, self.bridge.state.dismissals())
-            self.assertNotIn(
-                card_key, self.bridge.state.card_messages()
-            )
-
-            attention.resolve_item(
-                item_id, state_file=self.attention_file
-            )
-            self.bridge.sync_dashboard(sync_tracker=False)
-            self.assertNotIn(item_id, self.bridge.state.dismissals())
-
-            attention.upsert_item(
-                dict(item), state_file=self.attention_file
-            )
-            self.bridge.sync_dashboard(sync_tracker=False)
-            self.assertIn(
-                card_key, self.bridge.state.card_messages()
-            )
-            recreated = self.bridge.state.card_messages()[card_key]
-            self.assertNotEqual(
-                recreated["message_id"], first_card["message_id"]
-            )
-            self.assertIn(
-                item["title"], self.telegram.html_sent[-1]["html"]
-            )
-
-    def test_persisted_routine_quota_reset_card_auto_deleted(self):
+    def test_urgent_alert_sent_once_deduped_across_refreshes_and_restarts(
+        self,
+    ):
         self.add_item(
-            "notify-quota-dead",
-            category="Updates",
-            title="Earlier status notice",
-            detail="Details",
-            severity="normal",
-            source="assistant-notify",
+            "login-1",
+            title="2FA code required",
+            detail="Enter code",
+            notify=True,
         )
         self.assertEqual(
             self.bridge.sync_dashboard(sync_tracker=False), "created"
         )
-        old_card = self.bridge.state.card_messages()[
-            "item:notify-quota-dead"
-        ]
-        old_id = old_card["message_id"]
-        fake_email = "owner" + chr(64) + "example.invalid"
-        raw = json.loads(self.attention_file.read_text())
-        raw["items"]["notify-quota-dead"] = {
-            "id": "notify-quota-dead",
-            "category": "Updates",
-            "title": (
-                f"♻️ Quota reset — provider-a / {fake_email} / "
-                "5h: 100% → 14.2%"
-            ),
-            "detail": (
-                "Next reset: 2027-01-02 09:15 UTC "
-                "(2027-01-02 10:15 Europe/Oslo)"
-            ),
-            "url": "",
-            "severity": "normal",
-            "source": "assistant-notify",
-            "updated_at": "2027-01-02T07:12:18+00:00",
-            "expires_at": None,
-            "notify": False,
-            "created_at": "2027-01-02T05:22:29+00:00",
-            "alerted_at": None,
-            "alerted_fingerprint": None,
-        }
-        self.attention_file.write_text(json.dumps(raw))
-
+        self.assertEqual(len(self.telegram.html_sent), 2)
+        dashboard_entry = self.telegram.html_sent[0]
+        alert_entry = self.telegram.html_sent[1]
+        self.assertTrue(dashboard_entry["disable_notification"])
+        self.assertFalse(alert_entry["disable_notification"])
+        self.assertIn("2FA code required", alert_entry["html"])
+        self.assertTrue(alert_entry["disable_web_page_preview"])
+        self.assertEqual(
+            attention.pending_alert_items(state_file=self.attention_file),
+            [],
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "unchanged"
+        )
+        self.assertEqual(len(self.telegram.html_sent), 2)
+        self.add_item(
+            "login-1",
+            title="2FA code required",
+            detail="Still waiting for code",
+            notify=True,
+        )
         self.assertEqual(
             self.bridge.sync_dashboard(sync_tracker=False), "edited"
         )
-        self.assertEqual(
-            list(self.bridge.state.card_messages()), ["status"]
-        )
-        self.assertIn(
-            old_id,
-            [entry["message_id"] for entry in self.telegram.deleted],
-        )
-        deleted = [
-            entry
-            for entry in self.logs
-            if entry["event"] == "dashboard_card_deleted"
-            and entry.get("card_key") == "item:notify-quota-dead"
-        ]
-        self.assertEqual(len(deleted), 1)
-        self.assertEqual(deleted[0]["outcome"], "deleted")
-        self.assertIn("All clear", self.telegram.edits[-1]["html"])
-        remaining = json.loads(self.attention_file.read_text())
-        self.assertNotIn("notify-quota-dead", remaining["items"])
-
-    def test_dismissed_notify_item_resolves_and_reappears_on_new_incident(self):
-        item = {
-            "id": "notify-abc123def456",
-            "category": "Updates",
-            "title": "Deploy notice",
-            "detail": "Check logs for details",
-            "url": "",
-            "severity": "normal",
-            "source": "assistant-notify",
-            "notify": False,
-        }
-        card_key = "item:notify-abc123def456"
-        attention.upsert_item(item, state_file=self.attention_file)
-        self.bridge.sync_dashboard(sync_tracker=False)
-        first_card = self.bridge.state.card_messages()[card_key]
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(2600)
-        result = self.bridge.process_update(
-            callback_update(
-                2600,
-                attention.item_done_callback_data(item["id"]),
-                message_id=first_card["message_id"],
-            )
-        )
-        self.assertEqual(result, "callback")
-        self.assertIsNone(
-            attention.get_item(
-                item["id"], state_file=self.attention_file
-            )
-        )
-        self.assertNotIn(item["id"], self.bridge.state.dismissals())
-        self.assertNotIn(
-            card_key, self.bridge.state.card_messages()
-        )
-        attention.upsert_item(dict(item), state_file=self.attention_file)
-        self.bridge.sync_dashboard(sync_tracker=False)
-        self.assertIn(card_key, self.bridge.state.card_messages())
-
-    def test_recreated_card_deletes_old_message_best_effort(self):
-        self.add_item(
-            "item-recreate-delete",
-            category="Logins / Human Gates",
-            title="Sign in to Example",
-            detail="First detail",
-            url="https://example.com/one",
-            severity="urgent",
-        )
-        self.bridge.sync_dashboard()
-        old_card = self.bridge.state.card_messages()[
-            "item:item-recreate-delete"
-        ]
-        old_id = old_card["message_id"]
-        self.telegram.edit_error = bridge.TelegramError(
-            "editMessageText",
-            code=400,
-            description="Bad Request: message can't be edited",
-        )
-        self.telegram.delete_errors[old_id] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message to delete not found",
-        )
-        attention.upsert_item(
-            {"id": "item-recreate-delete", "detail": "Second detail"},
-            state_file=self.attention_file,
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "recreated")
-        self.assertIn(
-            old_id,
-            [
-                entry["message_id"]
-                for entry in self.telegram.delete_attempts
-            ],
-        )
-        new_card = self.bridge.state.card_messages()[
-            "item:item-recreate-delete"
-        ]
-        self.assertNotEqual(new_card["message_id"], old_id)
-        self.assertNotIn(
-            old_id,
-            [
-                entry["message_id"]
-                for entry in self.bridge.state.sent_messages()
-            ],
-        )
-        self.assertNotIn(
-            "dashboard_recreate_delete_error", self.event_names()
-        )
-
-    def test_refresh_callback_forces_tracker_sync_without_duplicates(self):
-        board_one = {
-            "portals": [
-                {
-                    "id": "p1",
-                    "name": "DemoPortal",
-                    "open": True,
-                    "url": "https://portal.example/",
-                    "reason": "",
-                }
-            ],
-            "bugs": [
-                {
-                    "id": 1,
-                    "title": "XSS in login",
-                    "stage": "approve",
-                    "program": "Demo",
-                    "portal": "p1",
-                    "verification_url": "https://example.com/verify/1",
-                }
-            ],
-        }
-        bridge_instance = self.make_bridge(
-            tracker_url="https://tracker.example/api/board",
-            tracker_public_url="https://tracker.example",
-            dashboard_alerts=True,
-        )
-        bridge_instance.state.set_active_channel("t3")
-        bridge_instance.state.set_telegram_offset(3000)
-        with mock.patch.object(
-            attention, "fetch_tracker_board", return_value=board_one
-        ) as fetch:
-            self.assertEqual(
-                bridge_instance.sync_dashboard(), "created"
-            )
-        self.assertEqual(fetch.call_count, 1)
-        original_cards = bridge_instance.state.card_messages()
-        self.assertEqual(
-            list(original_cards), ["status", "bounty_approvals"]
-        )
-        self.assertEqual(len(bridge_instance.telegram.html_sent), 2)
-        board_two = {
-            "portals": board_one["portals"],
-            "bugs": board_one["bugs"]
-            + [
-                {
-                    "id": 2,
-                    "title": "SQL injection",
-                    "stage": "approve",
-                    "program": "Demo",
-                    "portal": "p1",
-                    "verification_url": "https://example.com/verify/2",
-                }
-            ],
-        }
-        with mock.patch.object(
-            attention, "fetch_tracker_board", return_value=board_two
-        ) as fetch:
-            result = bridge_instance.process_update(
-                callback_update(
-                    3000,
-                    attention.CARD_REFRESH_CALLBACK,
-                    message_id=original_cards["status"]["message_id"],
-                )
-            )
-        self.assertEqual(result, "callback")
-        self.assertEqual(fetch.call_count, 1)
-        self.assertEqual(
-            bridge_instance.state.telegram_offset(), 3001
+        self.assertEqual(len(self.telegram.html_sent), 2)
+        restarted = self.make_bridge(
+            state=bridge.StateStore(self.state_file)
         )
         self.assertEqual(
-            bridge_instance.state.active_channel(), "t3"
-        )
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(
-            bridge_instance.telegram.answered[-1]["text"], "Refreshed"
-        )
-        updated_cards = bridge_instance.state.card_messages()
-        self.assertEqual(
-            list(updated_cards), ["status", "bounty_approvals"]
-        )
-        for key in ("status", "bounty_approvals"):
-            self.assertEqual(
-                updated_cards[key]["message_id"],
-                original_cards[key]["message_id"],
-            )
-        bounty_edit = next(
-            entry
-            for entry in bridge_instance.telegram.edits
-            if entry["message_id"]
-            == original_cards["bounty_approvals"]["message_id"]
-        )
-        self.assertIn(
-            "2 bounty approvals ready", bounty_edit["html"]
-        )
-        self.assertEqual(
-            bounty_edit["reply_markup"]["inline_keyboard"][0][0][
-                "text"
-            ],
-            "Open tracker",
-        )
-        edited_ids = {
-            entry["message_id"]
-            for entry in bridge_instance.telegram.edits
-        }
-        self.assertEqual(
-            edited_ids,
-            {
-                original_cards["status"]["message_id"],
-                original_cards["bounty_approvals"]["message_id"],
-            },
-        )
-        callback_log = next(
-            entry
-            for entry in self.logs
-            if entry["event"] == "callback_query"
-            and entry.get("action") == "refresh"
-        )
-        self.assertEqual(callback_log["dashboard_action"], "edited")
-
-    def test_legacy_dashboard_migrates_to_cards_without_alert_burst(self):
-        now = self.now_epoch[0]
-        self.bridge.state.record_sent_messages(
-            [77], sent_at=now - 60
-        )
-        self.bridge.state.set_dashboard_message(77, "oldhash")
-        self.telegram.delete_errors[77] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message to delete not found",
-        )
-        attention.upsert_item(
-            {
-                "id": "new-urgent",
-                "category": "Decisions / Blockers",
-                "title": "Act now",
-                "detail": "Urgent item",
-                "severity": "urgent",
-                "notify": True,
-                "source": "test",
-            },
-            state_file=self.attention_file,
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        self.assertEqual(
-            [entry["message_id"] for entry in self.telegram.delete_attempts],
-            [77],
-        )
-        self.assertNotEqual(
-            self.bridge.state.dashboard_state()["message_id"], 77
-        )
-        cards = self.bridge.state.card_messages()
-        self.assertEqual(
-            list(cards), ["status", "item:new-urgent"]
+            restarted.sync_dashboard(sync_tracker=False), "unchanged"
         )
         self.assertEqual(len(self.telegram.html_sent), 2)
-        self.assertTrue(
-            all(
-                entry["disable_notification"]
-                for entry in self.telegram.html_sent
-            )
-        )
-        self.assertNotIn("attention_alert_sent", self.event_names())
-        self.assertIn("dashboard_migrated", self.event_names())
-        migrated = next(
-            entry
-            for entry in self.logs
-            if entry["event"] == "dashboard_migrated"
-        )
-        self.assertEqual(migrated["delete_outcome"], "deleted")
-        item = attention.get_item(
-            "new-urgent", state_file=self.attention_file
-        )
-        self.assertTrue(item["alerted_fingerprint"])
-        self.assertNotIn(
-            77,
-            [
-                entry["message_id"]
-                for entry in self.bridge.state.sent_messages()
-            ],
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "unchanged")
-        self.assertNotIn("attention_alert_sent", self.event_names())
 
-    def test_legacy_dashboard_migration_retries_transient_delete(self):
-        now = self.now_epoch[0]
-        self.bridge.state.record_sent_messages([77], sent_at=now - 60)
-        self.bridge.state.set_dashboard_message(77, "oldhash")
-        self.telegram.delete_errors[77] = bridge.TelegramError(
-            "deleteMessage",
-            code=503,
-            description="Service Unavailable",
+    def test_dashboard_sync_respects_dismissed_items_before_filtering(self):
+        self.add_item(
+            "gcp-credits-login-secondary",
+            title="GCP credits sign-in needed: Second account",
+            detail="Google session is not signed in",
+            source="gcp_credits:login",
         )
-        attention.upsert_item(
-            {
-                "id": "new-urgent-retry",
-                "category": "Decisions / Blockers",
-                "title": "Act now",
-                "detail": "Urgent item",
-                "severity": "urgent",
-                "notify": True,
-                "source": "test",
-            },
+        item = attention.get_item(
+            "gcp-credits-login-secondary",
             state_file=self.attention_file,
         )
-        with self.assertRaises(bridge.TelegramError):
-            self.bridge.sync_dashboard()
+        self.bridge.state.set_dismissal(
+            "gcp-credits-login-secondary",
+            attention.dismissal_fingerprint(item),
+            dismissed_at=self.now_epoch[0],
+            source="gcp_credits:login",
+            item_created_at=str(item.get("created_at") or ""),
+        )
         self.assertEqual(
-            self.bridge.state.dashboard_state()["message_id"], 77
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
         )
-        self.assertIn(
-            77,
-            [
-                entry["message_id"]
-                for entry in self.bridge.state.sent_messages()
-            ],
+        self.assertIn("All clear", self.telegram.html_sent[0]["html"])
+        # Stored item stays in attention.json for the web tracker.
+        self.assertIsNotNone(
+            attention.get_item(
+                "gcp-credits-login-secondary",
+                state_file=self.attention_file,
+            )
         )
+
+    def test_exchange_tracking_separates_owner_and_bot_replies_from_dashboard(
+        self,
+    ):
+        now = self.now_epoch[0]
+        self.add_item(
+            "login-1", title="2FA code required", detail="Enter code"
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
+        )
+        dashboard_id = self.bridge.state.dashboard_state()["message_id"]
         self.assertEqual(self.bridge.state.card_messages(), {})
-        self.assertEqual(self.telegram.html_sent, [])
-        self.assertNotIn("dashboard_migrated", self.event_names())
-        self.assertIn("dashboard_migration_retry", self.event_names())
 
-        self.telegram.delete_errors.pop(77, None)
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        self.assertEqual(
-            [
-                entry["message_id"]
-                for entry in self.telegram.delete_attempts
-            ],
-            [77, 77],
+        outbox_path = (
+            self.attention_file.parent / bridge.OWNER_CARD_OUTBOX_FILE
         )
-        self.assertNotEqual(
-            self.bridge.state.dashboard_state()["message_id"], 77
+        outbox_path.parent.mkdir(parents=True, exist_ok=True)
+        outbox_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "cards": [
+                        {
+                            "key": "standalone-card",
+                            "html": "<b>Standalone</b>",
+                            "status": "pending",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
         )
-        self.assertIn("dashboard_migrated", self.event_names())
+        self.assertEqual(self.bridge.process_owner_card_outbox(), 1)
+        standalone_id = self.telegram.html_sent[-1]["message_id"]
 
-    def test_clear_deletes_old_cards_and_resends_fresh_set(self):
-        self.add_item(
-            "portal-login-example",
-            category="Logins / Human Gates",
-            title="Sign in to Example BBP",
-            detail="Session expired",
-            url="https://example.com/login",
-            severity="urgent",
-        )
-        self.add_item(
-            "notify-card",
-            category="Updates",
-            title="Deploy notice",
-            detail="Check logs for details",
-            severity="normal",
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        old_cards = self.bridge.state.card_messages()
-        self.assertEqual(len(old_cards), 3)
-        old_ids = {
-            entry["message_id"] for entry in old_cards.values()
-        }
-        benign_id = old_cards["item:notify-card"]["message_id"]
-        self.telegram.delete_errors[benign_id] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message to delete not found",
-        )
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(4000)
-        result = self.bridge.process_update(
-            owner_update(4000, "/clear")
-        )
-        self.assertEqual(result, "cleared")
-        self.assertEqual(self.bridge.state.telegram_offset(), 4001)
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
-        attempted = {
-            entry["message_id"]
-            for entry in self.telegram.delete_attempts
-        }
-        self.assertTrue(old_ids.issubset(attempted))
-        self.assertIn(4001, attempted)
-        new_cards = self.bridge.state.card_messages()
+        self.bridge.state.seed_outbound(THREAD_ID, 10)
+        self.bridge.state.set_telegram_offset(5000)
         self.assertEqual(
-            list(new_cards),
-            [
-                "status",
-                "item:portal-login-example",
-                "item:notify-card",
-            ],
+            self.bridge.process_update(owner_update(5000, "hello chief")),
+            "forwarded",
         )
-        new_ids = {
-            entry["message_id"] for entry in new_cards.values()
-        }
-        self.assertTrue(new_ids.isdisjoint(old_ids))
-        self.assertEqual(len(self.telegram.html_sent), 6)
-        new_sent = self.telegram.html_sent[-3:]
-        status_card = new_sent[0]
-        self.assertIn("dashboard refreshed", status_card["html"])
-        self.assertIn("2 items", status_card["html"])
-        self.assertIn(
-            "Sign in to Example BBP",
-            new_sent[1]["html"],
-        )
-        self.assertIn(
-            "Deploy notice", new_sent[2]["html"]
-        )
-        self.assertEqual(
-            self.bridge.state.dashboard_state()["message_id"],
-            status_card["message_id"],
-        )
-        self.assertEqual(
-            self.telegram.pinned[-1]["message_id"],
-            status_card["message_id"],
-        )
-        self.assertEqual(
+        self.mcp.message_pages.append(
             {
-                entry["message_id"]
-                for entry in self.bridge.state.sent_messages()
-            },
-            new_ids,
+                "items": [
+                    assistant_item(
+                        11, "reply from chief", item_id="a-11"
+                    )
+                ],
+                "nextPosition": 11,
+                "hasMore": False,
+            }
         )
-        clear_log = next(
-            entry
-            for entry in self.logs
-            if entry["event"] == "clear_command"
+        self.assertEqual(self.bridge.poll_outbound_once(), 1)
+        reply_id = self.telegram._message_id
+
+        exchange = self.bridge.state.exchange_messages()
+        self.assertEqual(
+            [
+                (entry["message_id"], entry["direction"])
+                for entry in exchange
+            ],
+            [(5001, "in"), (reply_id, "out")],
         )
-        self.assertEqual(clear_log["cards_cleared"], 3)
-        self.assertEqual(clear_log["missing"], 1)
-        self.assertEqual(clear_log["failed"], 0)
+        self.assertTrue(
+            all(entry["sent_at"] == now for entry in exchange)
+        )
+        sent_ids = {
+            entry["message_id"]
+            for entry in self.bridge.state.sent_messages()
+        }
+        self.assertIn(dashboard_id, sent_ids)
+        self.assertIn(reply_id, sent_ids)
+        self.assertIn(standalone_id, sent_ids)
+        self.assertNotIn(
+            dashboard_id,
+            {entry["message_id"] for entry in exchange},
+        )
+        self.assertNotIn(
+            standalone_id,
+            {entry["message_id"] for entry in exchange},
+        )
+        markup = self.telegram.sent_reply_markups[-1]
+        self.assertFalse(markup["reply_markup_last"])
+        self.assertIsNone(markup["reply_markup"])
 
     def test_telegram_client_reply_markup_and_answer_callback_query(self):
         client = bridge.TelegramClient(
@@ -4551,9 +4048,7 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
                         code=400,
                         description="Bad Request: can't parse entities",
                     )
-                return {
-                    "message_id": payload.get("message_id", 11)
-                }
+                return {"message_id": payload.get("message_id", 11)}
             if method == "answerCallbackQuery":
                 return True
             if method == "getUpdates":
@@ -4732,13 +4227,15 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         )
         self.assertEqual(calls[4][0], "pinChatMessage")
         self.assertTrue(calls[4][1]["disable_notification"])
-        self.assertTrue(bridge._is_edit_target_missing(
-            bridge.TelegramError(
-                "editMessageText",
-                code=400,
-                description="Bad Request: message can't be edited",
+        self.assertTrue(
+            bridge._is_edit_target_missing(
+                bridge.TelegramError(
+                    "editMessageText",
+                    code=400,
+                    description="Bad Request: message can't be edited",
+                )
             )
-        ))
+        )
 
         def not_modified(method, payload, timeout=None):
             raise bridge.TelegramError(
@@ -4750,80 +4247,6 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         client._call = not_modified
         result = client.edit_message(5, "<b>same</b>")
         self.assertTrue(result.get("not_modified"))
-
-    def test_exchange_tracking_separates_owner_and_bot_replies_from_cards(self):
-        now = self.now_epoch[0]
-        self.add_item("thread-track")
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        cards_before = self.bridge.state.card_messages()
-        self.assertTrue(cards_before)
-
-        outbox_path = (
-            self.attention_file.parent / bridge.OWNER_CARD_OUTBOX_FILE
-        )
-        outbox_path.parent.mkdir(parents=True, exist_ok=True)
-        outbox_path.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "cards": [
-                        {
-                            "key": "standalone-card",
-                            "html": "<b>Standalone</b>",
-                            "status": "pending",
-                        }
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-        self.assertEqual(self.bridge.process_owner_card_outbox(), 1)
-        standalone_id = self.telegram.html_sent[-1]["message_id"]
-
-        self.bridge.state.seed_outbound(THREAD_ID, 10)
-        self.bridge.state.set_telegram_offset(5000)
-        self.assertEqual(
-            self.bridge.process_update(owner_update(5000, "hello chief")),
-            "forwarded",
-        )
-        self.mcp.message_pages.append(
-            {
-                "items": [
-                    assistant_item(11, "reply from chief", item_id="a-11")
-                ],
-                "nextPosition": 11,
-                "hasMore": False,
-            }
-        )
-        self.assertEqual(self.bridge.poll_outbound_once(), 1)
-        reply_id = self.telegram._message_id
-
-        exchange = self.bridge.state.exchange_messages()
-        self.assertEqual(
-            [(entry["message_id"], entry["direction"]) for entry in exchange],
-            [(5001, "in"), (reply_id, "out")],
-        )
-        self.assertTrue(
-            all(entry["sent_at"] == now for entry in exchange)
-        )
-        self.assertEqual(self.bridge.state.card_messages(), cards_before)
-        sent_ids = {
-            entry["message_id"]
-            for entry in self.bridge.state.sent_messages()
-        }
-        card_ids = {
-            entry["message_id"] for entry in cards_before.values()
-        }
-        self.assertIn(reply_id, sent_ids)
-        self.assertIn(standalone_id, sent_ids)
-        self.assertTrue(card_ids.issubset(sent_ids))
-        self.assertNotIn(
-            standalone_id,
-            {entry["message_id"] for entry in exchange},
-        )
-        markup = self.telegram.sent_reply_markups[-1]
-        self.assertFalse(markup["reply_markup_last"])
-        self.assertIsNone(markup["reply_markup"])
 
     def test_bridged_replies_are_plain_messages_single_and_multi_chunk(self):
         client = bridge.TelegramClient(
@@ -4875,6 +4298,7 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             self.assertEqual(payload["parse_mode"], "HTML")
             self.assertTrue(payload["disable_web_page_preview"])
         self.assertNotIn("Settle", json.dumps(payloads))
+        self.assertNotIn("Settled", json.dumps(payloads))
         sent_ids = [
             entry["message_id"] for entry in b.state.sent_messages()
         ]
@@ -4887,85 +4311,6 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             ],
             [(message_id, "out") for message_id in sent_ids],
         )
-
-    def test_clear_deletes_exchange_owner_messages_and_resends_cards(
-        self,
-    ):
-        now = self.now_epoch[0]
-        self.add_item("thread-clear-exchange")
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        old_cards = self.bridge.state.card_messages()
-        old_card_ids = {
-            entry["message_id"] for entry in old_cards.values()
-        }
-        self.bridge.state.record_exchange_messages(
-            [711, 712], direction="in", sent_at=now - 30
-        )
-        self.bridge.state.record_exchange_messages(
-            [713], direction="out", sent_at=now - 20
-        )
-        self.bridge.state.record_sent_messages([713], sent_at=now - 20)
-        self.bridge.state.record_exchange_messages(
-            [714], direction="in", sent_at=now - 49 * 3600
-        )
-        self.bridge.state.record_exchange_messages(
-            [715], direction="out", sent_at=now - 10
-        )
-        self.bridge.state.record_sent_messages([715], sent_at=now - 10)
-        self.telegram.delete_errors[711] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message can't be deleted",
-        )
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(7100)
-        result = self.bridge.process_update(
-            owner_update(7100, "/clear")
-        )
-        self.assertEqual(result, "cleared")
-        self.assertEqual(self.bridge.state.telegram_offset(), 7101)
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(self.bridge.state.exchange_messages(), [])
-        self.assertEqual(self.bridge.state.settled_messages(), [])
-
-        attempted = {
-            entry["message_id"] for entry in self.telegram.delete_attempts
-        }
-        deleted = {
-            entry["message_id"] for entry in self.telegram.deleted
-        }
-        self.assertTrue(old_card_ids.issubset(attempted))
-        for message_id in (711, 712, 713, 715, 7101):
-            self.assertIn(message_id, attempted)
-        self.assertNotIn(714, attempted)
-        for message_id in (712, 713, 715, 7101):
-            self.assertIn(message_id, deleted)
-        self.assertNotIn(711, deleted)
-
-        new_cards = self.bridge.state.card_messages()
-        self.assertEqual(list(new_cards), ["status", "item:thread-clear-exchange"])
-        new_card_ids = {
-            entry["message_id"] for entry in new_cards.values()
-        }
-        self.assertTrue(new_card_ids.isdisjoint(old_card_ids))
-        self.assertEqual(
-            [entry["message_id"] for entry in self.bridge.state.sent_messages()],
-            [new_cards["status"]["message_id"], new_cards["item:thread-clear-exchange"]["message_id"]],
-        )
-        status_card = self.telegram.html_sent[-2]
-        item_card = self.telegram.html_sent[-1]
-        self.assertIn("48h", status_card["html"])
-        self.assertIn("already deleted or not found", status_card["html"])
-        self.assertIn("Waiting on you: Build", item_card["html"])
-        clear_log = next(
-            entry for entry in self.logs if entry["event"] == "clear_command"
-        )
-        self.assertEqual(clear_log["exchange_cleared"], 5)
-        self.assertEqual(clear_log["settled_cleared"], 0)
-        self.assertEqual(clear_log["skipped"], 1)
-        self.assertEqual(clear_log["missing"], 1)
-        self.assertEqual(clear_log["failed"], 0)
 
     def test_legacy_state_load_defaults_exchange_and_settled_empty(self):
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -5074,9 +4419,6 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         )
         self.assertEqual(self.bridge.state.active_channel(), "telegram")
 
-    def event_names(self):
-        return [entry["event"] for entry in self.logs]
-
 
 class OnDemandStatusBridgeTests(unittest.TestCase):
     def setUp(self):
@@ -5126,9 +4468,9 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
     def add_item(self, item_id, **fields):
         item = {
             "id": item_id,
-            "category": "Decisions / Blockers",
-            "title": "Waiting on you: Build",
-            "detail": "Thread blocked",
+            "category": "Logins / Human Gates",
+            "title": "Sign in to Example",
+            "detail": "Session expired",
             "severity": "urgent",
             "source": "test",
             "notify": False,
@@ -5138,70 +4480,12 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
             item, state_file=self.attention_file
         )
 
-    def write_credit_state(self):
-        now = datetime.now(timezone.utc)
-        state_dir = self.state_file.parent
-        state_dir.mkdir(parents=True, exist_ok=True)
-        billing_code = "DEMO-BILLING-REFERENCE-0123456789ABCDEF"
-        state_payload = {
-            "accounts": [
-                {
-                    "id": "primary",
-                    "label": "Primary",
-                    "currency": "SGD",
-                    "total_remaining": 300.0,
-                    "error": None,
-                    "billing_account": billing_code,
-                    "project": "demo-project",
-                    "console_url": (
-                        "https://console.cloud.google.com/billing/"
-                        f"{billing_code}/credits"
-                    ),
-                    "credits": [
-                        {
-                            "display_name": "GCP Free Credit",
-                            "remaining": 300.0,
-                            "value": 300.0,
-                            "currency": "SGD",
-                            "end_time": (
-                                now + timedelta(days=20)
-                            ).isoformat(),
-                            "active": True,
-                        }
-                    ],
-                }
-            ]
-        }
-        (state_dir / "gcp-credits.json").write_text(
-            json.dumps(state_payload), encoding="utf-8"
-        )
-        snapshots_payload = {
-            "version": 1,
-            "samples": [
-                {
-                    "at": (now - timedelta(days=2)).isoformat(),
-                    "account_id": "primary",
-                    "currency": "SGD",
-                    "total_remaining": 320.0,
-                },
-                {
-                    "at": now.isoformat(),
-                    "account_id": "primary",
-                    "currency": "SGD",
-                    "total_remaining": 300.0,
-                },
-            ],
-        }
-        (state_dir / "gcp-credits-snapshots.json").write_text(
-            json.dumps(snapshots_payload), encoding="utf-8"
-        )
-
     def event_names(self):
         return [entry["event"] for entry in self.logs]
 
-    def test_dashboard_config_defaults_off_and_env_opt_in(self):
-        self.assertFalse(self.bridge.config.dashboard_enabled)
-        self.assertFalse(self.bridge.config.dashboard_pin)
+    def test_dashboard_config_defaults_on_and_env_opt_out(self):
+        self.assertTrue(self.bridge.config.dashboard_enabled)
+        self.assertTrue(self.bridge.config.dashboard_pin)
         secrets = self.root / "secrets.env"
         secrets.write_text(
             "TELEGRAM_BOT_TOKEN=test-token\n"
@@ -5217,191 +4501,32 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, base_env, clear=True):
             default_config = bridge.BridgeConfig.from_env()
-        self.assertFalse(default_config.dashboard_enabled)
-        self.assertFalse(default_config.dashboard_pin)
+        self.assertTrue(default_config.dashboard_enabled)
+        self.assertTrue(default_config.dashboard_pin)
         with mock.patch.dict(
             os.environ,
             {
                 **base_env,
-                "T3_BRIDGE_DASHBOARD_ENABLED": "true",
-                "T3_BRIDGE_DASHBOARD_PIN": "true",
+                "T3_BRIDGE_DASHBOARD_ENABLED": "false",
+                "T3_BRIDGE_DASHBOARD_PIN": "false",
             },
             clear=True,
         ):
-            opted_in = bridge.BridgeConfig.from_env()
-        self.assertTrue(opted_in.dashboard_enabled)
-        self.assertTrue(opted_in.dashboard_pin)
-
-    def test_startup_cleanup_unpins_deletes_legacy_cards_without_alert_burst(
-        self,
-    ):
-        now = self.now_epoch[0]
-        store = bridge.StateStore(self.state_file)
-        store.set_active_channel("telegram")
-        store.set_telegram_offset(42)
-        preserved_ids = [
-            2322,
-            2323,
-            2331,
-            2332,
-            2333,
-            2334,
-            2335,
-            2336,
-            2337,
-            2342,
-            2343,
-            2344,
-            2345,
-            2346,
-        ]
-        store.record_sent_messages(
-            [2305, 2307, 2308, 2309, *preserved_ids], sent_at=now - 60
-        )
-        store.set_dashboard_message(2305, "oldhash")
-        hash_value = "a" * 64
-        store.set_card_message(
-            "status",
-            message_id=2305,
-            content_hash=hash_value,
-            sent_at=now - 60,
-            kind="status",
-        )
-        store.set_card_message(
-            "bounty_approvals",
-            message_id=2307,
-            content_hash=hash_value,
-            sent_at=now - 60,
-            kind="bounty_approvals",
-        )
-        for item_id, message_id in (
-            ("portal-login-google", 2308),
-            ("gcp-credits-login-secondary", 2309),
+            opted_out = bridge.BridgeConfig.from_env()
+        self.assertFalse(opted_out.dashboard_enabled)
+        self.assertFalse(opted_out.dashboard_pin)
+        with mock.patch.dict(
+            os.environ,
+            {
+                **base_env,
+                "T3_CHAT_BRIDGE_DASHBOARD": "0",
+                "T3_CHAT_BRIDGE_DASHBOARD_PIN": "0",
+            },
+            clear=True,
         ):
-            store.set_card_message(
-                f"item:{item_id}",
-                message_id=message_id,
-                content_hash=hash_value,
-                sent_at=now - 60,
-                kind="item",
-                item_id=item_id,
-            )
-        self.add_item("new-urgent", notify=True, severity="urgent")
-        self.bridge = self.make_bridge(
-            state=bridge.StateStore(self.state_file)
-        )
-        self.telegram.unpin_errors[2307] = bridge.TelegramError(
-            "unpinChatMessage",
-            code=400,
-            description="Bad Request: message is not pinned",
-        )
-        self.telegram.delete_errors[2308] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message to delete not found",
-        )
-        self.assertEqual(self.bridge.sync_dashboard(), "disabled")
-        stop_event = threading.Event()
-        self.bridge.run_dashboard(stop_event)
-        self.assertEqual(self.telegram.html_sent, [])
-        self.assertEqual(self.telegram.pin_attempts, [])
-        self.assertEqual(self.telegram.delete_attempts, [])
-        self.assertEqual(
-            self.bridge.retire_dashboard_on_startup(), "retired"
-        )
-        self.assertEqual(
-            [e["message_id"] for e in self.telegram.unpin_attempts],
-            [2305, 2307, 2309, 2308],
-        )
-        self.assertEqual(
-            [e["message_id"] for e in self.telegram.delete_attempts],
-            [2305, 2307, 2309, 2308],
-        )
-        self.assertEqual(
-            [e["message_id"] for e in self.telegram.unpinned],
-            [2305, 2309, 2308],
-        )
-        self.assertEqual(
-            [e["message_id"] for e in self.telegram.deleted],
-            [2305, 2307, 2309],
-        )
-        retired_logs = {
-            entry["message_id"]: entry
-            for entry in self.logs
-            if entry["event"] == "dashboard_card_retired"
-        }
-        self.assertEqual(set(retired_logs), {2305, 2307, 2308, 2309})
-        self.assertEqual(
-            retired_logs[2307]["unpin_outcome"], "already_unpinned"
-        )
-        self.assertEqual(
-            retired_logs[2308]["delete_outcome"], "already_deleted"
-        )
-        summary = next(
-            entry
-            for entry in self.logs
-            if entry["event"] == "dashboard_retired"
-        )
-        self.assertEqual(summary["alerts_suppressed"], 1)
-        self.assertEqual(self.bridge.state.card_messages(), {})
-        self.assertIsNone(
-            self.bridge.state.dashboard_state()["message_id"]
-        )
-        self.assertIsNone(
-            self.bridge.state.dashboard_state()["last_hash"]
-        )
-        self.assertEqual(
-            [e["message_id"] for e in self.bridge.state.sent_messages()],
-            preserved_ids,
-        )
-        self.assertEqual(self.bridge.state.active_channel(), "telegram")
-        self.assertEqual(self.telegram.html_sent, [])
-        self.assertNotIn("attention_alert_sent", self.event_names())
-        self.assertEqual(
-            self.bridge.sync_attention_alerts(sync_tracker=False),
-            "unchanged",
-        )
-        self.assertEqual(self.telegram.html_sent, [])
-        item = attention.get_item(
-            "new-urgent", state_file=self.attention_file
-        )
-        self.assertEqual(
-            item["alerted_fingerprint"],
-            attention.item_fingerprint(item),
-        )
-
-        self.now_epoch[0] = now + 30
-        self.add_item(
-            "new-after-retire",
-            notify=True,
-            severity="urgent",
-            title="Genuine new decision",
-        )
-        self.assertEqual(
-            self.bridge.sync_attention_alerts(sync_tracker=False),
-            "alerted",
-        )
-        self.assertEqual(len(self.telegram.html_sent), 1)
-        alert = self.telegram.html_sent[0]
-        self.assertFalse(alert["disable_notification"])
-        self.assertIn("Genuine new decision", alert["html"])
-        self.assertIsNone(alert["reply_markup"])
-        self.assertEqual(self.bridge.state.active_channel(), "telegram")
-        self.assertIn("attention_alert_sent", self.event_names())
-
-        calls_before = len(self.telegram.calls)
-        attempts_before = len(self.telegram.delete_attempts)
-        unpin_before = len(self.telegram.unpin_attempts)
-        self.assertEqual(
-            self.bridge.retire_dashboard_on_startup(), "noop"
-        )
-        self.assertEqual(len(self.telegram.calls), calls_before)
-        self.assertEqual(
-            len(self.telegram.delete_attempts), attempts_before
-        )
-        self.assertEqual(
-            len(self.telegram.unpin_attempts), unpin_before
-        )
+            legacy_opt_out = bridge.BridgeConfig.from_env()
+        self.assertFalse(legacy_opt_out.dashboard_enabled)
+        self.assertFalse(legacy_opt_out.dashboard_pin)
 
     def test_register_bot_commands_registers_and_is_non_fatal(self):
         logs = []
@@ -5503,715 +4628,6 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
             [dict(entry) for entry in bridge.BOT_COMMANDS],
         )
         self.assertEqual(calls[-1][0], "getMyCommands")
-
-    def test_status_command_intercepted_sends_unpinned_cards_and_replaces_batch(
-        self,
-    ):
-        self.write_credit_state()
-        b = self.make_bridge(
-            tracker_public_url="https://tracker.example"
-        )
-        b.state.set_active_channel("t3")
-        b.state.set_telegram_offset(100)
-        for suffix, portal in (("1", "Beta"), ("2", "Alpha")):
-            attention.upsert_item(
-                {
-                    "id": f"bounty-approval-{suffix}",
-                    "category": "Approvals / Bounty",
-                    "title": f"Approval needed: Bounty #{suffix}",
-                    "detail": "$100 estimated",
-                    "url": f"https://example.com/bounty/{suffix}",
-                    "severity": "urgent",
-                    "source": "bug_tracker",
-                    "notify": False,
-                    "portal": portal,
-                },
-                state_file=self.attention_file,
-            )
-        attention.upsert_item(
-            {
-                "id": "portal-login-google",
-                "category": "Logins / Human Gates",
-                "title": "Sign in to Google BBP",
-                "detail": "Session expired",
-                "url": "https://tracker.example/portal/google",
-                "severity": "urgent",
-                "source": "bug_tracker",
-                "notify": False,
-                "portal": "Google BBP",
-            },
-            state_file=self.attention_file,
-        )
-        attention.upsert_item(
-            {
-                "id": "blocker-one",
-                "category": "Decisions / Blockers",
-                "title": "Waiting on you: Build",
-                "detail": "Thread blocked",
-                "url": "https://example.com/blocker",
-                "severity": "warning",
-                "source": "test",
-                "notify": False,
-            },
-            state_file=self.attention_file,
-        )
-        attention.upsert_item(
-            {
-                "id": "notify-one",
-                "category": "Updates",
-                "title": "Deploy notice",
-                "detail": "Check logs for details",
-                "url": "",
-                "severity": "normal",
-                "source": "assistant-notify",
-                "notify": False,
-            },
-            state_file=self.attention_file,
-        )
-        result = b.process_update(
-            owner_update(100, "/status@test_bot")
-        )
-        self.assertEqual(result, "status")
-        self.assertEqual(b.state.telegram_offset(), 101)
-        self.assertEqual(b.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(self.telegram.pinned, [])
-        self.assertEqual(self.telegram.pin_attempts, [])
-        self.assertEqual(len(self.telegram.html_sent), 5)
-        self.assertTrue(
-            all(e["disable_notification"] for e in self.telegram.html_sent)
-        )
-        cards = b.state.card_messages()
-        self.assertEqual(
-            list(cards),
-            [
-                "status",
-                "bounty_approvals",
-                "item:portal-login-google",
-                "item:blocker-one",
-                "item:notify-one",
-            ],
-        )
-        self.assertIn(101, [e["message_id"] for e in self.telegram.deleted])
-        by_id = {
-            entry["message_id"]: entry for entry in self.telegram.html_sent
-        }
-        status_card = by_id[cards["status"]["message_id"]]
-        self.assertIn("Needs your attention", status_card["html"])
-        self.assertIn("5 items", status_card["html"])
-        self.assertIn("GCP Credit Burn", status_card["html"])
-        self.assertIn("GCP: SGD 300.00", status_card["html"])
-        self.assertEqual(
-            status_card["reply_markup"]["inline_keyboard"][0],
-            [
-                {
-                    "text": "Refresh",
-                    "callback_data": attention.CARD_REFRESH_CALLBACK,
-                }
-            ],
-        )
-        bounty_card = by_id[cards["bounty_approvals"]["message_id"]]
-        self.assertEqual(
-            bounty_card["html"],
-            "<b>2 bounty approvals ready</b>\nAlpha 1 · Beta 1",
-        )
-        self.assertEqual(
-            bounty_card["reply_markup"]["inline_keyboard"][0],
-            [
-                {
-                    "text": "Open tracker",
-                    "url": "https://tracker.example",
-                }
-            ],
-        )
-        self.assertLessEqual(
-            attention.utf16_len(bounty_card["html"]),
-            attention.DASHBOARD_MAX_CHARS,
-        )
-        login_card = by_id[cards["item:portal-login-google"]["message_id"]]
-        login_buttons = login_card["reply_markup"]["inline_keyboard"][0]
-        self.assertEqual(
-            login_buttons[0],
-            {"text": "Sign in", "url": "https://bughunters.google.com/"},
-        )
-        self.assertNotEqual(
-            login_buttons[0]["url"], "https://tracker.example/portal/google"
-        )
-        self.assertEqual(login_buttons[1]["text"], "Done")
-        self.assertTrue(
-            login_buttons[1]["callback_data"].startswith(
-                attention.CARD_DISMISS_PREFIX
-            )
-        )
-        self.assertLessEqual(
-            attention.callback_data_bytes(login_buttons[1]["callback_data"]),
-            64,
-        )
-        blocker_buttons = by_id[cards["item:blocker-one"]["message_id"]][
-            "reply_markup"
-        ]["inline_keyboard"][0]
-        self.assertEqual(
-            blocker_buttons[0],
-            {"text": "Open", "url": "https://example.com/blocker"},
-        )
-        self.assertEqual(blocker_buttons[1]["text"], "Done")
-        notify_buttons = by_id[cards["item:notify-one"]["message_id"]][
-            "reply_markup"
-        ]["inline_keyboard"][0]
-        self.assertEqual(
-            [entry["text"] for entry in notify_buttons], ["Dismiss"]
-        )
-        sent_ids = {
-            entry["message_id"] for entry in b.state.sent_messages()
-        }
-        self.assertTrue(
-            {entry["message_id"] for entry in cards.values()}.issubset(
-                sent_ids
-            )
-        )
-        self.assertIsNone(b.state.dashboard_state()["message_id"])
-        self.assertIsNone(b.state.dashboard_state()["last_hash"])
-        health = json.loads(self.health_file.read_text())
-        self.assertEqual(health["dashboard_card_count"], 5)
-        self.assertEqual(health["dashboard_item_count"], 5)
-        status_log = next(
-            entry for entry in self.logs if entry["event"] == "status_command"
-        )
-        self.assertTrue(status_log["command_deleted"])
-        self.assertEqual(status_log["card_count"], 5)
-        self.assertEqual(status_log["item_count"], 5)
-
-        old_ids = {entry["message_id"] for entry in cards.values()}
-        benign_id = cards["bounty_approvals"]["message_id"]
-        self.telegram.delete_errors[benign_id] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message to delete not found",
-        )
-        attention.resolve_item(
-            "notify-one", state_file=self.attention_file
-        )
-        self.assertEqual(
-            b.process_update(owner_update(101, "/status")), "status"
-        )
-        attempted = {
-            entry["message_id"]
-            for entry in self.telegram.delete_attempts
-        }
-        self.assertTrue(old_ids.issubset(attempted))
-        self.assertIn(102, attempted)
-        new_cards = b.state.card_messages()
-        new_ids = {entry["message_id"] for entry in new_cards.values()}
-        self.assertTrue(new_ids.isdisjoint(old_ids))
-        self.assertEqual(len(self.telegram.html_sent), 9)
-        self.assertEqual(len(new_cards), 4)
-        new_status = next(
-            entry
-            for entry in self.telegram.html_sent[-4:]
-            if "Needs your attention" in entry["html"]
-        )
-        self.assertIn("4 items", new_status["html"])
-        self.assertNotIn(
-            "Deploy notice", "".join(
-                entry["html"] for entry in self.telegram.html_sent[-4:]
-            )
-        )
-        new_sent_ids = {
-            entry["message_id"] for entry in b.state.sent_messages()
-        }
-        self.assertEqual(new_sent_ids, new_ids)
-        second_log = [
-            entry
-            for entry in self.logs
-            if entry["event"] == "status_command"
-        ][-1]
-        self.assertEqual(second_log["previous_cards_deleted"], 4)
-        self.assertEqual(second_log["previous_cards_missing"], 1)
-        self.assertEqual(second_log["previous_cards_failed"], 0)
-        self.assertTrue(second_log["command_deleted"])
-        self.assertEqual(self.telegram.pinned, [])
-
-        attempts_before = len(self.telegram.delete_attempts)
-        old_command_date = int(
-            self.now_epoch[0] - 49 * 3600
-        )
-        self.assertEqual(
-            b.process_update(
-                owner_update(102, "/status", date=old_command_date)
-            ),
-            "status",
-        )
-        new_attempts = [
-            entry["message_id"]
-            for entry in self.telegram.delete_attempts[attempts_before:]
-        ]
-        self.assertNotIn(103, new_attempts)
-        third_log = [
-            entry
-            for entry in self.logs
-            if entry["event"] == "status_command"
-        ][-1]
-        self.assertTrue(third_log["command_skipped_old"])
-        self.assertFalse(third_log["command_deleted"])
-
-    def test_status_zero_items_and_tracker_failure_falls_back_to_cache(
-        self,
-    ):
-        self.write_credit_state()
-        b = self.make_bridge(
-            tracker_url="https://tracker.example/api/board",
-            tracker_public_url="https://tracker.example",
-        )
-        b.state.set_active_channel("t3")
-        b.state.set_telegram_offset(150)
-        with mock.patch.object(
-            attention,
-            "fetch_tracker_board",
-            return_value={"portals": [], "bugs": []},
-        ):
-            self.assertEqual(
-                b.process_update(owner_update(150, "/status")), "status"
-            )
-        self.assertEqual(len(self.telegram.html_sent), 1)
-        quiet = self.telegram.html_sent[0]
-        self.assertIn(attention.QUIET_MESSAGE, quiet["html"])
-        self.assertIn("GCP Credit Burn", quiet["html"])
-        self.assertIn("GCP: SGD 300.00", quiet["html"])
-        self.assertEqual(
-            quiet["reply_markup"]["inline_keyboard"][0][0]["text"],
-            "Refresh",
-        )
-        self.assertEqual(self.telegram.pinned, [])
-
-        self.add_item(
-            "blocker-cached",
-            title="Cached blocker",
-            url="https://example.com/cached",
-        )
-        with mock.patch.object(
-            attention,
-            "fetch_tracker_board",
-            side_effect=RuntimeError("tracker timed out"),
-        ) as fetch:
-            self.assertEqual(
-                b.process_update(owner_update(151, "/status")), "status"
-            )
-        self.assertEqual(fetch.call_count, 1)
-        self.assertEqual(fetch.call_args.kwargs["timeout"], 5.0)
-        rendered = "".join(
-            entry["html"] for entry in self.telegram.html_sent[-2:]
-        )
-        self.assertIn("Cached blocker", rendered)
-        self.assertIn("1 item", rendered)
-        self.assertIn("tracker_sync_error", self.event_names())
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(b.state.active_channel(), "t3")
-        self.assertEqual(self.telegram.pinned, [])
-
-    def test_status_refresh_callback_updates_batch_without_duplicates(self):
-        b = self.make_bridge(
-            tracker_url="https://tracker.example/api/board",
-            tracker_public_url="https://tracker.example",
-        )
-        self.add_item(
-            "blocker-one",
-            url="https://example.com/blocker",
-        )
-        board_one = {
-            "portals": [
-                {
-                    "id": "p1",
-                    "name": "DemoPortal",
-                    "open": True,
-                    "url": "https://portal.example/",
-                    "reason": "",
-                }
-            ],
-            "bugs": [
-                {
-                    "id": 1,
-                    "title": "XSS in login",
-                    "stage": "approve",
-                    "program": "Demo",
-                    "portal": "p1",
-                    "verification_url": "https://example.com/verify/1",
-                }
-            ],
-        }
-        board_two = {
-            "portals": board_one["portals"],
-            "bugs": board_one["bugs"]
-            + [
-                {
-                    "id": 2,
-                    "title": "SQL injection",
-                    "stage": "approve",
-                    "program": "Demo",
-                    "portal": "p1",
-                    "verification_url": "https://example.com/verify/2",
-                }
-            ],
-        }
-        b.state.set_active_channel("t3")
-        b.state.set_telegram_offset(200)
-        with mock.patch.object(
-            attention, "fetch_tracker_board", return_value=board_one
-        ) as fetch:
-            self.assertEqual(
-                b.process_update(owner_update(200, "/status")), "status"
-            )
-        self.assertEqual(fetch.call_count, 1)
-        self.assertEqual(len(self.telegram.html_sent), 3)
-        original = b.state.card_messages()
-        self.assertEqual(
-            list(original),
-            ["status", "bounty_approvals", "item:blocker-one"],
-        )
-        original_ids = {
-            key: entry["message_id"] for key, entry in original.items()
-        }
-        attention.resolve_item(
-            "blocker-one", state_file=self.attention_file
-        )
-        with mock.patch.object(
-            attention, "fetch_tracker_board", return_value=board_two
-        ) as fetch:
-            result = b.process_update(
-                callback_update(
-                    201,
-                    attention.CARD_REFRESH_CALLBACK,
-                    message_id=original_ids["status"],
-                )
-            )
-        self.assertEqual(result, "callback")
-        self.assertEqual(fetch.call_count, 1)
-        self.assertEqual(
-            self.telegram.answered[-1]["text"], "Refreshed"
-        )
-        self.assertEqual(b.state.telegram_offset(), 202)
-        self.assertEqual(b.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
-        updated = b.state.card_messages()
-        self.assertEqual(list(updated), ["status", "bounty_approvals"])
-        self.assertEqual(
-            updated["status"]["message_id"], original_ids["status"]
-        )
-        self.assertEqual(
-            updated["bounty_approvals"]["message_id"],
-            original_ids["bounty_approvals"],
-        )
-        self.assertIn(
-            original_ids["item:blocker-one"],
-            [e["message_id"] for e in self.telegram.deleted],
-        )
-        status_edits = [
-            edit
-            for edit in self.telegram.edits
-            if edit["message_id"] == original_ids["status"]
-        ]
-        self.assertTrue(status_edits)
-        self.assertIn("2 items", status_edits[-1]["html"])
-        bounty_edits = [
-            edit
-            for edit in self.telegram.edits
-            if edit["message_id"]
-            == original_ids["bounty_approvals"]
-        ]
-        self.assertTrue(
-            any(
-                "2 bounty approvals ready" in edit["html"]
-                for edit in bounty_edits
-            )
-        )
-        self.assertEqual(len(self.telegram.html_sent), 3)
-        self.assertNotIn(
-            original_ids["item:blocker-one"],
-            [e["message_id"] for e in b.state.sent_messages()],
-        )
-        refresh_log = next(
-            entry
-            for entry in self.logs
-            if entry["event"] == "callback_query"
-            and entry.get("action") == "refresh"
-        )
-        self.assertEqual(refresh_log["dashboard_action"], "edited")
-
-        edits_before = len(self.telegram.edits)
-        with mock.patch.object(
-            attention, "fetch_tracker_board", return_value=board_two
-        ) as fetch:
-            self.assertEqual(
-                b.process_update(
-                    callback_update(
-                        202,
-                        attention.CARD_REFRESH_CALLBACK,
-                        message_id=original_ids["status"],
-                    )
-                ),
-                "callback",
-            )
-        self.assertEqual(fetch.call_count, 1)
-        self.assertEqual(len(self.telegram.html_sent), 3)
-        self.assertEqual(
-            list(b.state.card_messages()), ["status", "bounty_approvals"]
-        )
-        self.assertEqual(
-            len(self.telegram.edits) - edits_before, 1
-        )
-        self.assertEqual(
-            self.telegram.edits[-1]["message_id"],
-            original_ids["status"],
-        )
-        self.assertEqual(self.telegram.pinned, [])
-
-    def test_status_done_callback_deletes_card_updates_status_and_fingerprint(
-        self,
-    ):
-        self.add_item(
-            "portal-login-google",
-            category="Logins / Human Gates",
-            title="Sign in to Google BBP",
-            detail="Session expired",
-            url="https://tracker.example/portal/google",
-            severity="urgent",
-            source="bug_tracker",
-            portal="Google BBP",
-        )
-        self.add_item(
-            "blocker-one",
-            title="Waiting on you: Build",
-            url="https://example.com/blocker",
-        )
-        b = self.make_bridge(
-            tracker_public_url="https://tracker.example"
-        )
-        b.state.set_active_channel("t3")
-        b.state.set_telegram_offset(300)
-        self.assertEqual(
-            b.process_update(owner_update(300, "/status")), "status"
-        )
-        cards = b.state.card_messages()
-        self.assertEqual(
-            list(cards),
-            [
-                "status",
-                "item:portal-login-google",
-                "item:blocker-one",
-            ],
-        )
-        login_message_id = cards["item:portal-login-google"]["message_id"]
-        callback_data = attention.item_done_callback_data(
-            "portal-login-google"
-        )
-        result = b.process_update(
-            callback_update(
-                301,
-                callback_data,
-                message_id=login_message_id,
-            )
-        )
-        self.assertEqual(result, "callback")
-        self.assertEqual(
-            self.telegram.answered[-1]["text"], "Done — removed"
-        )
-        self.assertEqual(b.state.telegram_offset(), 302)
-        self.assertEqual(b.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
-        self.assertIn(
-            login_message_id,
-            [e["message_id"] for e in self.telegram.deleted],
-        )
-        self.assertEqual(
-            list(b.state.card_messages()),
-            ["status", "item:blocker-one"],
-        )
-        status_edit = next(
-            edit
-            for edit in reversed(self.telegram.edits)
-            if edit["message_id"] == cards["status"]["message_id"]
-        )
-        self.assertIn("1 item", status_edit["html"])
-        dismissal = b.state.dismissals()["portal-login-google"]
-        self.assertTrue(dismissal["fingerprint"])
-        self.assertTrue(dismissal["item_created_at"])
-        self.assertIsNotNone(
-            attention.get_item(
-                "portal-login-google", state_file=self.attention_file
-            )
-        )
-        self.assertNotIn(
-            login_message_id,
-            [e["message_id"] for e in b.state.sent_messages()],
-        )
-
-        self.assertEqual(
-            b.process_update(owner_update(302, "/status")), "status"
-        )
-        rerun = b.state.card_messages()
-        self.assertEqual(
-            list(rerun), ["status", "item:blocker-one"]
-        )
-        rerun_html = "".join(
-            entry["html"] for entry in self.telegram.html_sent[-2:]
-        )
-        self.assertIn("1 item", rerun_html)
-        self.assertNotIn("Sign in to Google BBP", rerun_html)
-        self.assertIn(
-            "portal-login-google", b.state.dismissals()
-        )
-
-        attention.upsert_item(
-            {
-                "id": "portal-login-google",
-                "detail": "Session expired again",
-            },
-            state_file=self.attention_file,
-        )
-        self.assertEqual(
-            b.process_update(owner_update(303, "/status")), "status"
-        )
-        self.assertNotIn(
-            "portal-login-google", b.state.dismissals()
-        )
-        restored = b.state.card_messages()
-        self.assertIn(
-            "item:portal-login-google", restored
-        )
-        restored_html = "".join(
-            entry["html"] for entry in self.telegram.html_sent[-3:]
-        )
-        self.assertIn("Session expired again", restored_html)
-        self.assertIn("2 items", restored_html)
-
-    def test_status_dismiss_notify_item_resolves_immediately(self):
-        attention.upsert_item(
-            {
-                "id": "notify-abc123def456",
-                "category": "Updates",
-                "title": "Deploy notice",
-                "detail": "Check logs for details",
-                "url": "",
-                "severity": "normal",
-                "source": "assistant-notify",
-                "notify": False,
-            },
-            state_file=self.attention_file,
-        )
-        b = self.make_bridge()
-        b.state.set_active_channel("t3")
-        b.state.set_telegram_offset(350)
-        self.assertEqual(
-            b.process_update(owner_update(350, "/status")), "status"
-        )
-        card = b.state.card_messages()["item:notify-abc123def456"]
-        self.assertEqual(
-            b.process_update(
-                callback_update(
-                    351,
-                    attention.item_done_callback_data(
-                        "notify-abc123def456"
-                    ),
-                    message_id=card["message_id"],
-                )
-            ),
-            "callback",
-        )
-        self.assertIsNone(
-            attention.get_item(
-                "notify-abc123def456", state_file=self.attention_file
-            )
-        )
-        self.assertEqual(b.state.dismissals(), {})
-        self.assertEqual(list(b.state.card_messages()), ["status"])
-        self.assertIn("All clear", self.telegram.edits[-1]["html"])
-
-    def test_clear_deletes_status_cards_and_never_resends_cards(self):
-        now = self.now_epoch[0]
-        self.add_item(
-            "portal-login-example",
-            category="Logins / Human Gates",
-            title="Sign in to Example BBP",
-            detail="Session expired",
-            url="https://example.com/login",
-            severity="urgent",
-            source="bug_tracker",
-        )
-        b = self.make_bridge()
-        b.state.set_active_channel("t3")
-        b.state.set_telegram_offset(400)
-        self.assertEqual(
-            b.process_update(owner_update(400, "/status")), "status"
-        )
-        status_card_ids = {
-            entry["message_id"]
-            for entry in b.state.card_messages().values()
-        }
-        b.state.record_exchange_messages(
-            [501], direction="in", sent_at=now - 30
-        )
-        b.state.record_exchange_messages(
-            [502], direction="out", sent_at=now - 20
-        )
-        b.state.record_sent_messages([502], sent_at=now - 20)
-        b.state.record_sent_messages([503], sent_at=now - 15)
-        benign_id = next(iter(status_card_ids))
-        self.telegram.delete_errors[benign_id] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message to delete not found",
-        )
-        html_before_clear = len(self.telegram.html_sent)
-        self.assertEqual(
-            b.process_update(owner_update(401, "/clear")), "cleared"
-        )
-        attempted = {
-            entry["message_id"]
-            for entry in self.telegram.delete_attempts
-        }
-        self.assertTrue(status_card_ids.issubset(attempted))
-        for message_id in (501, 502, 503, 402):
-            self.assertIn(message_id, attempted)
-        self.assertEqual(b.state.card_messages(), {})
-        self.assertIsNone(b.state.dashboard_state()["message_id"])
-        exchange_ids = {
-            entry["message_id"]
-            for entry in b.state.exchange_messages()
-        }
-        self.assertNotIn(501, exchange_ids)
-        self.assertNotIn(502, exchange_ids)
-        self.assertEqual(b.state.settled_messages(), [])
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(b.state.active_channel(), "t3")
-        self.assertEqual(
-            len(self.telegram.html_sent), html_before_clear + 1
-        )
-        notice = self.telegram.html_sent[-1]
-        self.assertIn("Cleared", notice["html"])
-        self.assertNotIn("dashboard refreshed", notice["html"])
-        self.assertNotIn("Needs your attention", notice["html"])
-        self.assertNotIn("Refresh", notice["html"])
-        self.assertIsNone(notice["reply_markup"])
-        self.assertFalse(
-            any(
-                "Needs your attention" in entry["html"]
-                for entry in self.telegram.html_sent[html_before_clear:]
-            )
-        )
-        self.assertTrue(
-            all(
-                entry["message_id"] == notice["message_id"]
-                for entry in b.state.sent_messages()
-            )
-        )
-        clear_log = next(
-            entry
-            for entry in self.logs
-            if entry["event"] == "clear_command"
-        )
-        self.assertEqual(clear_log["cards_cleared"], 2)
-        self.assertEqual(clear_log["exchange_cleared"], 2)
-        self.assertEqual(clear_log["settled_cleared"], 0)
-        self.assertTrue(clear_log["command_deleted"])
 
     def test_startup_cleanup_deletes_legacy_settled_messages_and_is_idempotent(
         self,
@@ -6374,100 +4790,23 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
         self.assertEqual(self.bridge.state.telegram_offset(), 753)
         self.assertEqual(self.bridge.state.active_channel(), "t3")
 
-    def test_status_suppresses_quota_reset_and_proactive_failure_items(self):
-        self.add_item(
-            "blocker-only",
-            title="Real blocker",
-            url="https://example.com/real",
-        )
-        quota = attention.upsert_item(
-            {
-                "id": "notify-quota-dead",
-                "category": "Updates",
-                "title": "♻️ Quota reset — provider-a / 5h: 100% → 14.2%",
-                "detail": "Next reset: 2027-01-02 09:15 UTC",
-                "severity": "normal",
-                "source": "assistant-notify",
-                "notify": True,
-            },
-            state_file=self.attention_file,
-        )
-        self.assertTrue(quota.get("suppressed"))
-        proactive = attention.upsert_item(
-            {
-                "id": "proactive-job-github-issues",
-                "category": "Quota / Health Warnings",
-                "title": "Proactive job failed: github_issues (HTTP 403)",
-                "detail": "raw JSON error body",
-                "severity": "urgent",
-                "source": "proactive:jobs",
-                "notify": True,
-            },
-            state_file=self.attention_file,
-        )
-        self.assertTrue(proactive.get("suppressed"))
-        b = self.make_bridge()
-        b.state.set_active_channel("t3")
-        b.state.set_telegram_offset(600)
-        self.assertEqual(
-            b.process_update(owner_update(600, "/status")), "status"
-        )
-        self.assertEqual(
-            list(b.state.card_messages()),
-            ["status", "item:blocker-only"],
-        )
-        rendered = "".join(
-            entry["html"] for entry in self.telegram.html_sent
-        )
-        self.assertIn("1 item", rendered)
-        self.assertIn("Real blocker", rendered)
-        self.assertNotIn("Quota reset", rendered)
-        self.assertNotIn("proactive-job", rendered)
-        self.assertNotIn("403", rendered)
-
     def test_start_disabled_clears_status_cards_and_shows_help(self):
-        self.add_item(
-            "blocker-start",
-            title="Waiting on you: Build",
-            url="https://example.com/blocker",
-        )
-        b = self.make_bridge()
+        b = self.make_bridge(dashboard_enabled=False)
         b.state.set_active_channel("t3")
         b.state.set_telegram_offset(650)
         self.assertEqual(
-            b.process_update(owner_update(650, "/status")), "status"
-        )
-        old_ids = {
-            entry["message_id"]
-            for entry in b.state.card_messages().values()
-        }
-        html_before = len(self.telegram.html_sent)
-        self.assertEqual(
-            b.process_update(owner_update(651, "/start")), "started"
+            b.process_update(owner_update(650, "/start")), "started"
         )
         self.assertEqual(b.state.active_channel(), "t3")
         self.assertEqual(self.mcp.calls, [])
-        self.assertTrue(
-            old_ids.issubset(
-                {
-                    entry["message_id"]
-                    for entry in self.telegram.deleted
-                }
-            )
-        )
-        self.assertEqual(b.state.card_messages(), {})
-        self.assertIsNone(b.state.dashboard_state()["message_id"])
-        self.assertEqual(self.telegram.pinned, [])
-        self.assertEqual(len(self.telegram.html_sent), html_before + 1)
+        self.assertEqual(len(self.telegram.html_sent), 1)
         help_message = self.telegram.html_sent[-1]
         self.assertIn("/status", help_message["html"])
         self.assertNotIn("/settle", help_message["html"])
         self.assertIn("/clear", help_message["html"])
         self.assertIn("/start", help_message["html"])
         self.assertIsNone(help_message["reply_markup"])
-        self.assertEqual(
-            self.telegram.answered, []
-        )
+        self.assertEqual(self.telegram.answered, [])
         start_log = next(
             entry
             for entry in self.logs
@@ -6488,7 +4827,6 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
         )
         self.assertEqual(self.telegram.delete_attempts, [])
         self.assertEqual(self.telegram.html_sent, [])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -416,7 +416,12 @@ class AttentionStoreTests(unittest.TestCase):
         self.assertIn("GCP Credit Burn", status["html"])
         self.assertNotIn("Quota reset —", status["html"])
         body = attention.render_dashboard_body(raw_items)
-        self.assertIn("7 items", body)
+        self.assertIn("2 items", body)
+        self.assertIn("2FA login (2)", body)
+        self.assertIn("GCP credits sign-in needed: Second account", body)
+        self.assertNotIn("GCP credits low", body)
+        self.assertNotIn("bounty", body.lower())
+        self.assertNotIn("Decision needed", body)
         self.assertNotIn("Quota reset —", body)
 
         suppressed = attention.upsert_item(
@@ -512,76 +517,58 @@ class AttentionStoreTests(unittest.TestCase):
     def test_dashboard_rendering_escapes_groups_and_truncates(self):
         items = [
             {
-                "id": "updates",
-                "category": "Updates",
-                "title": "Aurora window",
-                "detail": "Kp 5",
-                "severity": "normal",
-            },
-            {
-                "id": "approve",
-                "category": "Approvals / Bounty",
-                "title": "Approval needed: <script>alert(1)</script> & co",
+                "id": "unplanned",
+                "kind": "unplanned_reset",
+                "category": "Quota / Health Warnings",
+                "title": "Unexpected full reset: <script>alert(1)</script> & co",
                 "detail": "<b>pay</b> $1500",
-                "url": "https://example.com/review?a=1&b=2",
                 "severity": "urgent",
             },
             {
-                "id": "login",
+                "id": "portal-login-example",
                 "category": "Logins / Human Gates",
                 "title": 'Sign "in"',
                 "detail": "Portal session expired",
-                "url": "javascript:alert(1)",
+                "url": "https://example.com/review?a=1&b=2",
                 "severity": "critical",
             },
             {
-                "id": "blocker",
-                "category": "Decisions / Blockers",
-                "title": "Waiting on you: Build",
-                "detail": "Blocked",
-                "severity": "urgent",
-            },
-            {
-                "id": "quota",
+                "id": "quota-open",
+                "kind": "quota_bucket_open",
                 "category": "Quota / Health Warnings",
-                "title": "GCP credits low",
-                "detail": "$40 left",
-                "severity": "urgent",
-            },
-            {
-                "id": "calendar",
-                "category": "Reminders / Calendar",
-                "title": "Dentist",
-                "detail": "in 10 min",
+                "title": "Meta weekly cap reset",
+                "url": "javascript:alert(1)",
                 "severity": "urgent",
             },
         ]
         now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
         rendered = attention.render_dashboard_html(items, now=now)
-        self.assertIn("Needs your attention", rendered)
-        self.assertIn("6 items", rendered)
+        self.assertIn("<b>Needs your attention</b> · 3 items", rendered)
         self.assertIn("Updated 2027-01-02 03:04 UTC", rendered)
         self.assertNotIn("<script>", rendered)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
         self.assertIn("&lt;b&gt;pay&lt;/b&gt;", rendered)
         self.assertIn("https://example.com/review?a=1&amp;b=2", rendered)
         self.assertNotIn("javascript:", rendered)
-        order = [
-            rendered.index(category)
-            for category in attention.CATEGORY_ORDER
-            if category in rendered
+        labels = [
+            "Unplanned usage resets (1)",
+            "2FA login (1)",
+            "Quota bucket open (1)",
         ]
+        order = [rendered.index(label) for label in labels]
         self.assertEqual(order, sorted(order))
         self.assertLessEqual(attention.utf16_len(rendered), 4000)
         plain = attention.render_dashboard_text(items, now=now)
-        self.assertIn("Approval needed", plain)
+        self.assertIn("Unexpected full reset", plain)
         self.assertNotIn("<b>Needs your attention</b>", plain)
         self.assertTrue(plain.startswith("Needs your attention"))
 
         quiet = attention.render_dashboard_html([], now=now)
         self.assertIn(attention.QUIET_MESSAGE, quiet)
         self.assertIn("Updated 2027-01-02 03:04 UTC", quiet)
-        self.assertEqual(attention.render_dashboard_body([]), attention.QUIET_MESSAGE)
+        self.assertEqual(
+            attention.render_dashboard_body([]), attention.QUIET_MESSAGE
+        )
 
         first_hash = attention.dashboard_content_hash(items)
         second_hash = attention.dashboard_content_hash(list(reversed(items)))
@@ -590,8 +577,9 @@ class AttentionStoreTests(unittest.TestCase):
         many = [
             {
                 "id": f"item-{index}",
-                "category": "Updates",
-                "title": "😀" * 100 + f" title {index}",
+                "title": "Unexpected usage reset "
+                + "😀" * 100
+                + f" title {index}",
                 "detail": "& < > " * 100,
                 "url": "https://example.com/" + "a" * 300,
                 "severity": "urgent",
@@ -630,16 +618,19 @@ class AttentionStoreTests(unittest.TestCase):
         ]
         items = [
             {
-                "id": "updates",
-                "category": "Updates",
-                "title": "Aurora window",
-                "detail": "Kp 5",
-                "severity": "normal",
+                "id": "quota-open",
+                "kind": "quota_bucket_open",
+                "category": "Quota / Health Warnings",
+                "title": "Meta weekly cap reset",
+                "detail": "Submission open",
+                "severity": "urgent",
             }
         ]
         rendered = attention.render_dashboard_html(
             items, now=now, credit_lines=credit_lines
         )
+        self.assertIn("Needs your attention", rendered)
+        self.assertIn("Quota bucket open (1)", rendered)
         self.assertIn("GCP Credit Burn", rendered)
         self.assertIn("Primary: SGD 170.21", rendered)
         self.assertIn("Secondary: EUR 80.00", rendered)
@@ -679,8 +670,9 @@ class AttentionStoreTests(unittest.TestCase):
         many = [
             {
                 "id": f"item-{index}",
-                "category": "Updates",
-                "title": "😀" * 100 + f" title {index}",
+                "title": "Unexpected reset "
+                + "😀" * 100
+                + f" title {index}",
                 "detail": "& < > " * 100,
                 "url": "https://example.com/" + "a" * 300,
                 "severity": "urgent",
@@ -1018,7 +1010,7 @@ class AttentionStoreTests(unittest.TestCase):
             "Open tracker",
         )
 
-    def test_render_dashboard_collapses_bounty_approvals(self):
+    def test_render_dashboard_excludes_bounty_and_non_allowlisted_items(self):
         now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
         non_bounty = {
             "id": "approve-manual",
@@ -1028,9 +1020,8 @@ class AttentionStoreTests(unittest.TestCase):
             "severity": "urgent",
         }
         empty = attention.render_dashboard_html([non_bounty], now=now)
-        self.assertNotIn("bounty approval", empty)
-        self.assertNotIn("Open tracker", empty)
-        self.assertIn("Manual approval", empty)
+        self.assertIn("All clear", empty)
+        self.assertNotIn("Manual approval", empty)
 
         one = {
             "id": "bounty-approval-1",
@@ -1044,91 +1035,77 @@ class AttentionStoreTests(unittest.TestCase):
         single = attention.render_dashboard_html(
             [one, non_bounty], now=now
         )
-        self.assertIn("1 bounty approval</b>", single)
-        self.assertNotIn("1 bounty approvals", single)
-        self.assertIn("Bugcrowd 1", single)
-        self.assertIn("Open tracker", single)
-        self.assertNotIn("Approval needed: Bounty #1", single)
-        self.assertIn("Manual approval", single)
-        self.assertIn("Approvals / Bounty (2)", single)
+        self.assertIn("All clear", single)
+        self.assertNotIn("bounty approval", single.lower())
+        self.assertNotIn("Approval needed", single)
 
         many = [
             {
-                "id": "bounty-approval-10",
+                "id": f"bounty-approval-{index}",
                 "category": "Approvals / Bounty",
-                "title": "Approval needed: Bounty #10",
+                "title": f"Approval needed: Bounty #{index}",
                 "detail": "$100 estimated",
                 "severity": "urgent",
-                "portal": "Yandex BBP",
-            },
-            {
-                "id": "bounty-approval-11",
-                "category": "Approvals / Bounty",
-                "title": "Approval needed: Bounty #11",
-                "detail": "$200 estimated",
-                "severity": "urgent",
-                "metadata": {"portal": "Bugcrowd"},
-            },
-            {
-                "id": "bounty-approval-12",
-                "category": "Approvals / Bounty",
-                "title": "Approval needed: Bounty #12",
-                "detail": "Immunefi · $300 estimated",
-                "severity": "urgent",
-            },
-            {
-                "id": "bounty-approval-13",
-                "category": "Approvals / Bounty",
-                "title": "Approval needed: Bounty #13 (Bugcrowd)",
-                "detail": "$400 estimated",
-                "severity": "urgent",
-            },
-            {
-                "id": "bounty-approval-14",
-                "category": "Approvals / Bounty",
-                "title": "Approval needed: Bounty #14",
-                "detail": "$500 estimated",
-                "severity": "urgent",
-            },
+                "portal": "Bugcrowd",
+                "notify": True,
+            }
+            for index in range(10, 15)
         ]
-        with mock.patch.dict(
-            os.environ,
-            {"ATTENTION_TRACKER_PUBLIC_URL": "https://tracker.example/t"},
-            clear=False,
-        ):
-            rendered = attention.render_dashboard_html(many, now=now)
-        self.assertIn("5 bounty approvals", rendered)
-        self.assertIn("Bugcrowd 2", rendered)
-        self.assertIn("Immunefi 1", rendered)
-        self.assertIn("Other 1", rendered)
-        self.assertIn("Yandex BBP 1", rendered)
-        self.assertIn(
-            'href="https://tracker.example/t"', rendered
-        )
+        rendered = attention.render_dashboard_html(many, now=now)
+        self.assertIn("All clear", rendered)
+        self.assertNotIn("bounty", rendered.lower())
         for item in many:
             self.assertNotIn(item["title"], rendered)
-        order = [
-            rendered.index(portal)
-            for portal in ("Bugcrowd 2", "Immunefi 1", "Other 1", "Yandex BBP 1")
-        ]
-        self.assertEqual(order, sorted(order))
-        self.assertEqual(
-            attention.dashboard_content_hash(many, tracker_public_url="https://configured.example"),
-            attention.dashboard_content_hash(many, tracker_public_url="https://configured.example/"),
-        )
-        self.assertNotEqual(
-            attention.dashboard_content_hash(many, tracker_public_url="https://a.example"),
-            attention.dashboard_content_hash(many, tracker_public_url="https://b.example"),
-        )
-        explained = attention.render_dashboard_html(
-            many,
+
+        allowed_login = {
+            "id": "portal-login-example",
+            "category": "Logins / Human Gates",
+            "title": "Sign in to Example BBP",
+            "detail": "The saved login has expired",
+            "url": "https://example.com/login",
+            "severity": "urgent",
+            "source": "bug_tracker",
+        }
+        allowed_reset = {
+            "id": "unplanned-1",
+            "kind": "unplanned_reset",
+            "category": "Quota / Health Warnings",
+            "title": "Unexpected full reset",
+            "detail": "Needs inspection",
+            "severity": "urgent",
+        }
+        allowed_open = {
+            "id": "quota-open-1",
+            "kind": "quota_bucket_open",
+            "category": "Quota / Health Warnings",
+            "title": "Meta weekly cap reset",
+            "detail": "Opened for submission",
+            "url": "https://bugbounty.meta.com/",
+            "severity": "urgent",
+        }
+        mixed = attention.render_dashboard_html(
+            [one, non_bounty, allowed_login, allowed_reset, allowed_open],
             now=now,
-            tracker_public_url="https://configured.example",
             notice="Cleared 2 messages; skipped 1 older than 48h (Telegram 48-hour delete limit).",
         )
-        self.assertIn('href="https://configured.example"', explained)
-        self.assertIn("48h", explained)
-        self.assertLessEqual(attention.utf16_len(explained), 4000)
+        self.assertIn("3 items", mixed)
+        self.assertIn("2FA login (1)", mixed)
+        self.assertIn("Unplanned usage resets (1)", mixed)
+        self.assertIn("Quota bucket open (1)", mixed)
+        self.assertNotIn("approval needed", mixed.lower())
+        self.assertNotIn("bugcrowd", mixed.lower())
+        self.assertNotIn("$500", mixed)
+        self.assertNotIn("Manual approval", mixed)
+        self.assertIn("48h", mixed)
+        self.assertLessEqual(attention.utf16_len(mixed), 4000)
+        self.assertEqual(
+            attention.dashboard_content_hash(
+                [allowed_login, allowed_reset, allowed_open]
+            ),
+            attention.dashboard_content_hash(
+                [allowed_open, allowed_login, allowed_reset]
+            ),
+        )
 
     def test_render_dashboard_cards_status_bounty_and_item_buttons(self):
         now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
@@ -1826,6 +1803,480 @@ class AttentionStoreTests(unittest.TestCase):
             payload["reason"], "internal_proactive_failure"
         )
         self.assertFalse((self.root / "attention.json").exists())
+
+
+class TelegramAttentionClassifierTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_classifier_allowlist_matches_all_three_categories(self):
+        cases = [
+            (
+                {
+                    "id": "a1",
+                    "kind": "unplanned_reset",
+                    "title": "Quota anomaly observed",
+                },
+                "unplanned_reset",
+            ),
+            (
+                {
+                    "id": "a2",
+                    "type": "usage_reset_anomaly",
+                    "title": "Provider window changed",
+                },
+                "unplanned_reset",
+            ),
+            (
+                {
+                    "id": "a3",
+                    "category": "Unplanned usage reset",
+                    "title": "Unexpected full reset",
+                },
+                "unplanned_reset",
+            ),
+            (
+                {"id": "a4", "title": "Unplanned reset on provider-a"},
+                "unplanned_reset",
+            ),
+            (
+                {"id": "a5", "title": "Unexpected reset detected"},
+                "unplanned_reset",
+            ),
+            (
+                {
+                    "id": "a6",
+                    "title": "Provider-b",
+                    "detail": "Unexpected full reset at 09:00 UTC",
+                },
+                "unplanned_reset",
+            ),
+            (
+                {"id": "a7", "title": "Unplanned usage reset needs review"},
+                "unplanned_reset",
+            ),
+            (
+                {"id": "a8", "title": "Usage reset anomaly"},
+                "unplanned_reset",
+            ),
+            (
+                {
+                    "id": "gcp-credits-login-secondary",
+                    "category": "Logins / Human Gates",
+                    "title": "GCP credits sign-in needed: Second account",
+                    "detail": "Google session is not signed in",
+                    "source": "gcp_credits:login",
+                },
+                "login_2fa",
+            ),
+            (
+                {
+                    "id": "portal-login-google",
+                    "category": "Logins / Human Gates",
+                    "title": "Sign in to Google BBP",
+                    "detail": "The saved login has expired.",
+                    "source": "bug_tracker",
+                },
+                "login_2fa",
+            ),
+            (
+                {"id": "b2", "title": "2FA code required"},
+                "login_2fa",
+            ),
+            (
+                {"id": "b3", "title": "Two-factor authentication pending"},
+                "login_2fa",
+            ),
+            (
+                {"id": "b4", "title": "MFA verification needed"},
+                "login_2fa",
+            ),
+            (
+                {"id": "b5", "title": "Portal login required"},
+                "login_2fa",
+            ),
+            (
+                {"id": "b6", "title": "Sign in to portal again"},
+                "login_2fa",
+            ),
+            (
+                {"id": "b7", "title": "Re-auth needed for billing"},
+                "login_2fa",
+            ),
+            (
+                {"id": "b8", "title": "Session expired"},
+                "login_2fa",
+            ),
+            (
+                {"id": "b9", "title": "Solve CAPTCHA to continue"},
+                "login_2fa",
+            ),
+            (
+                {"id": "b10", "title": "Cloudflare Turnstile gate"},
+                "login_2fa",
+            ),
+            (
+                {"id": "b11", "title": "Verify you are human"},
+                "login_2fa",
+            ),
+            (
+                {
+                    "id": "portal-verify-example",
+                    "category": "Logins / Human Gates",
+                    "title": "Verify ID for Example",
+                    "detail": "Human gate required",
+                },
+                "login_2fa",
+            ),
+            (
+                {
+                    "id": "c1",
+                    "kind": "quota_bucket_open",
+                    "title": "Submission window changed",
+                },
+                "quota_bucket_open",
+            ),
+            (
+                {
+                    "id": "c2",
+                    "type": "bucket_open",
+                    "title": "Weekly capacity restored",
+                },
+                "quota_bucket_open",
+            ),
+            (
+                {
+                    "id": "c3",
+                    "category": "submission_slot_open",
+                    "title": "Daily capacity restored",
+                },
+                "quota_bucket_open",
+            ),
+            (
+                {"id": "c4", "kind": "cap_reset", "title": "Meta BBP"},
+                "quota_bucket_open",
+            ),
+            (
+                {"id": "c5", "title": "Quota bucket opened up for submission"},
+                "quota_bucket_open",
+            ),
+            (
+                {"id": "c6", "title": "Bucket opened for submission"},
+                "quota_bucket_open",
+            ),
+            (
+                {"id": "c7", "title": "Submission slot opened"},
+                "quota_bucket_open",
+            ),
+            (
+                {"id": "c8", "title": "Meta weekly cap reset"},
+                "quota_bucket_open",
+            ),
+            (
+                {"id": "c9", "title": "HackerOne Trial Pool slot opened"},
+                "quota_bucket_open",
+            ),
+            (
+                {"id": "c10", "title": "Bugcrowd daily slot reopened"},
+                "quota_bucket_open",
+            ),
+            (
+                {"id": "c11", "title": "Daily slot open for submissions"},
+                "quota_bucket_open",
+            ),
+        ]
+        for item, expected in cases:
+            with self.subTest(item=item.get("id")):
+                self.assertEqual(
+                    attention.classify_telegram_attention_category(item),
+                    expected,
+                )
+
+    def test_classifier_rejects_routine_quota_reset_timers(self):
+        fake_email = "owner" + chr(64) + "example.invalid"
+        routine_items = [
+            {
+                "id": "r1",
+                "category": "Updates",
+                "title": (
+                    f"♻️ Quota reset — provider-a / {fake_email} / "
+                    "5h: 100% → 14.2%"
+                ),
+                "detail": "Next reset: 2027-01-02 09:15 UTC",
+                "severity": "urgent",
+                "source": "assistant-notify",
+            },
+            {
+                "id": "r2",
+                "category": "Quota / Health Warnings",
+                "title": "Quota reset",
+                "detail": "Next reset: 2027-01-02 09:15 UTC",
+                "severity": "urgent",
+            },
+            {
+                "id": "r3",
+                "title": "Next reset: 2027-01-02 09:15 UTC",
+                "severity": "urgent",
+            },
+            {
+                "id": "r4",
+                "title": (
+                    f"Quota reset — provider-b / {fake_email} / "
+                    "7d: 80% → 5%"
+                ),
+                "detail": "Next reset: 2027-01-02 09:50 UTC",
+                "severity": "normal",
+            },
+            {
+                "id": "r5",
+                "title": "Weekly quota reset in 2h",
+                "detail": "5h: 100% → 14.2%",
+                "severity": "urgent",
+            },
+            {
+                "id": "r6",
+                "title": "Daily usage timer 80% used",
+                "detail": "resets at 09:00 UTC",
+                "severity": "urgent",
+            },
+        ]
+        for item in routine_items:
+            with self.subTest(item=item["id"]):
+                self.assertIsNone(
+                    attention.classify_telegram_attention_category(item)
+                )
+
+    def test_classifier_rejects_bounty_proactive_error_and_generic_items(self):
+        excluded_items = [
+            {
+                "id": "bounty-approval-1",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #1",
+                "detail": "Bugcrowd · $500 estimated",
+                "severity": "urgent",
+                "notify": True,
+                "portal": "Bugcrowd",
+            },
+            {
+                "id": "approvals-backlog",
+                "category": "Approvals / Bounty",
+                "title": "Bounty approvals pending",
+                "severity": "urgent",
+            },
+            {
+                "id": "proactive-job-github_issues",
+                "category": "Quota / Health Warnings",
+                "title": "Proactive job failed: github_issues (HTTP 403)",
+                "detail": "raw JSON error body",
+                "severity": "urgent",
+                "source": "proactive:jobs",
+            },
+            {
+                "id": "raw-error",
+                "category": "Updates",
+                "title": "HTTP 403 Forbidden",
+                "detail": "{\"message\":\"Forbidden\"}",
+                "severity": "urgent",
+            },
+            {
+                "id": "login-error",
+                "category": "Logins / Human Gates",
+                "title": "Login failed: HTTP 403 Forbidden",
+                "detail": "raw JSON error",
+                "severity": "urgent",
+            },
+            {
+                "id": "generic-fyi",
+                "category": "Updates",
+                "title": "Aurora window Kp 5",
+                "detail": "Looks nice tonight",
+                "severity": "normal",
+            },
+            {
+                "id": "gcp-credits-low",
+                "category": "Quota / Health Warnings",
+                "title": "GCP credits low",
+                "detail": "$40.00 SGD remaining",
+                "severity": "urgent",
+                "source": "gcp_credits:low",
+            },
+            {
+                "id": "decision-1",
+                "category": "Decisions / Blockers",
+                "title": "Decision needed: switch provider",
+                "detail": "Choose the next account",
+                "severity": "urgent",
+            },
+            {
+                "id": "calendar-1",
+                "category": "Reminders / Calendar",
+                "title": "Dentist in 10 min",
+                "severity": "urgent",
+            },
+        ]
+        for item in excluded_items:
+            with self.subTest(item=item["id"]):
+                self.assertIsNone(
+                    attention.classify_telegram_attention_category(item)
+                )
+
+    def test_filter_preserves_attention_store_items_but_dashboard_hides_them(
+        self,
+    ):
+        provider = attention.AttentionStore(self.root / "attention.json")
+        allowed = provider.upsert(
+            {
+                "id": "gcp-credits-login-secondary",
+                "category": "Logins / Human Gates",
+                "title": "GCP credits sign-in needed: Second account",
+                "detail": "Google session is not signed in",
+                "url": "",
+                "severity": "urgent",
+                "source": "gcp_credits:login",
+                "notify": True,
+            }
+        )
+        kind_item = provider.upsert(
+            {
+                "id": "anomaly-1",
+                "kind": "unplanned_reset",
+                "category": "Quota / Health Warnings",
+                "title": "Provider window changed unexpectedly",
+                "detail": "Needs inspection",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            }
+        )
+        self.assertEqual(kind_item.get("kind"), "unplanned_reset")
+        bounty = provider.upsert(
+            {
+                "id": "bounty-approval-9",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #9",
+                "detail": "Meta · $100 estimated",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "notify": True,
+            }
+        )
+        generic = provider.upsert(
+            {
+                "id": "fyi-1",
+                "category": "Updates",
+                "title": "Aurora window Kp 5",
+                "detail": "FYI",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            }
+        )
+        stored_ids = {item["id"] for item in provider.active_items()}
+        self.assertEqual(
+            stored_ids,
+            {
+                "gcp-credits-login-secondary",
+                "anomaly-1",
+                "bounty-approval-9",
+                "fyi-1",
+            },
+        )
+        filtered = attention.filter_telegram_attention_items(
+            provider.active_items()
+        )
+        self.assertEqual(
+            {item["id"] for item in filtered},
+            {"gcp-credits-login-secondary", "anomaly-1"},
+        )
+        self.assertEqual(
+            attention.classify_telegram_attention_category(kind_item),
+            "unplanned_reset",
+        )
+        self.assertIsNone(
+            attention.classify_telegram_attention_category(bounty)
+        )
+        self.assertIsNone(
+            attention.classify_telegram_attention_category(generic)
+        )
+
+    def test_dashboard_renders_real_login_links_never_tracker_fallback(self):
+        now = datetime(2027, 1, 2, 8, 0, tzinfo=timezone.utc)
+        tracker = "https://tracker.jiaqiz.duckdns.org"
+        items = [
+            {
+                "id": "portal-login-google",
+                "category": "Logins / Human Gates",
+                "title": "Sign in to Google BBP",
+                "detail": "The saved login has expired.",
+                "url": f"{tracker}/",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "portal": "Google BBP",
+            },
+            {
+                "id": "gcp-credits-login-secondary",
+                "category": "Logins / Human Gates",
+                "title": "GCP credits sign-in needed: Second account",
+                "detail": "Google session is not signed in",
+                "url": "",
+                "severity": "urgent",
+                "source": "gcp_credits:login",
+            },
+            {
+                "id": "portal-login-example",
+                "category": "Logins / Human Gates",
+                "title": "Sign in to Example BBP",
+                "detail": "Session expired",
+                "url": "https://example.com/login?a=1&b=2",
+                "severity": "urgent",
+                "source": "bug_tracker",
+            },
+            {
+                "id": "bounty-approval-1",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #1",
+                "detail": "DemoPortal · $100 estimated",
+                "url": "https://example.com/bounty/1",
+                "severity": "urgent",
+                "source": "bug_tracker",
+            },
+        ]
+        rendered = attention.render_dashboard_html(
+            items, now=now, tracker_public_url=tracker
+        )
+        self.assertIn("3 items", rendered)
+        self.assertIn("2FA login (3)", rendered)
+        self.assertIn('href="https://bughunters.google.com/"', rendered)
+        self.assertIn(
+            'href="https://console.cloud.google.com/billing"', rendered
+        )
+        self.assertIn(
+            'href="https://example.com/login?a=1&amp;b=2"', rendered
+        )
+        self.assertIn(">Sign in</a>", rendered)
+        self.assertNotIn(tracker, rendered)
+        self.assertNotIn("Approval needed", rendered)
+
+        with_real_console = dict(items[1])
+        with_real_console["url"] = (
+            "https://console.cloud.google.com/billing/DEMO/credits"
+        )
+        rendered_real = attention.render_dashboard_html(
+            [with_real_console], now=now, tracker_public_url=tracker
+        )
+        self.assertIn(
+            'href="https://console.cloud.google.com/billing/DEMO/credits"',
+            rendered_real,
+        )
+        self.assertNotIn(tracker, rendered_real)
+
+        alert = attention.render_alert_html(
+            items[0], tracker_public_url=tracker
+        )
+        self.assertIn('href="https://bughunters.google.com/"', alert)
+        self.assertNotIn(tracker, alert)
 
 
 class ProducerAttentionTests(unittest.TestCase):

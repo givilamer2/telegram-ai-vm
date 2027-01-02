@@ -10,7 +10,7 @@ and GCP deploy jobs remain disabled in this repository.
 | Host | Process | Purpose |
 |---|---|---|
 | Oracle VM | `telegram-assistant` pod (`proactive`) | T3 sentinel/outbox, calendar sync/alerts, aurora, watches, GCP credit alerts; no Telegram listener or agent |
-| Oracle VM | `telegram-assistant` pod (`t3-chat-bridge`) | Owner DM bridge to the Chief of Staff thread + on-demand `/status` attention cards; tracks sent message ids for local `/clear` |
+| Oracle VM | `telegram-assistant` pod (`t3-chat-bridge`) | Owner DM bridge to the Chief of Staff thread + single pinned attention dashboard; strict 3-category Telegram allowlist; tracks sent message ids for local `/clear` |
 | Oracle VM | `telegram-assistant` pod (`gcp-credits` sidecar) | Headless Chromium + signed-in Cloud Console session for the primary account; serves `GET /credits` on pod loopback `127.0.0.1:9320` |
 | Oracle VM | `telegram-assistant` pod (`gcp-credits-secondary` sidecar) | Headless Chromium + signed-in Cloud Console session for the second account; serves `GET /credits` on pod loopback `127.0.0.1:9322` |
 | Oracle VM | `telegram-assistant` pod (`web`) | Public dark status dashboard + admin-only schedule controls on port `8080` (`/`, `/healthz`, `/api/status`, `/manage`); no secrets mounted |
@@ -25,9 +25,8 @@ credentials are cached on the assistant's persistent state volume.
 ## Prerequisites
 
 - The free VM is Debian/Ubuntu with `systemd`, `python3`, and `ssh`.
-- The T3 VM is reachable at `t3code.europe-west1-c.c.robust-helix-466315-c6.internal`
-  (same-VPC internal DNS, `10.132.0.2`; its external IP is ephemeral) and has
-  T3 Code running.
+- T3 Code runs on the fleet dev host (`t3spot`) and is reached through the T3
+  MCP endpoint; the assistant pod needs no direct host SSH.
 - A scoped T3 MCP bearer token (command below).
 - The old bridge's Telegram token and owner ID can be migrated from
   `/var/lib/codex-telegram/` on the first install.
@@ -104,14 +103,8 @@ UI. The mint script issues the session through the CLI, adds the
 `0600` without printing it. Revoke the session later with
 `t3 auth session revoke <sessionId>`; the script prints the ID.
 
-Install the token on the Telegram VM as `T3_MCP_TOKEN`, or store it as the
-GitHub Actions secret and use the token workflow:
-
-```bash
-gh secret set T3_MCP_TOKEN < ~/.assistant/t3-mcp-token
-```
-
-Put it in the bot's secrets file:
+Install the token on the Telegram VM as `T3_MCP_TOKEN` in the bot's secrets
+file:
 
 ```bash
 sudoedit /etc/telegram-assistant/secrets.env
@@ -160,23 +153,17 @@ sudo bash assistant/install.sh --rollback
 Rollback unmasks the legacy unit and restores the unit file that the mask moved
 to `codex-telegram.service.disabled`.
 
-## CI/CD
+## Build and deploy
 
-The `assistant-build` job runs on every PR and main push:
+GitHub Actions is retired; the old deploy workflow file is kept only as a
+historical reference and must not be triggered. Verify locally (unit tests,
+`py_compile`, shell syntax) before pushing.
 
-- Python unit tests
-- shared-skill validation
-- shell/Python syntax and ShellCheck
-- pinned ZeroClaw download + SHA-256 check
-- release tarball artifact
-
-The `deploy-assistant` job runs on `main` only when the repository variable
-`ASSISTANT_DEPLOY` is `true`. It copies the tarball through IAP, extracts it,
-and runs `install.sh --cutover`. The old bridge deploy is skipped automatically
-when `ASSISTANT_DEPLOY=true`.
-
-Set `ASSISTANT_DEPLOY=true` only after the keys and secrets above are in place.
-The deploy rolls back to `codex-telegram` if the new service is unhealthy.
+Production runs on Oracle VM `k3s` and is reconciled by Flux from
+`givilamer2/oracle-vm`. Build and push the `linux/arm64` image on `t3spot`
+from the `assistant/` build context, then update the `telegram-assistant`
+image tags in `oracle-vm` and push; Flux rolls out the new digest. The legacy
+`assistant/install.sh` tarball/IAP flow and root `*.mjs` bridge are inactive.
 
 ## Outbound-only Telegram relay
 
@@ -188,20 +175,27 @@ interactive agent, stream proxy, or reaction watcher in the pod.
 
 `proactive` runs the deterministic T3 outbox sentinel, calendar sync/alerts,
 aurora checks, watches, and the GCP credit watch. Those jobs write durable
-items to `state/attention.json`; the persistent/pinned live dashboard is
-retired (default off) and the `t3-chat-bridge` sidecar renders those items on
-demand when the owner sends `/status`. Genuine new urgent items are still sent
-once as normal messages when attention alerts are enabled. Routine "all clear"
-chatter and background reports are suppressed by default.
+items to `state/attention.json`. The `t3-chat-bridge` sidecar maintains **one
+single pinned live dashboard** in the owner DM (created/edited in place every
+refresh; default on) and sends only allowlisted push alerts. Routine "all
+clear" chatter and background reports are suppressed by default.
 
-Attention items are grouped into `Approvals / Bounty` (tracker approvals and
-submitted bug bounties), `Logins / Human Gates` (portal sign-in/verify gates
-and GCP account session errors), `Decisions / Blockers` (waiting/blocked/failed
-T3 threads and pending questions), `Quota / Health Warnings` (low GCP credits,
-healthcheck failures, proactive job failures), `Reminders / Calendar`, and
-`Updates` (watch matches, aurora windows, opt-in daily reports). Resolved items
-disappear on the next reconciliation/edit; an urgent item is pushed at most once
-per fingerprint across refreshes and restarts.
+Telegram visibility is a strict allowlist of three owner-facing categories:
+
+- **Unplanned usage resets** — unexpected/anomalous provider usage resets.
+- **2FA login** — portal sign-in/verify gates, CAPTCHA/Turnstile, and GCP
+  account session errors.
+- **Quota bucket open** — a quota bucket/cap or submission slot opening up for
+  submission.
+
+Everything else in `attention.json` — including bounty approvals, routine
+`♻️ Quota reset` timers, proactive job failures, generic errors/FYI, low GCP
+credit warnings, decisions/blockers, calendar reminders, and updates — stays
+available to the web tracker but is never rendered on the Telegram dashboard
+or pushed. Resolved items disappear on the next reconciliation/edit; an
+allowlisted urgent item is pushed at most once per fingerprint across
+refreshes and restarts. The dashboard also renders the live **GCP Credit
+Burn** block when `state/gcp-credits.json` exists.
 
 `assistant-notify` now records an attention item through `scripts/attention.py`
 (`state/attention.json`, locked and atomic 0600). Legacy direct delivery via
@@ -213,11 +207,12 @@ suppresses routine all-green text unless `--force` is passed.
 
 Key bridge environment flags:
 
-- `T3_BRIDGE_DASHBOARD_ENABLED` / legacy `T3_CHAT_BRIDGE_DASHBOARD` opt into
-  the retired background dashboard thread (default `0`).
-- `T3_BRIDGE_DASHBOARD_PIN` / legacy `T3_CHAT_BRIDGE_DASHBOARD_PIN` opt into
-  pinning the legacy dashboard (default `0`).
-- `T3_CHAT_BRIDGE_ATTENTION_ALERTS=0` disables urgent alert pushes (default `1`).
+- `T3_BRIDGE_DASHBOARD_ENABLED` / legacy `T3_CHAT_BRIDGE_DASHBOARD` controls
+  the single pinned dashboard (default `1`; set `0` to disable).
+- `T3_BRIDGE_DASHBOARD_PIN` / legacy `T3_CHAT_BRIDGE_DASHBOARD_PIN` controls
+  pinning that dashboard (default `1`).
+- `T3_CHAT_BRIDGE_ATTENTION_ALERTS=0` disables push alerts for the three
+  allowlisted categories (default `1`).
 - `T3_CHAT_BRIDGE_DASHBOARD_INTERVAL` sets the dashboard refresh interval
   (default `5` seconds).
 - `ATTENTION_TRACKER_URL` points at the tracker `/api/board` JSON endpoint
@@ -228,9 +223,10 @@ Key bridge environment flags:
 - `T3_CHAT_BRIDGE_ATTENTION_FILE` / `ATTENTION_STATE_FILE` override the shared
   store path (default: sibling `attention.json` of the bridge state file).
 - `HORIZON_NEWS_TELEGRAM=1` opts back into the old direct Horizon briefing
-  message; default is dashboard/web only (`/news`).
+  message; default is web only (`/news`).
 - `GCP_CREDITS_DAILY_REPORT=1` opts back into the legacy daily credit report;
-  default is suppressed (low-balance and login items still appear).
+  default is suppressed (only allowlisted login/reset/quota-open items and the
+  dashboard credit burn block are shown).
 - `T3_THREAD_NOTIFICATIONS=1` remains the legacy immediate thread callback
   switch for non-bridge callers; the attention store is reconciled from thread
   snapshots regardless.
@@ -260,59 +256,62 @@ Staff T3 Code thread:
   all-green status replies are suppressed locally instead of forwarded.
   Incoming owner chat `message_id`s and bridged bot reply `message_id`s are
   tracked with timestamps in `exchange_messages` so `/clear` can delete both,
-  separate from on-demand `/status` `card_messages` and standalone owner
-  cards/media queued through `owner-card-outbox.json`.
-- **On-demand `/status`:** the persistent/pinned live dashboard is retired.
-  On startup the bridge idempotently unpins and deletes any legacy
-  `dashboard_message_id` / `card_messages`, clears that state, and suppresses
-  old alert bursts while leaving standalone `sent_messages` untouched. Any
-  legacy leftover `Settled` chat cards from the removed settle flow are also
-  deleted once on startup (benign 400s ignored), removed from `sent_messages`,
-  and cleared from state. The local `/status` command (exact match with
-  optional `@botname`, never forwarded to T3, never flips `active_channel`)
-  deletes the owner's command message (when `<48h`) and the previous `/status`
-  batch (ignoring benign 400s),
-  best-effort syncs the tracker with a bounded timeout (falling back to cached
-  `attention.json`), and sends a fresh unpinned card set: a compact status card
-  with the **GCP Credit Burn** block and `Refresh` callback (`att:r`), one
-  grouped `bounty_approvals` card with an `Open tracker` URL button (UTF-16
-  capped at 4000), and one card per non-bounty item with a real `Sign in` /
-  `Open` URL button (login gates never fall back to the tracker) plus
-  `Done`/`Dismiss` (`att:d:<token>`). Zero actionable items produce a single
-  clean all-clear status card (plus credit burn line when available).
-  `[Refresh]` reconciles the current `/status` batch in place without
-  duplicating cards; `[Done]`/`[Dismiss]` delete the item card, hide the
-  condition with the incident-scoped dismissal fingerprint, and update the
-  status card count. Callbacks never forward to T3 and never flip
-  `active_channel`.
+  separate from the pinned dashboard and standalone owner cards/media queued
+  through `owner-card-outbox.json`. Replies are always plain messages (no
+  inline buttons); the retired `/settle` flow is gone and `/settle` text is
+  forwarded to T3 like any other message.
+- **Single pinned dashboard:** the bridge maintains one pinned live dashboard
+  message in the owner DM (no multi-card batches). It renders only the three
+  allowlisted categories (`Unplanned usage resets`, `2FA login`, `Quota bucket
+  open`), the **GCP Credit Burn** block when credit state is available, and an
+  `Updated ... UTC` timestamp; login items link `Sign in` directly to their real
+  target URL and never fall back to the tracker. If nothing is allowlisted the
+  dashboard shows a single `<b>All clear</b>` body. The content hash skips
+  Telegram API calls when unchanged; otherwise it edits the same message in
+  place with web-page previews disabled. If the message is missing or cannot be
+  edited (`400`), it creates and pins a fresh one. `message is not modified` is
+  treated as a successful no-op. Push alerts using the same allowlist are sent
+  once per urgent item fingerprint. On startup the bridge idempotently retires
+  any legacy multi-card `card_messages` (unpin + delete best-effort, keeping a
+  valid standalone `dashboard_message_id`, preserving standalone history in
+  `sent_messages`, and suppressing old alert bursts). Legacy leftover `Settled`
+  chat cards from the removed settle flow are also deleted once on startup
+  (benign 400s ignored), removed from `sent_messages`, and cleared from state.
+- **`/status`:** local exact command (optional `@botname`), never forwarded to
+  T3 and never flips `active_channel`. It deletes the owner's command message
+  when `<48h`, retires legacy cards if present, best-effort syncs the tracker
+  with a bounded timeout (falling back to cached `attention.json`), and
+  creates/refreshes the single pinned dashboard in place without sending a
+  multi-card batch or duplicate alerts.
 - **BotFather commands:** on startup the bridge best-effort registers
   `setMyCommands` (`status`, `clear`, `start`) for the Telegram
   command menu; failures are non-fatal and logged cleanly.
 - **`/clear`:** intercepted locally in the bridge and never forwarded to T3 or
-  logged as message text. It deletes tracked `/status` cards, tracked bot
-  messages, and tracked incoming owner chat messages sent within Telegram's
-  48-hour window (bounded parallel; benign 400 errors such as `message can't be
-  deleted` / `message to delete not found` are pruned and older messages are
-  skipped), attempts to delete the command message itself, clears card,
-  exchange, and sent-message state, and sends one concise clear notice. With
-  the dashboard disabled it never re-sends dashboard or `/status` cards.
-  Messages older than 48h are skipped (Telegram cannot delete them).
+  logged as message text. It deletes tracked dashboard and legacy card
+  messages, tracked bot messages, and tracked incoming owner chat messages sent
+  within Telegram's 48-hour window (bounded parallel; benign 400 errors such as
+  `message can't be deleted` / `message to delete not found` are pruned and
+  older messages are skipped), attempts to delete the recent command message
+  itself, clears exchange/card/dashboard/sent-message state, and resends exactly
+  one fresh pinned dashboard with a concise clear notice (or a plain fallback
+  notice if the dashboard is disabled). Messages older than 48h are skipped
+  (Telegram cannot delete them).
 - **`/start`:** intercepted locally (including `@botname` and deep-link
   arguments, case-insensitive), never forwarded to T3, never changes
-  `active_channel`; it deletes the command message and old tracked `/status`
-  card messages best-effort, clears card state, and sends concise bot help /
-  command hints (the legacy opt-in dashboard flag still refreshes cards).
+  `active_channel`; it deletes the command message and old tracked messages
+  best-effort, clears chat state, and sends one fresh pinned dashboard (or
+  concise help text when the dashboard is disabled).
 - **State:** `telegram_offset`, `outbound_thread_id`, `outbound_cursor`,
-  `seen_item_ids`, `card_messages` (`message_id`, `content_hash`, `sent_at`,
-  `kind`, `token`/`item_id`), `exchange_messages` (`message_id`, `sent_at`,
-  `direction`), `callback_tokens`, `dismissals`, legacy
-  `dashboard_message_id`/`dashboard_last_hash` (cleared on startup), and
-  bounded `sent_messages` (`message_id` + timestamp, last 200) are stored atomically
+  `seen_item_ids`, `dashboard_message_id`/`dashboard_last_hash` (single pinned
+  dashboard pointer), `exchange_messages` (`message_id`, `sent_at`,
+  `direction`), `callback_tokens`, `dismissals` (incident-scoped by content
+  fingerprint), legacy `card_messages` (retired on startup), and bounded
+  `sent_messages` (`message_id` + timestamp, last 200) are stored atomically
   in `state/t3-chat-bridge.json` (mode 0600) on `/var/lib/telegram-assistant`
   (uid 994). Legacy state files missing the newer keys load cleanly with
   empty `exchange_messages` collections; legacy `settled_messages` entries are
-  loaded only for the idempotent startup cleanup and then cleared. Health status is
-  written to `/tmp/t3-chat-bridge-health.json` for probes.
+  loaded only for the idempotent startup cleanup and then cleared. Health
+  status is written to `/tmp/t3-chat-bridge-health.json` for probes.
 - **Repoint:** update `T3_MCP_URL` and `T3_THREAD_ID` in the `oracle-vm`
   Deployment; the changed thread id triggers a fresh cursor seed without
   replaying history. Attachments and voice notes are phase 2.
@@ -365,7 +364,7 @@ the primary sidecar JSON.
 
 Each hourly check also appends per-account timestamped balances to
 `state/gcp-credits-snapshots.json` (14-day retention), even when another
-account is signed out, so the `/status` card's **GCP Credit Burn** line can
+account is signed out, so the pinned dashboard's **GCP Credit Burn** line can
 compute a rolling daily burn rate. The burn rate uses a rolling up-to-7-day
 window with the actual elapsed span between the earliest and latest valid
 snapshot; fewer than 24 hours of history shows `collecting`. Balance top-ups
@@ -386,8 +385,8 @@ the legacy report. Tune the hour with `GCP_CREDITS_REPORT_HOUR` and keep more
 history with `GCP_CREDITS_HISTORY_DAYS`.
 
 If the Google session expires, that account's check fails and logs in the
-`proactive` container without sending a false low-balance warning; the bridge
-shows a `Logins / Human Gates` sign-in item until the account recovers. Sign the
+`proactive` container without sending a false low-balance warning; the pinned
+dashboard shows a `2FA login` sign-in item until the account recovers. Sign the
 persistent Chrome profile (`/var/lib/gcp-credits/profile` or
 `/var/lib/gcp-credits/profile-second` on Oracle) back into Google Cloud to
 restore it.
@@ -447,10 +446,10 @@ expiry (`start_time`/`end_time`), captured baseline `remaining` at
 `remaining_at` (or `baseline_at`), and a `match` filter; each check subtracts
 live credit consumption since that baseline from the BigQuery export.
 Remaining balances are clamped at zero and capped at `value`. The existing
-per-account snapshot burn-rate, multi-expiry bucket, alert, and `/status`
-rendering logic applies unchanged. Accounts in `api`/`bigquery` mode never
-create `gcp-credits-login-*` 2FA attention cards, and reconcile stale login
-cards away once healthy.
+per-account snapshot burn-rate, multi-expiry bucket, alert, and pinned
+dashboard rendering logic applies unchanged. Accounts in `api`/`bigquery` mode
+never create `gcp-credits-login-*` 2FA login items, and reconcile stale login
+items away once healthy.
 
 GCP API credentials are read from `GCP_CREDITS_ADC_JSON` (JSON content),
 `GCP_CREDITS_CREDENTIALS_PATH`, `GOOGLE_APPLICATION_CREDENTIALS`, or the

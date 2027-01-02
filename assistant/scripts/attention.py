@@ -50,7 +50,17 @@ DASHBOARD_HEADER = "Needs your attention"
 CREDIT_BURN_HEADER = "GCP Credit Burn"
 MAX_CREDIT_LINES = 4
 MAX_CREDIT_LINE_CHARS = 240
-QUIET_MESSAGE = "All clear — nothing needs your attention."
+QUIET_MESSAGE = "<b>All clear</b>"
+TELEGRAM_ATTENTION_CATEGORIES = (
+    "unplanned_reset",
+    "login_2fa",
+    "quota_bucket_open",
+)
+TELEGRAM_ATTENTION_LABELS = {
+    "unplanned_reset": "Unplanned usage resets",
+    "login_2fa": "2FA login",
+    "quota_bucket_open": "Quota bucket open",
+}
 MAX_TITLE_CHARS = 140
 MAX_DETAIL_CHARS = 240
 MAX_URL_CHARS = 400
@@ -234,6 +244,82 @@ _QUOTA_WINDOW_RESET_RE = re.compile(
     r"\d+(?:\.\d+)?\s*%\s*(?:used\s*)?"
     r"(?:→|->|=>|to)\s*"
     r"\d+(?:\.\d+)?\s*%\s*(?:used)?$",
+    re.IGNORECASE,
+)
+
+# Strict Telegram allowlist: only these three owner-facing alert categories
+# may appear on the pinned dashboard or in Telegram push alerts.  Everything
+# else stays in ``attention.json`` for the web tracker.
+_TELEGRAM_UNPLANNED_KINDS = frozenset(
+    {
+        "unplanned_reset",
+        "unplanned_usage_reset",
+        "usage_reset_anomaly",
+        "unexpected_reset",
+        "unexpected_full_reset",
+        "reset_anomaly",
+        "surprise_reset",
+    }
+)
+_TELEGRAM_QUOTA_OPEN_KINDS = frozenset(
+    {
+        "quota_bucket_open",
+        "quota_bucket_opened",
+        "bucket_open",
+        "bucket_opened",
+        "submission_slot_open",
+        "submission_slot_opened",
+        "slot_open",
+        "slot_opened",
+        "slot_reopened",
+        "cap_reset",
+        "weekly_cap_reset",
+        "daily_slot_reopened",
+        "trial_pool_slot",
+        "trial_pool_slot_open",
+        "trial_pool_slot_opened",
+    }
+)
+_TELEGRAM_GENERIC_ERROR_RE = re.compile(
+    r"\b(?:http\s*[45]\d\d|traceback|jsondecodeerror|"
+    r"internal\s+server\s+error|connection\s+(?:refused|reset|timed\s+out)|"
+    r"timed\s+out|timeout|rate[\s-]?limit(?:ed)?|exit\s+code\s+\d+|"
+    r"unhandled\s+exception|raw\s+json|invalid\s+json|403\s+forbidden)\b",
+    re.IGNORECASE,
+)
+_TELEGRAM_LOGIN_2FA_RE = re.compile(
+    r"\b(?:2fa|two[\s_-]?factor(?:\s+auth(?:entication)?)?|"
+    r"multi[\s_-]?factor|mfa|totp|authenticator(?:\s+app)?|"
+    r"login|log[\s_-]?in|sign[\s_-]?in|signin|signed[\s_-]?out|"
+    r"re[\s_-]?auth(?:enticate|entication)?|"
+    r"session\s+(?:is\s+)?(?:expired|invalid|missing|required|"
+    r"not\s+signed\s+in|timed\s+out)|"
+    r"captcha|turnstile|verify\s+you\s+are\s+human|"
+    r"human\s+(?:verification|gate|challenge|check)|"
+    r"verification\s+(?:required|needed|code)|"
+    r"authentication\s+(?:required|expired|needed)|"
+    r"auth(?:entication)?\s+code|one[\s_-]?time\s+(?:code|password)|"
+    r"security\s+code)\b",
+    re.IGNORECASE,
+)
+_TELEGRAM_UNPLANNED_RESET_RE = re.compile(
+    r"\b(?:unplanned|unexpected|surprise|anomalous)\s+"
+    r"(?:(?:usage|quota)\s+)?(?:full\s+)?resets?\b"
+    r"|\b(?:full\s+)?usage\s+resets?\s+anomal(?:y|ies)\b"
+    r"|\bresets?\s+anomal(?:y|ies)\b"
+    r"|\bfull\s+usage\s+resets?\b",
+    re.IGNORECASE,
+)
+_TELEGRAM_QUOTA_OPEN_RE = re.compile(
+    r"\bquota\s+bucket\s+(?:opened|open|reopened|available|unlocked|"
+    r"now\s+open)\b"
+    r"|\bbucket\s+(?:opened|open|reopened|available|unlocked)\b"
+    r"|\bsubmission\s+slot\s+(?:opened|open|reopened|available|unlocked)\b"
+    r"|\b(?:daily\s+|weekly\s+|monthly\s+)?slot\s+"
+    r"(?:opened|open|reopened|unlocked|now\s+open)\b"
+    r"|\bcap\s+(?:reset|opened|reopened|lifted|raised|unlocked)\b"
+    r"|\btrial\s+pool\s+slot\b"
+    r"|\bopened\s+(?:up\s+)?for\s+submissions?\b",
     re.IGNORECASE,
 )
 
@@ -462,6 +548,148 @@ def is_routine_quota_reset_item(item: Any) -> bool:
     return bool(text) and is_routine_quota_reset_text(text)
 
 
+def is_routine_quota_reset_timer_item(item: Any) -> bool:
+    """Strictly detect routine scheduled quota-reset/countdown notices.
+
+    Unlike :func:`is_routine_quota_reset_item` this ignores severity and
+    category so a routine ``♻️ Quota reset — ...`` timer can never leak into
+    the Telegram allowlist just because it was stored as urgent.
+    """
+    if not isinstance(item, dict):
+        return False
+    text = _item_routine_text(item)
+    if not text:
+        return False
+    if is_routine_quota_reset_text(text):
+        return True
+    title = str(item.get("title") or "").strip()
+    if not title:
+        return False
+    first_line = next(
+        (line.strip() for line in title.splitlines() if line.strip()), ""
+    )
+    cleaned = re.sub(r"^[^\w]+", "", first_line, flags=re.UNICODE).strip()
+    if not cleaned:
+        return False
+    guard_text = _EMAIL_IN_TEXT_RE.sub(" ", cleaned)
+    if _QUOTA_RESET_ACTION_RE.search(guard_text):
+        return False
+    return bool(
+        _QUOTA_RESET_HEADLINE_RE.fullmatch(cleaned)
+        or _NEXT_RESET_LINE_RE.fullmatch(cleaned)
+    )
+
+
+def _normalized_kind_text(item: dict[str, Any]) -> str:
+    """Collect normalized kind/category/source tokens for allowlist checks."""
+    parts: list[str] = []
+    for key in ("kind", "type", "subtype", "category", "source", "id", "name"):
+        value = item.get(key)
+        if value:
+            parts.append(str(value))
+    metadata = item.get("metadata")
+    if isinstance(metadata, dict):
+        for key in ("kind", "type", "subtype", "category", "source"):
+            value = metadata.get(key)
+            if value:
+                parts.append(str(value))
+    normalized = re.sub(r"[^a-z0-9]+", "_", " ".join(parts).lower())
+    return normalized.strip("_")
+
+
+def _matches_any_kind(normalized: str, allowed: frozenset[str]) -> bool:
+    if not normalized:
+        return False
+    padded = f"_{normalized}_"
+    return any(f"_{kind}_" in padded for kind in allowed)
+
+
+def _normalized_phrase_text(text: Any) -> str:
+    raw = str(text or "").lower()
+    raw = re.sub(r"[-_]+", " ", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _is_explicit_login_gate_item(item: dict[str, Any]) -> bool:
+    item_id = str(item.get("id") or "").strip().lower()
+    source = str(item.get("source") or "").strip().lower()
+    if item_id.startswith(
+        ("gcp-credits-login-", "portal-login-", "portal-verify-")
+    ):
+        return True
+    if source == "gcp_credits:login" or source.startswith("gcp_credits:login"):
+        return True
+    return False
+
+
+def classify_telegram_attention_category(item: Any) -> str | None:
+    """Return the strict Telegram attention category for an item.
+
+    Only three owner-facing categories are allowed on the pinned dashboard and
+    in Telegram push alerts:
+
+    * ``unplanned_reset`` — unexpected/full usage-reset anomalies
+    * ``login_2fa`` — time-sensitive 2FA/login/re-auth/CAPTCHA gates
+    * ``quota_bucket_open`` — a capped quota bucket opened for submission
+
+    Everything else (bounty approval backlogs, routine scheduled quota-reset
+    timers, proactive job failures/raw errors, generic updates) returns
+    ``None`` and remains only in ``attention.json`` for the web tracker.
+    """
+    if not isinstance(item, dict):
+        return None
+    item_id = str(item.get("id") or "").strip()
+    lower_id = item_id.lower()
+    category = normalize_category(item.get("category"))
+    if lower_id.startswith(BOUNTY_APPROVAL_PREFIX):
+        return None
+    if category == "Approvals / Bounty":
+        return None
+    if is_proactive_job_failure_item(item):
+        return None
+
+    # Explicit machine-readable kinds win over free-text heuristics, but
+    # routine timer notices always stay suppressed (#27).
+    kind_text = _normalized_kind_text(item)
+    if _matches_any_kind(kind_text, _TELEGRAM_UNPLANNED_KINDS):
+        return "unplanned_reset"
+    if _matches_any_kind(kind_text, _TELEGRAM_QUOTA_OPEN_KINDS):
+        return "quota_bucket_open"
+    if is_routine_quota_reset_timer_item(item):
+        return None
+
+    text = _item_routine_text(item)
+    phrase_text = _normalized_phrase_text(text)
+    if _is_explicit_login_gate_item(item):
+        return "login_2fa"
+    if _TELEGRAM_GENERIC_ERROR_RE.search(text):
+        return None
+    if _TELEGRAM_UNPLANNED_RESET_RE.search(phrase_text):
+        return "unplanned_reset"
+    if _TELEGRAM_QUOTA_OPEN_RE.search(phrase_text):
+        return "quota_bucket_open"
+    if _TELEGRAM_LOGIN_2FA_RE.search(phrase_text):
+        return "login_2fa"
+    return None
+
+
+def filter_telegram_attention_items(
+    items: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+) -> list[dict[str, Any]]:
+    """Return only the dashboard/alert items allowed on Telegram."""
+    allowed: list[dict[str, Any]] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        if classify_telegram_attention_category(item) is None:
+            continue
+        allowed.append(item)
+    return allowed
+
+
+telegram_attention_items = filter_telegram_attention_items
+
+
 def _empty_state() -> dict[str, Any]:
     return {
         "version": STATE_VERSION,
@@ -518,6 +746,10 @@ def _normalize_loaded_item(key: str, raw: dict[str, Any]) -> dict[str, Any] | No
     portal = _clean_portal_label(raw.get("portal") or raw.get("portal_name"))
     if portal:
         item["portal"] = portal
+    for extra_key in ("kind", "type", "subtype"):
+        extra_value = raw.get(extra_key)
+        if isinstance(extra_value, str) and extra_value.strip():
+            item[extra_key] = extra_value.strip()[:80]
     return item
 
 
@@ -736,6 +968,14 @@ def _normalize_item(
     portal = _clean_portal_label(raw_portal)
     if portal:
         item["portal"] = portal
+    for extra_key in ("kind", "type", "subtype"):
+        extra_value = (
+            data.get(extra_key)
+            if extra_key in data
+            else (existing or {}).get(extra_key)
+        )
+        if isinstance(extra_value, str) and extra_value.strip():
+            item[extra_key] = extra_value.strip()[:80]
     return item
 
 
@@ -1335,8 +1575,10 @@ def _render_item(
         item, tracker_public_url=tracker_public_url
     )
     if url and url_limit > 0 and len(url) <= url_limit:
+        category_key = classify_telegram_attention_category(item)
+        link_label = "Sign in" if category_key == "login_2fa" else "Open"
         parts.append(
-            f'<a href="{html.escape(url, quote=True)}">Open</a>'
+            f'<a href="{html.escape(url, quote=True)}">{link_label}</a>'
         )
     line = f"• <b>{title}</b>"
     if parts:
@@ -1381,40 +1623,31 @@ def _compose_dashboard(
     credit_lines: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     credit_block = _render_credit_block(credit_lines)
-    if not ordered_items:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in ordered_items:
+        category_key = classify_telegram_attention_category(item)
+        if category_key is None:
+            continue
+        groups.setdefault(category_key, []).append(item)
+    total = sum(len(group) for group in groups.values())
+    if total == 0:
         quiet = QUIET_MESSAGE if not marker else marker
         if not credit_block:
             return quiet
         return quiet + "\n\n" + credit_block
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for item in ordered_items:
-        category = normalize_category(item.get("category"))
-        groups.setdefault(category, []).append(item)
     blocks = [
-        f"<b>{DASHBOARD_HEADER}</b> · {len(ordered_items)} item"
-        f"{'s' if len(ordered_items) != 1 else ''}"
+        f"<b>{DASHBOARD_HEADER}</b> · {total} item"
+        f"{'s' if total != 1 else ''}"
     ]
-    tracker_url = resolve_tracker_public_url(tracker_public_url)
-    for category, group_items in groups.items():
+    for category_key in TELEGRAM_ATTENTION_CATEGORIES:
+        group_items = groups.get(category_key)
+        if not group_items:
+            continue
+        label = TELEGRAM_ATTENTION_LABELS[category_key]
         lines = [
-            f"<b>{html.escape(category, quote=False)} ({len(group_items)})</b>"
+            f"<b>{html.escape(label, quote=False)} "
+            f"({len(group_items)})</b>"
         ]
-        bounty_items = [
-            item for item in group_items if _is_bounty_approval_item(item)
-        ]
-        other_items = [
-            item
-            for item in group_items
-            if not _is_bounty_approval_item(item)
-        ]
-        if bounty_items:
-            lines.append(
-                _render_bounty_summary(
-                    bounty_items,
-                    url_limit=url_limit,
-                    tracker_url=tracker_url,
-                )
-            )
         lines.extend(
             _render_item(
                 item,
@@ -1423,7 +1656,7 @@ def _compose_dashboard(
                 url_limit=url_limit,
                 tracker_public_url=tracker_public_url,
             )
-            for item in other_items
+            for item in group_items
         )
         blocks.append("\n".join(lines))
     if marker:
@@ -1445,6 +1678,29 @@ def _ordered_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(valid, key=_sort_key)
 
 
+def _ordered_telegram_items(
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    valid = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and item.get("id")
+        and classify_telegram_attention_category(item) is not None
+    ]
+    rank = {
+        key: index
+        for index, key in enumerate(TELEGRAM_ATTENTION_CATEGORIES)
+    }
+    return sorted(
+        valid,
+        key=lambda item: (
+            rank.get(classify_telegram_attention_category(item), 9),
+            _sort_key(item),
+        ),
+    )
+
+
 def render_dashboard_body(
     items: list[dict[str, Any]],
     *,
@@ -1452,7 +1708,7 @@ def render_dashboard_body(
     tracker_public_url: str | None = None,
     credit_lines: list[str] | tuple[str, ...] | None = None,
 ) -> str:
-    ordered = _ordered_items(items)
+    ordered = _ordered_telegram_items(items)
     normalized_credit_lines = _normalize_credit_lines(credit_lines)
     if not ordered:
         if normalized_credit_lines:
@@ -1647,7 +1903,12 @@ def render_dashboard_text(
     )
 
 
-def render_alert_html(item: dict[str, Any], *, max_chars: int = 1000) -> str:
+def render_alert_html(
+    item: dict[str, Any],
+    *,
+    max_chars: int = 1000,
+    tracker_public_url: str | None = None,
+) -> str:
     severity = normalize_severity(item.get("severity"))
     label = _SEVERITY_LABELS.get(severity, "Attention") or "Attention"
     title = html.escape(
@@ -1658,9 +1919,15 @@ def render_alert_html(item: dict[str, Any], *, max_chars: int = 1000) -> str:
     detail = _truncate_raw(item.get("detail"), 600)
     if detail:
         lines.append(html.escape(detail, quote=False))
-    url = normalize_url(item.get("url"))
+    url = resolve_item_target_url(
+        item, tracker_public_url=tracker_public_url
+    )
     if url and len(url) <= 800:
-        lines.append(f'<a href="{html.escape(url, quote=True)}">Open</a>')
+        category_key = classify_telegram_attention_category(item)
+        link_label = "Sign in" if category_key == "login_2fa" else "Open"
+        lines.append(
+            f'<a href="{html.escape(url, quote=True)}">{link_label}</a>'
+        )
     rendered = "\n".join(lines)
     if utf16_len(rendered) > max_chars:
         lines = [
