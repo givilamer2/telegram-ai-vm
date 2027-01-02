@@ -11,11 +11,14 @@ proactive worker and handles state, alerts, and daily reports.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import math
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -61,6 +64,13 @@ CREDITS_URL = os.environ.get(
 CREDITS_TIMEOUT_SECONDS = float(
     os.environ.get("GCP_CREDITS_TIMEOUT_SECONDS", "120")
 )
+SCRAPER_MODE = "scraper"
+API_MODES = ("api", "bigquery")
+GCP_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+GCP_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+CLOUD_BILLING_API_URL = "https://cloudbilling.googleapis.com/v1"
+BIGQUERY_API_URL = "https://bigquery.googleapis.com/bigquery/v2"
+_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
 GCP_LOW_ATTENTION_SOURCE = "gcp_credits:low"
 GCP_LOGIN_ATTENTION_SOURCE = "gcp_credits:login"
 GCP_LOW_ATTENTION_ID = "gcp-credits-low"
@@ -74,6 +84,9 @@ def _login_attention_items(accounts: list[dict]) -> list[dict]:
     items: list[dict] = []
     for index, account in enumerate(accounts):
         if not isinstance(account, dict):
+            continue
+        if _account_mode(account) != SCRAPER_MODE:
+            # API/BigQuery accounts never prompt for a browser sign-in.
             continue
         error = str(account.get("error") or "").strip()
         if not error or not LOGIN_ERROR_RE.search(error):
@@ -203,38 +216,106 @@ def _console_url(billing_account: str, project: str = "") -> str:
     return url
 
 
-def load_targets() -> list[dict]:
-    """Return configured credit sidecar targets.
+def _account_mode(item: dict | None) -> str:
+    if not isinstance(item, dict):
+        return SCRAPER_MODE
+    mode = str(item.get("mode") or SCRAPER_MODE).strip().lower()
+    return mode or SCRAPER_MODE
 
-    GCP_CREDITS_TARGETS is a JSON list of objects with id, label, url and
-    optional billing_account/project metadata. The legacy single
-    GCP_CREDITS_URL remains the fallback for one-account deployments.
+
+def _normalize_target(
+    raw_target, index: int, default_mode: str = SCRAPER_MODE
+) -> dict | None:
+    if isinstance(raw_target, str):
+        raw_target = {"url": raw_target}
+    if not isinstance(raw_target, dict):
+        return None
+    mode = str(
+        raw_target.get("mode") or default_mode or SCRAPER_MODE
+    ).strip().lower()
+    target = {
+        "id": str(raw_target.get("id") or f"account-{index + 1}"),
+        "label": str(raw_target.get("label") or f"Account {index + 1}"),
+        "url": str(raw_target.get("url") or ""),
+        "billing_account": str(raw_target.get("billing_account") or ""),
+        "project": str(raw_target.get("project") or ""),
+        "mode": mode or SCRAPER_MODE,
+    }
+    for key in ("grants", "bigquery", "currency", "console_url"):
+        if key in raw_target:
+            target[key] = raw_target[key]
+    return target
+
+
+def _load_credit_config_document() -> tuple[dict, list, str] | None:
+    path = os.environ.get("GCP_CREDITS_CONFIG_PATH", "").strip()
+    raw = ""
+    if path:
+        try:
+            raw = Path(path).read_text(encoding="utf-8")
+        except OSError as error:
+            raise RuntimeError(
+                f"GCP_CREDITS_CONFIG_PATH is not readable: {error}"
+            ) from error
+    else:
+        raw = os.environ.get("GCP_CREDITS_CONFIG_JSON", "").strip()
+    if not raw:
+        return None
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"gcp-credits config is invalid JSON: {error}") from error
+    if not isinstance(document, dict):
+        raise RuntimeError("gcp-credits config must be a JSON object")
+    accounts = document.get("accounts")
+    if accounts is None:
+        accounts = document.get("targets")
+    if not isinstance(accounts, list) or not accounts:
+        raise RuntimeError("gcp-credits config has no accounts")
+    default_mode = (
+        str(document.get("mode") or SCRAPER_MODE).strip().lower()
+        or SCRAPER_MODE
+    )
+    return document, accounts, default_mode
+
+
+def load_targets() -> list[dict]:
+    """Return configured credit targets.
+
+    GCP_CREDITS_CONFIG_PATH (or GCP_CREDITS_CONFIG_JSON) enables the
+    declarative config with per-account modes ("scraper", "api", or
+    "bigquery") and static grant metadata. Legacy GCP_CREDITS_TARGETS and
+    GCP_CREDITS_URL remain scraper-only fallbacks.
     """
+    config = _load_credit_config_document()
+    if config is not None:
+        _, accounts, default_mode = config
+        targets: list[dict] = []
+        for index, item in enumerate(accounts):
+            target = _normalize_target(item, index, default_mode)
+            if target is None:
+                continue
+            if target["mode"] == SCRAPER_MODE and not target["url"]:
+                target["url"] = CREDITS_URL
+            targets.append(target)
+        if not targets:
+            raise RuntimeError("gcp-credits config has no usable accounts")
+        return targets
     raw = os.environ.get("GCP_CREDITS_TARGETS", "").strip()
     if raw:
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as error:
             raise RuntimeError(f"GCP_CREDITS_TARGETS is invalid JSON: {error}") from error
-        targets: list[dict] = []
+        targets = []
         if isinstance(parsed, list):
             for index, item in enumerate(parsed):
-                if isinstance(item, str):
-                    item = {"url": item}
-                if not isinstance(item, dict):
+                target = _normalize_target(item, index, SCRAPER_MODE)
+                if target is None:
                     continue
-                url = str(item.get("url") or "").strip()
-                if not url:
+                if target["mode"] == SCRAPER_MODE and not target["url"]:
                     continue
-                targets.append(
-                    {
-                        "id": str(item.get("id") or f"account-{index + 1}"),
-                        "label": str(item.get("label") or f"Account {index + 1}"),
-                        "url": url,
-                        "billing_account": str(item.get("billing_account") or ""),
-                        "project": str(item.get("project") or ""),
-                    }
-                )
+                targets.append(target)
         if targets:
             return targets
     return [
@@ -244,6 +325,7 @@ def load_targets() -> list[dict]:
             "url": CREDITS_URL,
             "billing_account": DEFAULT_BILLING_ACCOUNT,
             "project": DEFAULT_PROJECT,
+            "mode": SCRAPER_MODE,
         }
     ]
 
@@ -301,6 +383,779 @@ def fetch_credits(fetch_fn=None, *, url: str | None = None) -> dict:
     if payload.get("total_remaining") is None:
         raise RuntimeError("gcp-credits response is missing total_remaining")
     return payload
+
+
+_BILLING_ACCOUNT_ID_RE = re.compile(
+    r"^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$", re.IGNORECASE
+)
+_BQ_PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{4,62}$")
+_BQ_DATASET_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}$")
+_BQ_TABLE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,1023}$")
+_BQ_COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_BQ_MATCH_FIELDS = {
+    "id": "id",
+    "name": "name",
+    "full_name": "full_name",
+    "type": "type",
+}
+
+
+def _base64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _der_tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    if offset + 2 > len(data):
+        raise ValueError("truncated DER")
+    tag = data[offset]
+    length = data[offset + 1]
+    cursor = offset + 2
+    if length & 0x80:
+        count = length & 0x7F
+        if count == 0 or cursor + count > len(data):
+            raise ValueError("unsupported DER length")
+        length = int.from_bytes(data[cursor : cursor + count], "big")
+        cursor += count
+    end = cursor + length
+    if end > len(data):
+        raise ValueError("truncated DER value")
+    return tag, data[cursor:end], end
+
+
+def _parse_rsa_private_key(pem: str) -> tuple[int, int, int]:
+    """Return (modulus, public_exponent, private_exponent) from a PEM RSA key."""
+    lines = [line.strip() for line in str(pem or "").splitlines()]
+    body: list[str] = []
+    inside = False
+    is_pkcs8 = False
+    for line in lines:
+        if line.startswith("-----BEGIN ") and "PRIVATE KEY-----" in line:
+            inside = True
+            is_pkcs8 = "RSA PRIVATE KEY" not in line
+            continue
+        if line.startswith("-----END "):
+            break
+        if inside and line:
+            body.append(line)
+    if not body:
+        raise ValueError("RSA private key PEM is missing")
+    try:
+        der = base64.b64decode("".join(body))
+    except Exception as error:
+        raise ValueError("RSA private key PEM is invalid base64") from error
+    tag, sequence, _ = _der_tlv(der, 0)
+    if tag != 0x30:
+        raise ValueError("RSA private key is not a DER sequence")
+    inner = sequence
+    if is_pkcs8:
+        tag, _version, pos = _der_tlv(inner, 0)
+        if tag != 0x02:
+            raise ValueError("PKCS#8 version missing")
+        tag, _algorithm, pos = _der_tlv(inner, pos)
+        if tag != 0x30:
+            raise ValueError("PKCS#8 algorithm missing")
+        tag, private_octets, _ = _der_tlv(inner, pos)
+        if tag != 0x04:
+            raise ValueError("PKCS#8 private key missing")
+        tag, inner, _ = _der_tlv(private_octets, 0)
+        if tag != 0x30:
+            raise ValueError("PKCS#8 RSA key is not a sequence")
+    tag, _version, pos = _der_tlv(inner, 0)
+    if tag != 0x02:
+        raise ValueError("RSA key version missing")
+    tag, n_bytes, pos = _der_tlv(inner, pos)
+    if tag != 0x02:
+        raise ValueError("RSA modulus missing")
+    tag, e_bytes, pos = _der_tlv(inner, pos)
+    if tag != 0x02:
+        raise ValueError("RSA public exponent missing")
+    tag, d_bytes, pos = _der_tlv(inner, pos)
+    if tag != 0x02:
+        raise ValueError("RSA private exponent missing")
+    return (
+        int.from_bytes(n_bytes, "big", signed=False),
+        int.from_bytes(e_bytes, "big", signed=False),
+        int.from_bytes(d_bytes, "big", signed=False),
+    )
+
+
+def _rsa_sign_sha256(pem: str, message: bytes) -> bytes:
+    modulus, _exponent, private = _parse_rsa_private_key(pem)
+    if modulus <= 0 or private <= 0:
+        raise ValueError("RSA key is invalid")
+    digest = hashlib.sha256(message).digest()
+    digest_info = (
+        bytes.fromhex("3031300d060960864801650304020105000420") + digest
+    )
+    size = (modulus.bit_length() + 7) // 8
+    if size < len(digest_info) + 11:
+        raise ValueError("RSA key is too small for RS256")
+    encoded = (
+        b"\x00\x01"
+        + b"\xff" * (size - len(digest_info) - 3)
+        + b"\x00"
+        + digest_info
+    )
+    signature = pow(int.from_bytes(encoded, "big"), private, modulus)
+    return signature.to_bytes(size, "big")
+
+
+def _load_gcp_credentials() -> dict:
+    raw = os.environ.get("GCP_CREDITS_ADC_JSON", "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise RuntimeError("GCP_CREDITS_ADC_JSON is invalid JSON") from error
+        if not isinstance(data, dict):
+            raise RuntimeError("GCP_CREDITS_ADC_JSON must be a JSON object")
+        return data
+    path = (
+        os.environ.get("GCP_CREDITS_CREDENTIALS_PATH", "").strip()
+        or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    )
+    if not path:
+        path = str(
+            Path.home() / ".config/gcloud/application_default_credentials.json"
+        )
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise RuntimeError(
+            "GCP API credentials not configured "
+            "(set GCP_CREDITS_ADC_JSON or GOOGLE_APPLICATION_CREDENTIALS)"
+        ) from error
+    except OSError as error:
+        raise RuntimeError(f"GCP API credentials unreadable: {error}") from error
+    except json.JSONDecodeError as error:
+        raise RuntimeError("GCP API credentials JSON is invalid") from error
+    if not isinstance(data, dict):
+        raise RuntimeError("GCP API credentials must be a JSON object")
+    return data
+
+
+def _credential_cache_key(credentials: dict) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            credentials, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _oauth_token_request(
+    form: dict, *, token_uri: str = GCP_OAUTH_TOKEN_URL
+) -> dict:
+    data = urllib.parse.urlencode(form).encode("utf-8")
+    request = urllib.request.Request(
+        token_uri,
+        data=data,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(
+                response.read().decode("utf-8", errors="replace")
+            )
+    except urllib.error.HTTPError as error:
+        detail = ""
+        try:
+            parsed = json.loads(error.read().decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                detail = str(
+                    parsed.get("error_description")
+                    or parsed.get("error")
+                    or ""
+                )
+        except Exception:
+            detail = ""
+        raise RuntimeError(
+            f"GCP OAuth token request failed: HTTP {error.code}"
+            + (f" ({detail[:160]})" if detail else "")
+        ) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        reason = getattr(error, "reason", error)
+        raise RuntimeError(f"GCP OAuth token request failed: {reason}") from error
+    except json.JSONDecodeError as error:
+        raise RuntimeError("GCP OAuth token response was invalid JSON") from error
+    if not isinstance(payload, dict) or not payload.get("access_token"):
+        raise RuntimeError("GCP OAuth token response is missing access_token")
+    return payload
+
+
+def _get_gcp_access_token() -> tuple[str, str]:
+    credentials = _load_gcp_credentials()
+    cache_key = _credential_cache_key(credentials)
+    now = time.time()
+    cached = _TOKEN_CACHE.get(cache_key)
+    cred_type = str(credentials.get("type") or "").strip()
+    if cached and cached[1] > now + 60:
+        return cached[0], cred_type
+    if cred_type == "authorized_user":
+        if any(
+            not credentials.get(key)
+            for key in ("client_id", "client_secret", "refresh_token")
+        ):
+            raise RuntimeError("authorized_user credentials are incomplete")
+        payload = _oauth_token_request(
+            {
+                "client_id": credentials["client_id"],
+                "client_secret": credentials["client_secret"],
+                "refresh_token": credentials["refresh_token"],
+                "grant_type": "refresh_token",
+            }
+        )
+    elif cred_type == "service_account":
+        client_email = str(credentials.get("client_email") or "").strip()
+        private_key = str(credentials.get("private_key") or "")
+        if not client_email or not private_key:
+            raise RuntimeError("service_account credentials are incomplete")
+        token_uri = str(
+            credentials.get("token_uri") or GCP_OAUTH_TOKEN_URL
+        ).strip()
+        header = {"alg": "RS256", "typ": "JWT"}
+        if credentials.get("private_key_id"):
+            header["kid"] = str(credentials["private_key_id"])
+        issued_at = int(now)
+        claims = {
+            "iss": client_email,
+            "scope": GCP_SCOPE,
+            "aud": token_uri,
+            "iat": issued_at,
+            "exp": issued_at + 3600,
+        }
+        signing_input = (
+            _base64url(
+                json.dumps(header, separators=(",", ":")).encode("utf-8")
+            )
+            + "."
+            + _base64url(
+                json.dumps(claims, separators=(",", ":")).encode("utf-8")
+            )
+        ).encode("ascii")
+        try:
+            signature = _rsa_sign_sha256(private_key, signing_input)
+        except ValueError as error:
+            raise RuntimeError(
+                f"service_account private key is invalid: {error}"
+            ) from error
+        assertion = (
+            signing_input.decode("ascii") + "." + _base64url(signature)
+        )
+        payload = _oauth_token_request(
+            {
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": assertion,
+            },
+            token_uri=token_uri,
+        )
+    else:
+        raise RuntimeError(
+            f"unsupported GCP credential type: {cred_type or 'missing'}"
+        )
+    token = str(payload["access_token"])
+    try:
+        expires_in = float(payload.get("expires_in") or 3600)
+    except (TypeError, ValueError):
+        expires_in = 3600.0
+    _TOKEN_CACHE.clear()
+    _TOKEN_CACHE[cache_key] = (token, now + max(60.0, expires_in))
+    return token, cred_type
+
+
+def _gcp_json_request(
+    url: str,
+    *,
+    token: str,
+    method: str = "GET",
+    payload: dict | None = None,
+    headers: dict | None = None,
+    timeout: float = 45,
+) -> dict:
+    request_headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    if headers:
+        request_headers.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        request_headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        url, data=data, headers=request_headers, method=method
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as error:
+        message = ""
+        try:
+            parsed = json.loads(
+                error.read().decode("utf-8", errors="replace")
+            )
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict):
+                    message = str(err.get("message") or err.get("status") or "")
+                elif isinstance(err, str):
+                    message = err
+        except Exception:
+            message = ""
+        raise RuntimeError(
+            f"GCP API HTTP {error.code}"
+            + (f": {message[:300]}" if message else "")
+        ) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        reason = getattr(error, "reason", error)
+        raise RuntimeError(f"GCP API request failed: {reason}") from error
+    if not body.strip():
+        return {}
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("GCP API returned invalid JSON") from error
+    if not isinstance(parsed, dict):
+        raise RuntimeError("GCP API returned a non-object response")
+    return parsed
+
+
+def _parse_non_negative_float(value, field: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError(f"{field} must be a number") from error
+    if not math.isfinite(number) or number < 0:
+        raise RuntimeError(f"{field} must be a non-negative finite number")
+    return number
+
+
+def _validate_api_target(target: dict) -> dict:
+    mode = _account_mode(target)
+    if mode not in API_MODES:
+        raise RuntimeError(f"unsupported gcp-credits mode: {mode}")
+    bigquery = target.get("bigquery")
+    if not isinstance(bigquery, dict):
+        if mode == "api":
+            raise RuntimeError(
+                "gcp-credits mode 'api' requires a 'bigquery' billing export "
+                "source; public Cloud Billing and Budgets APIs do not expose "
+                "promo credit balances or expiries"
+            )
+        raise RuntimeError("gcp-credits api/bigquery account requires bigquery config")
+    project = str(bigquery.get("project") or "").strip()
+    dataset = str(bigquery.get("dataset") or "").strip()
+    table = str(bigquery.get("table") or "").strip()
+    if not _BQ_PROJECT_RE.match(project):
+        raise RuntimeError("bigquery.project is invalid")
+    if not _BQ_DATASET_RE.match(dataset):
+        raise RuntimeError("bigquery.dataset is invalid")
+    if not _BQ_TABLE_RE.match(table):
+        raise RuntimeError("bigquery.table is invalid")
+    credits_column = str(bigquery.get("credits_column") or "credits").strip()
+    if not _BQ_COLUMN_RE.match(credits_column):
+        raise RuntimeError("bigquery.credits_column is invalid")
+    quota_project = str(bigquery.get("quota_project") or "").strip()
+    if quota_project and not _BQ_PROJECT_RE.match(quota_project):
+        raise RuntimeError("bigquery.quota_project is invalid")
+    location = str(bigquery.get("location") or "").strip()
+    if location and not re.match(r"^[A-Za-z0-9_-]{2,32}$", location):
+        raise RuntimeError("bigquery.location is invalid")
+    account_baseline = _utc_datetime(bigquery.get("baseline_at"))
+    grants_raw = target.get("grants")
+    if not isinstance(grants_raw, list) or not grants_raw:
+        raise RuntimeError("gcp-credits api/bigquery account requires grants")
+    grants: list[dict] = []
+    seen_ids: set[str] = set()
+    for index, raw_grant in enumerate(grants_raw):
+        if not isinstance(raw_grant, dict):
+            raise RuntimeError(f"grant {index + 1} must be an object")
+        grant_id = (
+            str(raw_grant.get("id") or f"grant-{index + 1}").strip()
+            or f"grant-{index + 1}"
+        )
+        if grant_id in seen_ids:
+            raise RuntimeError(f"duplicate grant id: {grant_id}")
+        seen_ids.add(grant_id)
+        display_name = str(raw_grant.get("display_name") or grant_id)
+        has_value = raw_grant.get("value") is not None
+        has_remaining = raw_grant.get("remaining") is not None
+        if not has_value and not has_remaining:
+            raise RuntimeError(f"grant {grant_id} needs value or remaining")
+        value = (
+            _parse_non_negative_float(
+                raw_grant.get("value"), f"grant {grant_id} value"
+            )
+            if has_value
+            else None
+        )
+        remaining = (
+            _parse_non_negative_float(
+                raw_grant.get("remaining"), f"grant {grant_id} remaining"
+            )
+            if has_remaining
+            else value
+        )
+        if value is None:
+            value = remaining
+        start_time = _utc_datetime(raw_grant.get("start_time"))
+        end_time = _utc_datetime(
+            raw_grant.get("end_time")
+            or raw_grant.get("expires_at")
+            or raw_grant.get("expiry")
+        )
+        baseline_at = _utc_datetime(
+            raw_grant.get("remaining_at")
+            or raw_grant.get("baseline_at")
+            or account_baseline
+        )
+        if baseline_at is None:
+            baseline_at = start_time
+        if baseline_at is None:
+            raise RuntimeError(
+                f"grant {grant_id} needs remaining_at, baseline_at, or start_time"
+            )
+        match = raw_grant.get("match")
+        if match is None:
+            match = {}
+            for source_key, match_key in (
+                ("credit_id", "id"),
+                ("credit_name", "name"),
+                ("credit_full_name", "full_name"),
+                ("credit_type", "type"),
+            ):
+                if raw_grant.get(source_key):
+                    match[match_key] = raw_grant[source_key]
+        if not isinstance(match, dict):
+            raise RuntimeError(f"grant {grant_id} match must be an object")
+        normalized_match: dict[str, list[str]] = {}
+        for key in _BQ_MATCH_FIELDS:
+            if key not in match or match[key] in (None, ""):
+                continue
+            raw_values = match[key]
+            values = raw_values if isinstance(raw_values, list) else [raw_values]
+            cleaned: list[str] = []
+            for item in values:
+                text = str(item).strip()
+                if text and text not in cleaned:
+                    cleaned.append(text)
+            if cleaned:
+                normalized_match[key] = cleaned
+        if not normalized_match:
+            raise RuntimeError(
+                f"grant {grant_id} needs a match filter (id/name/full_name/type) "
+                "or credit_id/credit_name/credit_full_name/credit_type"
+            )
+        grants.append(
+            {
+                "id": grant_id,
+                "display_name": display_name,
+                "value": value,
+                "remaining": remaining,
+                "baseline_at": baseline_at,
+                "start_time": start_time,
+                "end_time": end_time,
+                "match": normalized_match,
+                "active": raw_grant.get("active") is not False,
+            }
+        )
+    return {
+        "mode": mode,
+        "billing_account": str(target.get("billing_account") or "").strip(),
+        "project": str(target.get("project") or "").strip(),
+        "currency": str(target.get("currency") or "").strip(),
+        "console_url": str(target.get("console_url") or "").strip(),
+        "bigquery": {
+            "project": project,
+            "dataset": dataset,
+            "table": table,
+            "credits_column": credits_column,
+            "quota_project": quota_project,
+            "location": location,
+        },
+        "grants": grants,
+    }
+
+
+def _billing_account_metadata(billing_account: str, token: str) -> dict:
+    account_id = str(billing_account or "").strip()
+    if not _BILLING_ACCOUNT_ID_RE.match(account_id):
+        raise RuntimeError("billing_account must be a 6-6-6 billing account ID")
+    payload = _gcp_json_request(
+        f"{CLOUD_BILLING_API_URL}/billingAccounts/"
+        + urllib.parse.quote(account_id, safe=""),
+        token=token,
+    )
+    return {
+        "currency": str(payload.get("currencyCode") or "").strip(),
+        "open": payload.get("open"),
+    }
+
+
+def _sql_timestamp_literal(value: datetime) -> str:
+    return (
+        "TIMESTAMP('"
+        + value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
+        + "')"
+    )
+
+
+def _build_bigquery_query(parsed: dict) -> tuple[str, list[dict], list[str]]:
+    bigquery = parsed["bigquery"]
+    grants = parsed["grants"]
+    table_ref = (
+        f"`{bigquery['project']}.{bigquery['dataset']}.{bigquery['table']}`"
+    )
+    credits_column = bigquery["credits_column"]
+    parameters: list[dict] = []
+    param_counter = 0
+
+    def add_string_param(value: str) -> str:
+        nonlocal param_counter
+        name = f"p{param_counter}"
+        param_counter += 1
+        parameters.append(
+            {
+                "name": name,
+                "parameterType": {"type": "STRING"},
+                "parameterValue": {"value": value},
+            }
+        )
+        return name
+
+    earliest = min(grant["baseline_at"] for grant in grants)
+    select_parts: list[str] = []
+    aliases: list[str] = []
+    for index, grant in enumerate(grants):
+        conditions = [
+            "t.`usage_start_time` >= "
+            + _sql_timestamp_literal(grant["baseline_at"])
+        ]
+        for key, column_name in _BQ_MATCH_FIELDS.items():
+            values = grant["match"].get(key)
+            if not values:
+                continue
+            column = f"c.`{column_name}`"
+            if len(values) == 1:
+                placeholder = add_string_param(values[0])
+                conditions.append(f"{column} = @{placeholder}")
+            else:
+                placeholders = [add_string_param(value) for value in values]
+                conditions.append(
+                    f"{column} IN ({', '.join('@' + p for p in placeholders)})"
+                )
+        alias = f"g{index}"
+        select_parts.append(
+            "IFNULL(SUM(CASE WHEN "
+            + " AND ".join(conditions)
+            + f" THEN -c.`amount` ELSE 0 END), 0) AS `{alias}`"
+        )
+        aliases.append(alias)
+    sql = (
+        "SELECT\n  "
+        + ",\n  ".join(select_parts)
+        + f"\nFROM {table_ref} AS t, UNNEST(t.`{credits_column}`) AS c\n"
+        + "WHERE t.`usage_start_time` >= " + _sql_timestamp_literal(earliest)
+    )
+    return sql, parameters, aliases
+
+
+def _bigquery_rows(response: dict) -> list[dict]:
+    schema = response.get("schema")
+    fields: list[str] = []
+    if isinstance(schema, dict) and isinstance(schema.get("fields"), list):
+        for field in schema["fields"]:
+            if isinstance(field, dict) and field.get("name"):
+                fields.append(str(field["name"]))
+    rows: list[dict] = []
+    raw_rows = response.get("rows")
+    if not isinstance(raw_rows, list):
+        return rows
+    for raw_row in raw_rows:
+        cells = raw_row.get("f") if isinstance(raw_row, dict) else None
+        if not isinstance(cells, list):
+            continue
+        row: dict = {}
+        for index, cell in enumerate(cells):
+            if index >= len(fields):
+                break
+            row[fields[index]] = cell.get("v") if isinstance(cell, dict) else None
+        rows.append(row)
+    return rows
+
+
+def _bigquery_query(
+    sql: str,
+    parameters: list[dict],
+    *,
+    project: str,
+    token: str,
+    quota_project: str = "",
+    location: str = "",
+) -> list[dict]:
+    if not _BQ_PROJECT_RE.match(str(project or "")):
+        raise RuntimeError("bigquery.project is invalid")
+    project_path = urllib.parse.quote(project, safe="")
+    headers: dict[str, str] = {}
+    if quota_project:
+        headers["x-goog-user-project"] = quota_project
+    payload: dict = {
+        "query": sql,
+        "useLegacySql": False,
+        "timeoutMs": 30000,
+        "maxResults": 100,
+    }
+    if parameters:
+        payload["queryParameters"] = parameters
+    if location:
+        payload["location"] = location
+    response = _gcp_json_request(
+        f"{BIGQUERY_API_URL}/projects/{project_path}/queries",
+        token=token,
+        method="POST",
+        payload=payload,
+        headers=headers,
+    )
+    job_id = ""
+    job_location = location
+    if isinstance(response.get("jobReference"), dict):
+        job_id = str(response["jobReference"].get("jobId") or "")
+        job_location = str(
+            response["jobReference"].get("location") or job_location
+        )
+    if response.get("jobComplete") is False and job_id:
+        for _ in range(10):
+            query = {"timeoutMs": 10000, "maxResults": 100}
+            if job_location:
+                query["location"] = job_location
+            response = _gcp_json_request(
+                f"{BIGQUERY_API_URL}/projects/{project_path}/queries/"
+                + urllib.parse.quote(job_id, safe="")
+                + "?"
+                + urllib.parse.urlencode(query),
+                token=token,
+                headers=headers,
+            )
+            if response.get("jobComplete") is not False:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("BigQuery query did not complete in time")
+    rows = _bigquery_rows(response)
+    page_token = response.get("pageToken")
+    while page_token and job_id:
+        query = {
+            "timeoutMs": 10000,
+            "maxResults": 100,
+            "pageToken": str(page_token),
+        }
+        if job_location:
+            query["location"] = job_location
+        response = _gcp_json_request(
+            f"{BIGQUERY_API_URL}/projects/{project_path}/queries/"
+            + urllib.parse.quote(job_id, safe="")
+            + "?"
+            + urllib.parse.urlencode(query),
+            token=token,
+            headers=headers,
+        )
+        rows.extend(_bigquery_rows(response))
+        page_token = response.get("pageToken")
+    return rows
+
+
+def fetch_api_credits(
+    target: dict, *, now: datetime | None = None
+) -> dict:
+    """Compute live credit balances from declarative grants plus BigQuery export.
+
+    Public Cloud Billing and Budgets APIs expose account metadata and budget
+    config only; promo credit remaining balances and expiries are not exposed.
+    BigQuery billing export exposes per-line-item credit consumption
+    (`credits.amount` and credit identifiers), so each declarative grant starts
+    from its captured baseline remaining balance and subtracts live consumption
+    since that baseline timestamp.
+    """
+    now_dt = _utc_datetime(now) or utc_now()
+    parsed = _validate_api_target(target)
+    token, credential_type = _get_gcp_access_token()
+    currency = parsed["currency"]
+    billing_account = parsed["billing_account"]
+    if parsed["mode"] == "api":
+        if not billing_account:
+            raise RuntimeError("gcp-credits api mode requires billing_account")
+        metadata = _billing_account_metadata(billing_account, token)
+        account_currency = str(metadata.get("currency") or "").strip()
+        if account_currency:
+            if currency and currency.upper() != account_currency.upper():
+                raise RuntimeError(
+                    "configured currency does not match billing account currency"
+                )
+            currency = account_currency
+    elif not currency and billing_account:
+        metadata = _billing_account_metadata(billing_account, token)
+        currency = str(metadata.get("currency") or "").strip()
+    if not currency:
+        raise RuntimeError("gcp-credits account currency is required")
+    bigquery = parsed["bigquery"]
+    quota_project = bigquery.get("quota_project") or (
+        bigquery["project"] if credential_type == "authorized_user" else ""
+    )
+    sql, parameters, aliases = _build_bigquery_query(parsed)
+    rows = _bigquery_query(
+        sql,
+        parameters,
+        project=bigquery["project"],
+        token=token,
+        quota_project=quota_project,
+        location=bigquery.get("location") or "",
+    )
+    row = rows[0] if rows else {}
+    credits: list[dict] = []
+    total_remaining = 0.0
+    for index, grant in enumerate(parsed["grants"]):
+        try:
+            consumed = float(row.get(aliases[index]) or 0.0)
+        except (TypeError, ValueError):
+            consumed = 0.0
+        if not math.isfinite(consumed):
+            consumed = 0.0
+        remaining = grant["remaining"] - consumed
+        if remaining < 0:
+            remaining = 0.0
+        if grant["value"] and remaining > grant["value"]:
+            remaining = grant["value"]
+        remaining = round(remaining, 6)
+        total_remaining += remaining
+        credit = {
+            "name": grant["id"],
+            "display_name": grant["display_name"],
+            "remaining": remaining,
+            "value": grant["value"],
+            "currency": currency,
+            "active": bool(grant.get("active", True)),
+        }
+        if grant["start_time"] is not None:
+            credit["start_time"] = grant["start_time"].isoformat()
+        if grant["end_time"] is not None:
+            credit["end_time"] = grant["end_time"].isoformat()
+        credits.append(credit)
+    console_url = parsed["console_url"] or _console_url(
+        billing_account, parsed["project"]
+    )
+    return {
+        "ok": True,
+        "checked_at": now_dt.isoformat(),
+        "currency": currency,
+        "total_remaining": round(total_remaining, 6),
+        "credits": credits,
+        "console_url": console_url,
+        "billing_account": billing_account,
+        "project": parsed["project"],
+    }
 
 
 def format_money(amount: float, currency: str = "") -> str:
@@ -1337,6 +2192,7 @@ def _account_from_payload(
     return {
         "id": str(target.get("id") or "primary"),
         "label": str(target.get("label") or target.get("id") or "Primary"),
+        "mode": _account_mode(target),
         "billing_account": billing,
         "project": project,
         "checked_at": payload.get("checked_at") or checked_at,
@@ -1356,6 +2212,7 @@ def _error_account(target: dict, checked_at: str, error: Exception) -> dict:
     return {
         "id": str(target.get("id") or "account"),
         "label": str(target.get("label") or target.get("id") or "Account"),
+        "mode": _account_mode(target),
         "billing_account": billing,
         "project": project,
         "checked_at": checked_at,
@@ -1475,6 +2332,7 @@ def run_once(
                 "url": CREDITS_URL,
                 "billing_account": DEFAULT_BILLING_ACCOUNT,
                 "project": DEFAULT_PROJECT,
+                "mode": SCRAPER_MODE,
             }
             accounts = [
                 _account_from_payload(target, payload, current.isoformat())
@@ -1490,19 +2348,18 @@ def run_once(
         resolved_targets = targets if targets is not None else load_targets()
         accounts = []
         for index, raw_target in enumerate(resolved_targets):
-            if isinstance(raw_target, str):
-                raw_target = {"url": raw_target}
-            if not isinstance(raw_target, dict):
+            target = _normalize_target(raw_target, index, SCRAPER_MODE)
+            if target is None:
                 continue
-            target = {
-                "id": str(raw_target.get("id") or f"account-{index + 1}"),
-                "label": str(raw_target.get("label") or f"Account {index + 1}"),
-                "url": str(raw_target.get("url") or CREDITS_URL),
-                "billing_account": str(raw_target.get("billing_account") or ""),
-                "project": str(raw_target.get("project") or ""),
-            }
+            if target["mode"] == SCRAPER_MODE and not target["url"]:
+                target["url"] = CREDITS_URL
             try:
-                if fetch_fn is not None:
+                mode = _account_mode(target)
+                if mode in API_MODES:
+                    payload = fetch_api_credits(target, now=current)
+                elif mode != SCRAPER_MODE:
+                    raise RuntimeError(f"unsupported gcp-credits mode: {mode}")
+                elif fetch_fn is not None:
                     payload = fetch_credits(lambda t=target: fetch_fn(t))
                 else:
                     payload = fetch_credits(url=target["url"])

@@ -1,4 +1,8 @@
+import base64
+import hashlib
+import json
 import os
+import random
 import sys
 import tempfile
 import unittest
@@ -82,6 +86,141 @@ def snapshot_entry(at, balance, account_id="primary", currency="SGD"):
         "currency": currency,
         "total_remaining": balance,
     }
+
+
+def _der_length(length: int) -> bytes:
+    if length < 0x80:
+        return bytes([length])
+    raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def _der_int(value: int) -> bytes:
+    raw = value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return b"\x02" + _der_length(len(raw)) + raw
+
+
+def _is_probable_prime(candidate: int, rng: random.Random) -> bool:
+    if candidate < 2:
+        return False
+    for prime in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if candidate % prime == 0:
+            return candidate == prime
+    d = candidate - 1
+    shifts = 0
+    while d % 2 == 0:
+        shifts += 1
+        d //= 2
+    for _ in range(10):
+        base = rng.randrange(2, candidate - 1)
+        value = pow(base, d, candidate)
+        if value in (1, candidate - 1):
+            continue
+        for _ in range(shifts - 1):
+            value = pow(value, 2, candidate)
+            if value == candidate - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _test_rsa_pem(bits: int = 512, seed: int = 42):
+    rng = random.Random(seed)
+    exponent = 65537
+    half = bits // 2
+    while True:
+        p = rng.getrandbits(half) | (1 << (half - 1)) | 1
+        q = rng.getrandbits(half) | (1 << (half - 1)) | 1
+        if p == q:
+            continue
+        if not (_is_probable_prime(p, rng) and _is_probable_prime(q, rng)):
+            continue
+        phi = (p - 1) * (q - 1)
+        if phi % exponent == 0:
+            continue
+        private = pow(exponent, -1, phi)
+        modulus = p * q
+        values = [
+            0,
+            modulus,
+            exponent,
+            private,
+            p,
+            q,
+            private % (p - 1),
+            private % (q - 1),
+            pow(q, -1, p),
+        ]
+        pkcs1_body = b"".join(_der_int(value) for value in values)
+        pkcs1 = b"\x30" + _der_length(len(pkcs1_body)) + pkcs1_body
+        oid = bytes.fromhex("06092a864886f70d010101")
+        algorithm = b"\x30" + _der_length(len(oid) + 2) + oid + b"\x05\x00"
+        octet = b"\x04" + _der_length(len(pkcs1)) + pkcs1
+        pkcs8_body = _der_int(0) + algorithm + octet
+        pkcs8 = b"\x30" + _der_length(len(pkcs8_body)) + pkcs8_body
+        encoded = base64.b64encode(pkcs8).decode("ascii")
+        lines = [encoded[i : i + 64] for i in range(0, len(encoded), 64)]
+        header = "-----BEGIN " + "PRIVATE KEY-----"
+        footer = "-----END " + "PRIVATE KEY-----"
+        pkcs1_encoded = base64.b64encode(pkcs1).decode("ascii")
+        pkcs1_lines = [
+            pkcs1_encoded[i : i + 64] for i in range(0, len(pkcs1_encoded), 64)
+        ]
+        pkcs1_header = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        pkcs1_footer = "-----END " + "RSA PRIVATE KEY-----"
+        return (
+            "\n".join([header, *lines, footer]),
+            "\n".join([pkcs1_header, *pkcs1_lines, pkcs1_footer]),
+            modulus,
+            exponent,
+            private,
+        )
+
+
+def api_target(mode="api", **overrides):
+    target = {
+        "id": "primary",
+        "label": "Primary",
+        "mode": mode,
+        "billing_account": "AAAAAA-BBBBBB-CCCCCC",
+        "project": "demo-project-123456",
+        "currency": "SGD",
+        "bigquery": {
+            "project": "demo-project-123456",
+            "dataset": "billing_export",
+            "table": "gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC",
+        },
+        "grants": [
+            {
+                "id": "trial",
+                "display_name": "GCP Free Credit",
+                "value": 384.83,
+                "remaining": 147.017241,
+                "remaining_at": "2027-01-02T13:09:46Z",
+                "start_time": "2026-11-04T08:00:00Z",
+                "end_time": "2027-02-03T11:54:24Z",
+                "credit_name": "Free trial credit",
+            },
+            {
+                "id": "monthly-a",
+                "display_name": "Google Developer Program premium benefit - CREDIT_TYPE_MONTHLY",
+                "value": 12.83,
+                "remaining": 8.839534,
+                "remaining_at": "2027-01-02T13:09:46Z",
+                "start_time": "2026-11-29T08:00:00Z",
+                "end_time": "2027-11-29T13:35:19Z",
+                "match": {
+                    "id": ["monthly-a", "monthly-a-alt"],
+                    "type": "CREDIT_TYPE_MONTHLY",
+                },
+            },
+        ],
+    }
+    target.update(overrides)
+    return target
 
 
 class GcpCreditsTests(unittest.TestCase):
@@ -1144,6 +1283,559 @@ class GcpCreditsTests(unittest.TestCase):
         self.assertEqual(
             gcp_credits.account_expiry(account),
             datetime(2027, 2, 1, tzinfo=timezone.utc),
+        )
+
+
+class GcpCreditsApiModeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.old_state = gcp_credits.STATE_DIR
+        gcp_credits.STATE_DIR = self.root
+        self.addCleanup(setattr, gcp_credits, "STATE_DIR", self.old_state)
+        gcp_credits._TOKEN_CACHE.clear()
+        self.addCleanup(gcp_credits._TOKEN_CACHE.clear)
+
+    def test_config_path_and_json_support_mixed_modes_and_defaults(self):
+        config = {
+            "version": 1,
+            "mode": "scraper",
+            "accounts": [
+                api_target(mode="bigquery"),
+                {
+                    "id": "secondary",
+                    "label": "Second account",
+                    "mode": "scraper",
+                    "url": "http://127.0.0.1:9322/credits",
+                    "billing_account": "DDDDDD-EEEEEE-FFFFFF",
+                    "currency": "EUR",
+                },
+            ],
+        }
+        path = self.root / "gcp-credits.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GCP_CREDITS_CONFIG_PATH": str(path),
+                "GCP_CREDITS_CONFIG_JSON": "",
+            },
+            clear=False,
+        ):
+            targets = gcp_credits.load_targets()
+        self.assertEqual([t["mode"] for t in targets], ["bigquery", "scraper"])
+        self.assertEqual(targets[0]["bigquery"]["dataset"], "billing_export")
+        self.assertEqual(len(targets[0]["grants"]), 2)
+        self.assertEqual(targets[1]["url"], "http://127.0.0.1:9322/credits")
+
+        inherited = api_target()
+        inherited.pop("mode")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GCP_CREDITS_CONFIG_PATH": "",
+                "GCP_CREDITS_CONFIG_JSON": json.dumps(
+                    {"mode": "api", "accounts": [inherited]}
+                ),
+            },
+            clear=False,
+        ):
+            targets = gcp_credits.load_targets()
+        self.assertEqual(targets[0]["mode"], "api")
+        self.assertEqual(targets[0]["grants"][0]["id"], "trial")
+
+    def test_api_mode_requires_bigquery_export_and_validates_grants(self):
+        target = api_target(mode="api")
+        target.pop("bigquery")
+        with self.assertRaisesRegex(
+            RuntimeError, "public Cloud Billing and Budgets APIs do not expose"
+        ):
+            gcp_credits.fetch_api_credits(target)
+
+        unsafe = api_target()
+        unsafe["bigquery"]["table"] = "bad table; DROP TABLE x"
+        with self.assertRaisesRegex(RuntimeError, "bigquery.table is invalid"):
+            gcp_credits.fetch_api_credits(unsafe)
+
+        missing_match = api_target()
+        missing_match["grants"] = [
+            {
+                "id": "unmatched",
+                "value": 10.0,
+                "remaining_at": "2027-01-01T00:00:00Z",
+                "end_time": "2027-02-01T00:00:00Z",
+            }
+        ]
+        with self.assertRaisesRegex(RuntimeError, "match filter"):
+            gcp_credits.fetch_api_credits(missing_match)
+
+        missing_baseline = api_target()
+        missing_baseline["grants"] = [
+            {
+                "id": "no-baseline",
+                "value": 10.0,
+                "match": {"name": "Free trial credit"},
+            }
+        ]
+        with self.assertRaisesRegex(RuntimeError, "remaining_at, baseline_at"):
+            gcp_credits.fetch_api_credits(missing_baseline)
+
+    def test_authorized_user_api_mode_subtracts_bigquery_credit_usage(self):
+        target = api_target(mode="api")
+        calls = []
+
+        def fake_json_request(
+            url, *, token, method="GET", payload=None, headers=None, timeout=45
+        ):
+            calls.append(
+                {
+                    "url": url,
+                    "method": method,
+                    "payload": payload,
+                    "headers": headers or {},
+                    "token": token,
+                }
+            )
+            if url == (
+                "https://cloudbilling.googleapis.com/v1/billingAccounts/"
+                "AAAAAA-BBBBBB-CCCCCC"
+            ):
+                return {
+                    "name": "billingAccounts/AAAAAA-BBBBBB-CCCCCC",
+                    "currencyCode": "SGD",
+                    "open": True,
+                }
+            if url == (
+                "https://bigquery.googleapis.com/bigquery/v2/projects/"
+                "demo-project-123456/queries"
+            ):
+                return {
+                    "jobComplete": True,
+                    "schema": {
+                        "fields": [{"name": "g0"}, {"name": "g1"}]
+                    },
+                    "rows": [{"f": [{"v": "10.5"}, {"v": "2.25"}]}],
+                }
+            raise AssertionError(f"unexpected URL: {url}")
+
+        credentials = {
+            "type": "authorized_user",
+            "client_id": "cid",
+            "client_secret": "csecret",
+            "refresh_token": "rtoken",
+        }
+        with mock.patch.dict(
+            os.environ,
+            {"GCP_CREDITS_ADC_JSON": json.dumps(credentials)},
+            clear=False,
+        ), mock.patch.object(
+            gcp_credits,
+            "_oauth_token_request",
+            return_value={"access_token": "test-token", "expires_in": 3600},
+        ) as token_mock, mock.patch.object(
+            gcp_credits,
+            "_gcp_json_request",
+            side_effect=fake_json_request,
+        ):
+            payload = gcp_credits.fetch_api_credits(
+                target, now=datetime(2027, 1, 2, 14, tzinfo=timezone.utc)
+            )
+            self.assertEqual(token_mock.call_count, 1)
+            token_mock.reset_mock()
+            second = gcp_credits.fetch_api_credits(
+                target, now=datetime(2027, 1, 2, 15, tzinfo=timezone.utc)
+            )
+            token_mock.assert_not_called()
+        self.assertEqual(token_mock.call_args, None)
+        self.assertEqual(payload["currency"], "SGD")
+        expected_total = round((147.017241 - 10.5) + (8.839534 - 2.25), 6)
+        self.assertEqual(payload["total_remaining"], expected_total)
+        self.assertEqual(second["total_remaining"], expected_total)
+        credits = {credit["name"]: credit for credit in payload["credits"]}
+        self.assertEqual(
+            credits["trial"]["remaining"], round(147.017241 - 10.5, 6)
+        )
+        self.assertEqual(
+            credits["monthly-a"]["remaining"], round(8.839534 - 2.25, 6)
+        )
+        self.assertEqual(
+            credits["trial"]["end_time"], "2027-02-03T11:54:24+00:00"
+        )
+        self.assertEqual(
+            credits["monthly-a"]["end_time"], "2027-11-29T13:35:19+00:00"
+        )
+        self.assertIn(
+            "AAAAAA-BBBBBB-CCCCCC/credits?project=demo-project-123456",
+            payload["console_url"],
+        )
+        billing_calls = [
+            call
+            for call in calls
+            if call["url"].startswith(gcp_credits.CLOUD_BILLING_API_URL)
+        ]
+        self.assertEqual(len(billing_calls), 2)
+        self.assertEqual(billing_calls[0]["method"], "GET")
+        query_calls = [
+            call for call in calls if call["url"].endswith("/queries")
+        ]
+        self.assertEqual(len(query_calls), 2)
+        query_payload = query_calls[0]["payload"]
+        sql = query_payload["query"]
+        self.assertIn(
+            "`demo-project-123456.billing_export."
+            "gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC`",
+            sql,
+        )
+        self.assertIn("UNNEST(t.`credits`)", sql)
+        self.assertIn("c.`name` = @p0", sql)
+        self.assertIn("c.`id` IN (@p1, @p2)", sql)
+        self.assertIn("c.`type` = @p3", sql)
+        self.assertIn("TIMESTAMP('2027-01-02 13:09:46+00:00')", sql)
+        params = query_payload["queryParameters"]
+        self.assertEqual(
+            [(p["name"], p["parameterValue"]["value"]) for p in params],
+            [
+                ("p0", "Free trial credit"),
+                ("p1", "monthly-a"),
+                ("p2", "monthly-a-alt"),
+                ("p3", "CREDIT_TYPE_MONTHLY"),
+            ],
+        )
+        self.assertEqual(
+            query_calls[0]["headers"].get("x-goog-user-project"),
+            "demo-project-123456",
+        )
+
+    def test_api_mode_clamps_depleted_bucket_and_rejects_currency_mismatch(self):
+        mismatch = api_target(mode="api", currency="EUR")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GCP_CREDITS_ADC_JSON": json.dumps(
+                    {
+                        "type": "authorized_user",
+                        "client_id": "cid",
+                        "client_secret": "csecret",
+                        "refresh_token": "rtoken",
+                    }
+                )
+            },
+            clear=False,
+        ), mock.patch.object(
+            gcp_credits,
+            "_oauth_token_request",
+            return_value={"access_token": "test-token", "expires_in": 3600},
+        ), mock.patch.object(
+            gcp_credits,
+            "_gcp_json_request",
+            return_value={"currencyCode": "SGD", "open": True},
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "configured currency does not match"
+            ):
+                gcp_credits.fetch_api_credits(mismatch)
+
+        depleted = api_target(mode="bigquery")
+        depleted["billing_account"] = ""
+        depleted["grants"][0]["remaining"] = 5.0
+        depleted["grants"][1]["remaining"] = 2.0
+
+        def fake_query(url, *, token, method="GET", payload=None, headers=None, timeout=45):
+            if not url.endswith("/queries"):
+                raise AssertionError(f"unexpected URL: {url}")
+            return {
+                "jobComplete": True,
+                "schema": {"fields": [{"name": "g0"}, {"name": "g1"}]},
+                "rows": [{"f": [{"v": "8.0"}, {"v": "20.0"}]}],
+            }
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GCP_CREDITS_ADC_JSON": json.dumps(
+                    {
+                        "type": "authorized_user",
+                        "client_id": "cid",
+                        "client_secret": "csecret",
+                        "refresh_token": "rtoken",
+                    }
+                )
+            },
+            clear=False,
+        ), mock.patch.object(
+            gcp_credits,
+            "_oauth_token_request",
+            return_value={"access_token": "test-token", "expires_in": 3600},
+        ), mock.patch.object(
+            gcp_credits,
+            "_gcp_json_request",
+            side_effect=fake_query,
+        ):
+            payload = gcp_credits.fetch_api_credits(depleted)
+        self.assertEqual(payload["total_remaining"], 0.0)
+        self.assertEqual(
+            [credit["remaining"] for credit in payload["credits"]], [0.0, 0.0]
+        )
+
+    def test_run_once_bigquery_mode_tracks_multi_expiry_burn_without_login_attention(self):
+        now = datetime(2027, 1, 1, 0, tzinfo=timezone.utc)
+        earliest = now + timedelta(days=20)
+        later = now + timedelta(days=300)
+        target = {
+            "id": "primary",
+            "label": "Primary",
+            "mode": "bigquery",
+            "billing_account": "AAAAAA-BBBBBB-CCCCCC",
+            "project": "demo-project-123456",
+            "currency": "SGD",
+            "bigquery": {
+                "project": "demo-project-123456",
+                "dataset": "billing_export",
+                "table": "gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC",
+            },
+            "grants": [
+                {
+                    "id": "early",
+                    "display_name": "Early credit",
+                    "value": 300.0,
+                    "remaining": 200.0,
+                    "remaining_at": now.isoformat(),
+                    "end_time": earliest.isoformat(),
+                    "match": {"name": "Early credit"},
+                },
+                {
+                    "id": "later",
+                    "display_name": "Later credit",
+                    "value": 100.0,
+                    "remaining": 50.0,
+                    "remaining_at": now.isoformat(),
+                    "end_time": later.isoformat(),
+                    "match": {"name": "Later credit"},
+                },
+            ],
+        }
+
+        def fake_fetch(t, *, now=None):
+            return {
+                "ok": True,
+                "checked_at": now.isoformat() if now else "",
+                "currency": "SGD",
+                "total_remaining": fake_fetch.early + fake_fetch.late,
+                "credits": [
+                    {
+                        "name": "early",
+                        "display_name": "Early credit",
+                        "remaining": fake_fetch.early,
+                        "value": 300.0,
+                        "currency": "SGD",
+                        "end_time": earliest.isoformat(),
+                        "active": True,
+                    },
+                    {
+                        "name": "later",
+                        "display_name": "Later credit",
+                        "remaining": fake_fetch.late,
+                        "value": 100.0,
+                        "currency": "SGD",
+                        "end_time": later.isoformat(),
+                        "active": True,
+                    },
+                ],
+            }
+
+        fake_fetch.early = 200.0
+        fake_fetch.late = 50.0
+        notify = mock.Mock(return_value=True)
+        with mock.patch.object(
+            gcp_credits, "fetch_api_credits", side_effect=fake_fetch
+        ):
+            state = gcp_credits.run_once(
+                now=now,
+                notify_fn=notify,
+                threshold=50.0,
+                targets=[target],
+            )
+            self.assertEqual(state["errors"], [])
+            self.assertEqual(len(state["accounts"]), 1)
+            self.assertEqual(state["accounts"][0]["mode"], "bigquery")
+            self.assertEqual(
+                gcp_credits._login_attention_items(state["accounts"]), []
+            )
+            later_now = now + timedelta(days=2)
+            fake_fetch.early = 160.0
+            fake_fetch.late = 50.0
+            state = gcp_credits.run_once(
+                now=later_now,
+                notify_fn=notify,
+                threshold=50.0,
+                targets=[target],
+            )
+        self.assertEqual(state["errors"], [])
+        self.assertEqual(state["total_remaining"], 210.0)
+        lines = gcp_credits.credit_burn_lines_for_state_dir(
+            self.root, now=later_now
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("GCP: SGD 210.00", lines[0])
+        self.assertIn(
+            "exp 2027-01-21 (160.00, +50.00 later)", lines[0]
+        )
+        self.assertIn("SGD 20.00/day", lines[0])
+        self.assertIn("⚠ runs out 2027-01-11 (10d short)", lines[0])
+        self.assertEqual(notify.call_count, 0)
+
+    def test_login_attention_only_for_scraper_accounts(self):
+        accounts = [
+            {
+                "id": "primary",
+                "label": "Primary",
+                "mode": "api",
+                "error": "GCP OAuth token request failed: HTTP 400 expired session",
+            },
+            {
+                "id": "secondary",
+                "label": "Second account",
+                "mode": "scraper",
+                "error": "Google session is not signed in",
+            },
+        ]
+        items = gcp_credits._login_attention_items(accounts)
+        self.assertEqual(
+            [item["id"] for item in items],
+            ["gcp-credits-login-secondary"],
+        )
+
+    def test_service_account_jwt_signing_and_token_cache(self):
+        (
+            pkcs8_pem,
+            pkcs1_pem,
+            modulus,
+            exponent,
+            private,
+        ) = _test_rsa_pem()
+        self.assertEqual(
+            gcp_credits._parse_rsa_private_key(pkcs8_pem),
+            (modulus, exponent, private),
+        )
+        self.assertEqual(
+            gcp_credits._parse_rsa_private_key(pkcs1_pem),
+            (modulus, exponent, private),
+        )
+        credentials = {
+            "type": "service_account",
+            "client_email": (
+                "credits-reader@demo-project-123456.iam.gserviceaccount.com"
+            ),
+            "private_key": pkcs8_pem,
+            "private_key_id": "kid-1",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+        captured = []
+
+        def fake_oauth(form, *, token_uri=gcp_credits.GCP_OAUTH_TOKEN_URL):
+            captured.append({"form": form, "token_uri": token_uri})
+            return {"access_token": "sa-token", "expires_in": 3600}
+
+        with mock.patch.dict(
+            os.environ,
+            {"GCP_CREDITS_ADC_JSON": json.dumps(credentials)},
+            clear=False,
+        ), mock.patch.object(
+            gcp_credits, "_oauth_token_request", side_effect=fake_oauth
+        ):
+            token, cred_type = gcp_credits._get_gcp_access_token()
+            cached, _ = gcp_credits._get_gcp_access_token()
+        self.assertEqual(token, "sa-token")
+        self.assertEqual(cached, "sa-token")
+        self.assertEqual(cred_type, "service_account")
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(
+            captured[0]["token_uri"], "https://oauth2.googleapis.com/token"
+        )
+        form = captured[0]["form"]
+        self.assertEqual(
+            form["grant_type"],
+            "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        )
+        header_b64, claims_b64, signature_b64 = form["assertion"].split(".")
+
+        def decode(segment):
+            padded = segment + "=" * (-len(segment) % 4)
+            return base64.urlsafe_b64decode(padded)
+
+        header = json.loads(decode(header_b64))
+        claims = json.loads(decode(claims_b64))
+        signature = decode(signature_b64)
+        self.assertEqual(
+            header, {"alg": "RS256", "typ": "JWT", "kid": "kid-1"}
+        )
+        self.assertEqual(claims["iss"], credentials["client_email"])
+        self.assertEqual(claims["scope"], gcp_credits.GCP_SCOPE)
+        self.assertEqual(claims["aud"], "https://oauth2.googleapis.com/token")
+        self.assertGreater(claims["exp"], claims["iat"])
+        signing_input = f"{header_b64}.{claims_b64}".encode("ascii")
+        digest_info = bytes.fromhex(
+            "3031300d060960864801650304020105000420"
+        ) + hashlib.sha256(signing_input).digest()
+        size = (modulus.bit_length() + 7) // 8
+        encoded = (
+            b"\x00\x01"
+            + b"\xff" * (size - len(digest_info) - 3)
+            + b"\x00"
+            + digest_info
+        )
+        recovered = pow(
+            int.from_bytes(signature, "big"), exponent, modulus
+        ).to_bytes(size, "big")
+        self.assertEqual(recovered, encoded)
+
+    def test_bigquery_query_polls_incomplete_job_and_handles_pagination(self):
+        calls = []
+
+        def fake_request(
+            url, *, token, method="GET", payload=None, headers=None, timeout=45
+        ):
+            calls.append((method, url, payload, headers))
+            if method == "POST":
+                return {
+                    "jobComplete": False,
+                    "jobReference": {
+                        "jobId": "job-1",
+                        "location": "EU",
+                    },
+                }
+            if len(calls) == 2:
+                return {
+                    "jobComplete": True,
+                    "schema": {"fields": [{"name": "g0"}]},
+                    "rows": [{"f": [{"v": "1.0"}]}],
+                    "pageToken": "next",
+                }
+            return {
+                "jobComplete": True,
+                "schema": {"fields": [{"name": "g0"}]},
+                "rows": [{"f": [{"v": "2.0"}]}],
+            }
+
+        with mock.patch.object(
+            gcp_credits, "_gcp_json_request", side_effect=fake_request
+        ):
+            rows = gcp_credits._bigquery_query(
+                "SELECT 1",
+                [],
+                project="demo-project-123456",
+                token="test-token",
+                quota_project="demo-project-123456",
+                location="EU",
+            )
+        self.assertEqual(rows, [{"g0": "1.0"}, {"g0": "2.0"}])
+        self.assertEqual(calls[0][0], "POST")
+        self.assertIn("location", calls[0][2])
+        self.assertIn("location=EU", calls[1][1])
+        self.assertIn("pageToken=next", calls[2][1])
+        self.assertEqual(
+            calls[0][3].get("x-goog-user-project"), "demo-project-123456"
         )
 
 

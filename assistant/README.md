@@ -392,6 +392,76 @@ persistent Chrome profile (`/var/lib/gcp-credits/profile` or
 `/var/lib/gcp-credits/profile-second` on Oracle) back into Google Cloud to
 restore it.
 
+### Declarative zero-Chrome API mode (opt-in)
+
+Set `GCP_CREDITS_CONFIG_PATH` (or `GCP_CREDITS_CONFIG_JSON`) to a JSON config
+kept outside this repository (for example a ConfigMap or an entry in
+`telegram-assistant-secrets` `secrets.env`) to run accounts without headless
+Chrome. Per-account `mode` selects `scraper` (default), `bigquery`, or `api`
+(the zero-Chrome GCP REST mode, which requires a `bigquery` source). Accounts
+can be migrated one at a time; scraper accounts keep using the existing
+sidecar endpoints.
+
+```json
+{
+  "version": 1,
+  "mode": "scraper",
+  "accounts": [
+    {
+      "id": "primary",
+      "label": "Primary",
+      "mode": "bigquery",
+      "billing_account": "<BILLING_ACCOUNT_ID>",
+      "project": "<PROJECT_ID>",
+      "currency": "SGD",
+      "bigquery": {
+        "project": "<PROJECT_ID>",
+        "dataset": "billing_export",
+        "table": "gcp_billing_export_v1_<BILLING_ACCOUNT_ID_SANITIZED>"
+      },
+      "grants": [
+        {
+          "id": "trial",
+          "display_name": "Free trial credit",
+          "value": 300.0,
+          "remaining": 120.0,
+          "remaining_at": "2027-01-01T00:00:00Z",
+          "start_time": "2026-11-01T00:00:00Z",
+          "end_time": "2027-02-01T00:00:00Z",
+          "match": {"name": "Free trial credit"}
+        }
+      ]
+    }
+  ]
+}
+```
+
+The public Cloud Billing API (`billingAccounts.get/list`, projects) and Cloud
+Billing Budgets API only expose account metadata and budget configuration; they
+do not expose promotional/trial credit remaining balances or expiry dates (the
+Cloud Console `creditsQuery` response is an internal GraphQL endpoint). BigQuery
+billing export exposes per-line-item credit consumption (`credits.id`,
+`.name`, `.full_name`, `.type`, `.amount`), not remaining balances or
+expiries. Each declarative grant therefore carries its original `value`,
+expiry (`start_time`/`end_time`), captured baseline `remaining` at
+`remaining_at` (or `baseline_at`), and a `match` filter; each check subtracts
+live credit consumption since that baseline from the BigQuery export.
+Remaining balances are clamped at zero and capped at `value`. The existing
+per-account snapshot burn-rate, multi-expiry bucket, alert, and `/status`
+rendering logic applies unchanged. Accounts in `api`/`bigquery` mode never
+create `gcp-credits-login-*` 2FA attention cards, and reconcile stale login
+cards away once healthy.
+
+GCP API credentials are read from `GCP_CREDITS_ADC_JSON` (JSON content),
+`GCP_CREDITS_CREDENTIALS_PATH`, `GOOGLE_APPLICATION_CREDENTIALS`, or the
+default gcloud ADC path. Both `authorized_user` OAuth refresh tokens and
+`service_account` JSON keys (RS256 JWT signed with the standard library) are
+supported; never commit credentials. `mode: "api"` additionally validates the
+billing account and currency through `cloudbilling.googleapis.com`. Once every
+account runs in `api`/`bigquery` mode and checks are healthy, the `gcp-credits`
+and `gcp-credits-secondary` Chrome sidecar containers and the
+`/var/lib/gcp-credits` volume can be retired from `oracle-vm`.
+
 ## Status dashboard
 
 `web.py` serves a dark dashboard from the pod's `web` container on port `8080`
