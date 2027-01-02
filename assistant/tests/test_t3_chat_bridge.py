@@ -2461,22 +2461,24 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         self.now_epoch = [1_700_000_000.0]
         self.bridge = self.make_bridge()
 
-    def make_bridge(self, *, state=None):
-        config = bridge.BridgeConfig(
-            telegram_token=BOT_TOKEN,
-            owner_id=OWNER_ID,
-            mcp_url="http://127.0.0.1:3773/mcp",
-            mcp_token=MCP_TOKEN,
-            thread_id=THREAD_ID,
-            state_file=self.state_file,
-            attention_file=self.attention_file,
-            health_file=self.health_file,
-            poll_interval=0.01,
-            long_poll_timeout=0,
-            max_attempts=2,
-            backoff_base=0.0,
-            max_backoff=0.0,
-        )
+    def make_bridge(self, *, state=None, **overrides):
+        config_kwargs = {
+            "telegram_token": BOT_TOKEN,
+            "owner_id": OWNER_ID,
+            "mcp_url": "http://127.0.0.1:3773/mcp",
+            "mcp_token": MCP_TOKEN,
+            "thread_id": THREAD_ID,
+            "state_file": self.state_file,
+            "attention_file": self.attention_file,
+            "health_file": self.health_file,
+            "poll_interval": 0.01,
+            "long_poll_timeout": 0,
+            "max_attempts": 2,
+            "backoff_base": 0.0,
+            "max_backoff": 0.0,
+        }
+        config_kwargs.update(overrides)
+        config = bridge.BridgeConfig(**config_kwargs)
         return bridge.Bridge(
             config,
             state or bridge.StateStore(self.state_file),
@@ -2776,6 +2778,8 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         fresh = self.telegram.html_sent[0]
         self.assertTrue(fresh["disable_notification"])
         self.assertIn("Waiting on you: Build", fresh["html"])
+        self.assertIn("48h", fresh["html"])
+        self.assertIn("dashboard refreshed", fresh["html"])
         self.assertEqual(len(self.telegram.pinned), 1)
         dashboard = self.bridge.state.dashboard_state()
         self.assertEqual(dashboard["message_id"], fresh["message_id"])
@@ -2789,6 +2793,7 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         )
         self.assertEqual(clear_log["deleted"], 4)
         self.assertEqual(clear_log["skipped"], 1)
+        self.assertEqual(clear_log["missing"], 0)
         self.assertEqual(clear_log["failed"], 0)
         self.assertTrue(clear_log["command_deleted"])
 
@@ -2802,7 +2807,7 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         self.telegram.delete_error = bridge.TelegramError(
             "deleteMessage",
             code=400,
-            description="Bad Request: message can't be deleted",
+            description="Bad Request: chat not found",
         )
         result = self.bridge.process_update(owner_update(710, "/clear"))
         self.assertEqual(result, "cleared")
@@ -2812,11 +2817,321 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         self.assertEqual(self.telegram.deleted, [])
         self.assertEqual(len(self.telegram.html_sent), 1)
         self.assertIn("All clear", self.telegram.html_sent[0]["html"])
+        self.assertIn("could not be deleted", self.telegram.html_sent[0]["html"])
         clear_log = next(
             entry for entry in self.logs if entry["event"] == "clear_command"
         )
         self.assertGreater(clear_log["failed"], 0)
         self.assertFalse(clear_log["command_deleted"])
+
+    def test_clear_command_variants_with_whitespace_are_local(self):
+        self.bridge.state.set_telegram_offset(900)
+        variants = (" /clear ", "/clear@test_bot", "\n/clear@TestBot\t", "/CLEAR")
+        for index, text in enumerate(variants):
+            self.assertEqual(
+                self.bridge.process_update(
+                    owner_update(900 + index, text)
+                ),
+                "cleared",
+                text,
+            )
+            self.assertEqual(self.mcp.calls, [])
+            self.assertEqual(self.bridge.state.telegram_offset(), 901 + index)
+        self.assertEqual(self.telegram.delete_attempts[0]["message_id"], 901)
+
+    def test_clear_prunes_missing_messages_and_shows_feedback(self):
+        now = self.now_epoch[0]
+        self.bridge.state.set_telegram_offset(1000)
+        self.bridge.state.record_sent_messages(
+            [301, 302, 303], sent_at=now - 60
+        )
+        self.bridge.state.record_sent_messages(
+            [304], sent_at=now - 49 * 3600
+        )
+        self.telegram.delete_errors = {
+            301: bridge.TelegramError(
+                "deleteMessage",
+                code=400,
+                description="Bad Request: message to delete not found",
+            ),
+            302: bridge.TelegramError(
+                "deleteMessage",
+                code=400,
+                description="Bad Request: message can't be deleted",
+            ),
+        }
+        self.add_item("thread-clear-missing")
+        result = self.bridge.process_update(
+            owner_update(1000, "  /clear  ")
+        )
+        self.assertEqual(result, "cleared")
+        self.assertEqual(self.mcp.calls, [])
+        deleted_ids = [
+            entry["message_id"] for entry in self.telegram.deleted
+        ]
+        self.assertIn(303, deleted_ids)
+        self.assertIn(1001, deleted_ids)
+        self.assertNotIn(301, deleted_ids)
+        self.assertNotIn(302, deleted_ids)
+        self.assertNotIn(
+            304,
+            [entry["message_id"] for entry in self.telegram.delete_attempts],
+        )
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        fresh = self.telegram.html_sent[0]
+        self.assertIn("Cleared 2 messages", fresh["html"])
+        self.assertIn("2 already deleted or not found", fresh["html"])
+        self.assertIn("skipped 1 older than 48h", fresh["html"])
+        self.assertIn("Waiting on you: Build", fresh["html"])
+        clear_log = next(
+            entry for entry in self.logs if entry["event"] == "clear_command"
+        )
+        self.assertEqual(clear_log["deleted"], 2)
+        self.assertEqual(clear_log["missing"], 2)
+        self.assertEqual(clear_log["skipped"], 1)
+        self.assertEqual(clear_log["failed"], 0)
+        self.assertEqual(clear_log["last_error_code"], 400)
+        self.assertTrue(clear_log["last_error_description"])
+        self.assertEqual(
+            [entry["message_id"] for entry in self.bridge.state.sent_messages()],
+            [fresh["message_id"]],
+        )
+
+    def test_clear_nothing_tracked_shows_feedback_and_disabled_dashboard_reply(self):
+        self.bridge.state.set_telegram_offset(1100)
+        self.assertEqual(
+            self.bridge.process_update(owner_update(1100, "/clear")),
+            "cleared",
+        )
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        fresh = self.telegram.html_sent[0]
+        self.assertIn("Nothing tracked to clear", fresh["html"])
+        self.assertIn("All clear", fresh["html"])
+        self.assertEqual(self.bridge.state.telegram_offset(), 1101)
+        clear_log = next(
+            entry for entry in self.logs if entry["event"] == "clear_command"
+        )
+        self.assertEqual(clear_log["failed"], 0)
+        self.assertEqual(clear_log["missing"], 0)
+
+        telegram = FakeTelegram()
+        self.telegram = telegram
+        other_state_file = self.root / "disabled" / "t3-chat-bridge.json"
+        disabled = self.make_bridge(
+            state=bridge.StateStore(other_state_file),
+            state_file=other_state_file,
+            attention_file=other_state_file.parent / "attention.json",
+            dashboard_enabled=False,
+        )
+        self.assertEqual(
+            disabled.process_update(owner_update(1200, "/clear")),
+            "cleared",
+        )
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(len(telegram.html_sent), 1)
+        self.assertIn(
+            "Nothing tracked to clear.",
+            telegram.html_sent[0]["html"],
+        )
+        self.assertTrue(telegram.html_sent[0]["disable_notification"])
+        self.assertEqual(len(disabled.state.sent_messages()), 1)
+
+    def test_clear_recreates_missing_dashboard_and_prunes_missing_id(self):
+        now = self.now_epoch[0]
+        self.bridge.state.set_telegram_offset(1300)
+        self.bridge.state.record_sent_messages([401], sent_at=now - 30)
+        self.bridge.state.set_dashboard_message(401, "oldhash")
+        self.telegram.delete_errors[401] = bridge.TelegramError(
+            "deleteMessage",
+            code=400,
+            description="Bad Request: message to delete not found",
+        )
+        self.add_item("thread-clear-recreate")
+        self.assertEqual(
+            self.bridge.process_update(owner_update(1300, "/clear")),
+            "cleared",
+        )
+        dashboard = self.bridge.state.dashboard_state()
+        self.assertIsNotNone(dashboard["message_id"])
+        self.assertNotEqual(dashboard["message_id"], 401)
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        fresh = self.telegram.html_sent[0]
+        self.assertIn("already deleted or not found", fresh["html"])
+        self.assertIn("Waiting on you: Build", fresh["html"])
+        clear_log = next(
+            entry for entry in self.logs if entry["event"] == "clear_command"
+        )
+        self.assertEqual(clear_log["deleted"], 1)
+        self.assertEqual(clear_log["missing"], 1)
+        self.assertEqual(clear_log["failed"], 0)
+        self.assertTrue(clear_log["command_deleted"])
+
+    def test_tracker_sync_seeds_silently_then_alerts_only_new_items(self):
+        board_one = {
+            "portals": [
+                {
+                    "id": "p1",
+                    "name": "DemoPortal",
+                    "open": True,
+                    "url": "https://portal.example/",
+                    "reason": "",
+                },
+                {
+                    "id": "p2",
+                    "name": "OtherPortal",
+                    "open": True,
+                    "url": "https://other.example/",
+                    "reason": "",
+                },
+            ],
+            "bugs": [
+                {
+                    "id": 1,
+                    "title": "XSS in login",
+                    "stage": "approve",
+                    "program": "Demo",
+                    "portal": "p1",
+                    "verification_url": "https://example.com/verify/1",
+                },
+                {
+                    "id": 2,
+                    "title": "SQL injection",
+                    "stage": "approve",
+                    "program": "Demo",
+                    "portal": "p2",
+                    "verification_url": "https://example.com/verify/2",
+                },
+            ],
+        }
+        bridge_instance = self.make_bridge(
+            tracker_url="https://tracker.example/api/board",
+            tracker_public_url="https://tracker.example",
+            tracker_timeout=17.5,
+            dashboard_alerts=True,
+        )
+        with mock.patch.object(
+            attention, "fetch_tracker_board", return_value=board_one
+        ) as fetch:
+            self.assertEqual(bridge_instance.sync_dashboard(), "created")
+        fetch.assert_called_once_with(
+            "https://tracker.example/api/board", timeout=17.5
+        )
+        self.assertEqual(len(bridge_instance.telegram.html_sent), 1)
+        dashboard_html = bridge_instance.telegram.html_sent[0]["html"]
+        self.assertIn("2 bounty approvals", dashboard_html)
+        self.assertIn("DemoPortal 1", dashboard_html)
+        self.assertIn("OtherPortal 1", dashboard_html)
+        self.assertIn('href="https://tracker.example"', dashboard_html)
+        alerts = [
+            entry
+            for entry in bridge_instance.telegram.html_sent
+            if not entry["disable_notification"]
+        ]
+        self.assertEqual(alerts, [])
+        items = attention.active_items(state_file=self.attention_file)
+        self.assertEqual(len(items), 2)
+        self.assertTrue(
+            all(item["alerted_fingerprint"] for item in items)
+        )
+        self.assertEqual(
+            attention.pending_alert_items(state_file=self.attention_file),
+            [],
+        )
+        state = json.loads(self.attention_file.read_text())
+        self.assertIn("bug_tracker", state["seeded_sources"])
+
+        board_two = {
+            "portals": board_one["portals"],
+            "bugs": board_one["bugs"]
+            + [
+                {
+                    "id": 3,
+                    "title": "Open redirect",
+                    "stage": "approve",
+                    "program": "Demo",
+                    "portal": "p1",
+                    "verification_url": "https://example.com/verify/3",
+                }
+            ],
+        }
+        with mock.patch.object(
+            attention, "fetch_tracker_board", return_value=board_two
+        ):
+            self.assertEqual(bridge_instance.sync_dashboard(), "edited")
+        alerts = [
+            entry
+            for entry in bridge_instance.telegram.html_sent
+            if not entry["disable_notification"]
+        ]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("Bounty #3", alerts[0]["html"])
+        self.assertNotIn("Bounty #1", alerts[0]["html"])
+        self.assertEqual(
+            attention.pending_alert_items(state_file=self.attention_file),
+            [],
+        )
+        with mock.patch.object(
+            attention, "fetch_tracker_board", return_value=board_two
+        ):
+            self.assertEqual(
+                bridge_instance.sync_dashboard(), "unchanged"
+            )
+        restarted = self.make_bridge(
+            state=bridge.StateStore(self.state_file),
+            tracker_url="https://tracker.example/api/board",
+            tracker_public_url="https://tracker.example",
+            dashboard_alerts=True,
+        )
+        with mock.patch.object(
+            attention, "fetch_tracker_board", return_value=board_two
+        ):
+            self.assertEqual(restarted.sync_dashboard(), "unchanged")
+        all_alerts = [
+            entry
+            for entry in self.telegram.html_sent
+            if not entry["disable_notification"]
+        ]
+        self.assertEqual(len(all_alerts), 1)
+
+    def test_tracker_timeout_default_and_env_override(self):
+        self.assertGreaterEqual(bridge.DEFAULT_TRACKER_TIMEOUT, 15.0)
+        self.assertEqual(
+            self.bridge.config.tracker_timeout,
+            bridge.DEFAULT_TRACKER_TIMEOUT,
+        )
+        secrets = self.root / "secrets.env"
+        secrets.write_text(
+            "TELEGRAM_BOT_TOKEN=test-token\n"
+            "T3_MCP_TOKEN=test-mcp\n"
+            "OWNER_ID=424242\n"
+            "T3_MCP_URL=https://example.com/mcp\n"
+            "T3_THREAD_ID=thread:test\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ASSISTANT_SECRETS_FILE": str(secrets),
+                "ASSISTANT_STATE_DIR": str(self.root / "cfg-state"),
+                "T3_CHAT_BRIDGE_TRACKER_TIMEOUT": "27",
+            },
+            clear=True,
+        ):
+            config = bridge.BridgeConfig.from_env()
+        self.assertEqual(config.tracker_timeout, 27.0)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ASSISTANT_SECRETS_FILE": str(secrets),
+                "ASSISTANT_STATE_DIR": str(self.root / "cfg-state"),
+            },
+            clear=True,
+        ):
+            default_config = bridge.BridgeConfig.from_env()
+        self.assertEqual(
+            default_config.tracker_timeout,
+            bridge.DEFAULT_TRACKER_TIMEOUT,
+        )
 
     def test_non_exact_clear_text_is_forwarded(self):
         self.bridge.state.set_telegram_offset(800)

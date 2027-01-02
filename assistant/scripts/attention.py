@@ -53,6 +53,8 @@ MAX_URL_CHARS = 400
 MAX_STORED_TEXT_CHARS = 4000
 MAX_TTL_SECONDS = 365 * 24 * 3600
 DEFAULT_TRACKER_PUBLIC_URL = "https://tracker.jiaqiz.duckdns.org"
+DEFAULT_TRACKER_TIMEOUT = 15.0
+BOUNTY_APPROVAL_PREFIX = "bounty-approval-"
 
 CATEGORY_ORDER = (
     "Approvals / Bounty",
@@ -213,6 +215,20 @@ def normalize_url(value: Any) -> str:
     return text
 
 
+def _clean_portal_label(value: Any) -> str:
+    if isinstance(value, dict):
+        value = (
+            value.get("name")
+            or value.get("label")
+            or value.get("title")
+            or value.get("id")
+            or value.get("portal")
+            or ""
+        )
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text[:80]
+
+
 def _coerce_expires_at(value: Any) -> str | None:
     if value is None or value == "":
         return None
@@ -274,7 +290,12 @@ def is_routine_status_text(text: Any) -> bool:
 
 
 def _empty_state() -> dict[str, Any]:
-    return {"version": STATE_VERSION, "updated_at": None, "items": {}}
+    return {
+        "version": STATE_VERSION,
+        "updated_at": None,
+        "items": {},
+        "seeded_sources": [],
+    }
 
 
 @contextmanager
@@ -306,7 +327,7 @@ def _normalize_loaded_item(key: str, raw: dict[str, Any]) -> dict[str, Any] | No
     notify_value = raw.get("notify")
     if notify_value is None:
         notify_value = severity in URGENT_SEVERITIES
-    return {
+    item = {
         "id": item_id,
         "category": normalize_category(raw.get("category")),
         "title": str(raw.get("title") or item_id).strip()[:MAX_STORED_TEXT_CHARS],
@@ -321,6 +342,10 @@ def _normalize_loaded_item(key: str, raw: dict[str, Any]) -> dict[str, Any] | No
         "alerted_at": str(raw.get("alerted_at") or "") or None,
         "alerted_fingerprint": str(raw.get("alerted_fingerprint") or "") or None,
     }
+    portal = _clean_portal_label(raw.get("portal") or raw.get("portal_name"))
+    if portal:
+        item["portal"] = portal
+    return item
 
 
 def _load_state(path: Path) -> dict[str, Any]:
@@ -349,6 +374,14 @@ def _load_state(path: Path) -> dict[str, Any]:
             item = _normalize_loaded_item(str(value.get("id") or ""), value)
             if item is not None:
                 items[item["id"]] = item
+    seeded_sources: list[str] = []
+    raw_seeded = raw.get("seeded_sources")
+    if isinstance(raw_seeded, list):
+        for value in raw_seeded:
+            if isinstance(value, str):
+                name = value.strip()
+                if name and name not in seeded_sources:
+                    seeded_sources.append(name)
     return {
         "version": STATE_VERSION,
         "updated_at": (
@@ -357,6 +390,7 @@ def _load_state(path: Path) -> dict[str, Any]:
             else None
         ),
         "items": items,
+        "seeded_sources": seeded_sources,
     }
 
 
@@ -456,7 +490,7 @@ def _normalize_item(
         if "source" in data
         else (existing or {}).get("source", "external")
     ).strip()[:120] or "external"
-    return {
+    item = {
         "id": item_id,
         "category": category,
         "title": title,
@@ -481,6 +515,17 @@ def _normalize_item(
             else None
         ),
     }
+    raw_portal: Any = None
+    if "portal" in data:
+        raw_portal = data.get("portal")
+    elif "portal_name" in data:
+        raw_portal = data.get("portal_name")
+    elif existing is not None:
+        raw_portal = existing.get("portal") or existing.get("portal_name")
+    portal = _clean_portal_label(raw_portal)
+    if portal:
+        item["portal"] = portal
+    return item
 
 
 def _content_key(item: dict[str, Any]) -> tuple[Any, ...]:
@@ -493,6 +538,7 @@ def _content_key(item: dict[str, Any]) -> tuple[Any, ...]:
         str(item.get("source") or ""),
         item.get("expires_at"),
         bool(item.get("notify")),
+        str(item.get("portal") or ""),
     )
 
 
@@ -678,11 +724,17 @@ def reconcile_source(
     state_dir: Path | str | None = None,
     state_file: Path | str | None = None,
     now: Any = None,
+    seed_alerts: bool | None = None,
 ) -> dict[str, int]:
     """Make active items for ``source`` match ``items`` exactly."""
     source_name = str(source or "").strip()
     if not source_name:
         raise ValueError("source is required for reconcile")
+    should_seed = (
+        source_name == "bug_tracker"
+        if seed_alerts is None
+        else bool(seed_alerts)
+    )
     path = store_path(state_dir, state_file)
     now_dt = _as_datetime(now)
     prepared: dict[str, dict[str, Any]] = {}
@@ -698,6 +750,8 @@ def reconcile_source(
     with _file_lock(path):
         state = _load_state(path)
         _prune_expired_locked(state, now_dt)
+        seeded_sources = list(state.get("seeded_sources") or [])
+        first_seed = should_seed and source_name not in seeded_sources
         existing_source = {
             item_id: item
             for item_id, item in state["items"].items()
@@ -712,16 +766,33 @@ def reconcile_source(
             state["items"].pop(item_id, None)
         added = 0
         updated = 0
+        seeded_items = 0
         for item_id, data in prepared.items():
             existing = state["items"].get(item_id)
             normalized = _normalize_item(
                 data, existing=existing, now_dt=now_dt
             )
+            if first_seed:
+                fingerprint = item_fingerprint(normalized)
+                already_alerted = (
+                    existing is not None
+                    and existing.get("alerted_fingerprint") == fingerprint
+                    and bool(existing.get("alerted_at"))
+                )
+                normalized["alerted_fingerprint"] = fingerprint
+                if already_alerted:
+                    normalized["alerted_at"] = existing.get("alerted_at")
+                else:
+                    normalized["alerted_at"] = _iso(now_dt)
+                    seeded_items += 1
             if existing is None:
                 added += 1
             elif _content_key(existing) != _content_key(normalized):
                 updated += 1
             state["items"][item_id] = normalized
+        if first_seed and source_name not in seeded_sources:
+            seeded_sources.append(source_name)
+            state["seeded_sources"] = seeded_sources
         state["updated_at"] = _iso(now_dt)
         _save_state(path, state)
         active_total = len(state["items"])
@@ -731,6 +802,8 @@ def reconcile_source(
         "removed": len(removed_ids),
         "count": len(prepared),
         "active_total": active_total,
+        "seeded": seeded_items,
+        "baseline_seeded": 1 if first_seed else 0,
     }
 
 
@@ -832,6 +905,170 @@ def _truncate_raw(value: Any, limit: int) -> str:
     return text[: max(1, limit - 1)].rstrip() + "…"
 
 
+def resolve_tracker_public_url(configured: Any = None) -> str:
+    """Resolve the public tracker URL used in dashboard summary links."""
+    candidates = [configured, os.environ.get("ATTENTION_TRACKER_PUBLIC_URL")]
+    for candidate in candidates:
+        raw = str(candidate or "").strip()
+        if raw and "://" not in raw and not raw.startswith("//"):
+            raw = "https://" + raw
+        url = normalize_url(raw)
+        if url:
+            return url.rstrip("/")
+    raw_board = str(os.environ.get("ATTENTION_TRACKER_URL") or "").strip()
+    if raw_board:
+        raw_board = raw_board.rstrip("/")
+        if raw_board.endswith("/api/board"):
+            raw_board = raw_board[: -len("/api/board")]
+        if "://" not in raw_board and not raw_board.startswith("//"):
+            raw_board = "https://" + raw_board
+        url = normalize_url(raw_board)
+        if url and "svc.cluster.local" not in url:
+            return url.rstrip("/")
+    return DEFAULT_TRACKER_PUBLIC_URL.rstrip("/")
+
+
+def _is_bounty_approval_item(item: dict[str, Any]) -> bool:
+    return str(item.get("id") or "").startswith(BOUNTY_APPROVAL_PREFIX)
+
+
+_PORTAL_NOISE_RE = re.compile(
+    r"^(?:\$|est(?:imated)?\b|\d+(?:\.\d+)?\s*%|\bchance\b|\bweak\b|"
+    r"\bapproval needed\b)",
+    re.IGNORECASE,
+)
+
+
+def _item_portal_name(item: dict[str, Any]) -> str:
+    """Best-effort display portal name for a ``bounty-approval-*`` item."""
+    for key in ("portal_name", "portal", "site", "platform", "program"):
+        if key in item:
+            name = _clean_portal_label(item.get(key))
+            if name:
+                return name
+    metadata = item.get("metadata")
+    if isinstance(metadata, dict):
+        for key in ("portal_name", "portal", "site", "platform", "program"):
+            if key in metadata:
+                name = _clean_portal_label(metadata.get(key))
+                if name:
+                    return name
+    detail = str(item.get("detail") or "").strip()
+    if detail:
+        for segment in re.split(r"\s*(?:·|\||;|\n)\s*", detail):
+            name = _clean_portal_label(segment)
+            name = re.sub(
+                r"^(?:portal|site|platform)\s*:\s*", "", name, flags=re.IGNORECASE
+            ).strip()
+            if name and not _PORTAL_NOISE_RE.match(name):
+                return name
+    title = str(item.get("title") or "").strip()
+    if title:
+        match = re.search(
+            r"\b(?:portal|site|platform)\s*:\s*([^·|—–\n]+)",
+            title,
+            re.IGNORECASE,
+        )
+        if match:
+            name = _clean_portal_label(match.group(1))
+            if name and not _PORTAL_NOISE_RE.match(name):
+                return name
+        match = re.match(r"^\[([^\]\n]{1,60})\]", title)
+        if match:
+            name = _clean_portal_label(match.group(1))
+            if name and not _PORTAL_NOISE_RE.match(name):
+                return name
+        match = re.match(r"^([^:\n]{2,40}):\s+\S", title)
+        if match:
+            name = _clean_portal_label(match.group(1))
+            if (
+                name
+                and not _PORTAL_NOISE_RE.match(name)
+                and not re.search(r"[#\d]", name)
+                and len(name.split()) <= 3
+                and name.lower()
+                not in {
+                    "approval needed",
+                    "bounty",
+                    "urgent",
+                    "warning",
+                    "sign in",
+                    "verify",
+                }
+            ):
+                return name
+        match = re.match(
+            r"^Bounty\s*#?\d+\s*[:\-—–]\s*([^·|\n]{1,60})$",
+            title,
+            re.IGNORECASE,
+        )
+        if match:
+            name = _clean_portal_label(match.group(1))
+            if name and not _PORTAL_NOISE_RE.match(name):
+                return name
+        match = re.search(r"\(([^()]{1,60})\)\s*$", title)
+        if match:
+            name = _clean_portal_label(match.group(1))
+            if name and not _PORTAL_NOISE_RE.match(name):
+                return name
+        for separator in (r"\s+[—–]\s+", r"\s+[·|]\s+", r"\s+-\s+"):
+            parts = re.split(separator, title)
+            if len(parts) > 1:
+                candidates = [
+                    _clean_portal_label(part) for part in parts
+                ]
+                valid = [
+                    name
+                    for name in candidates
+                    if name
+                    and not _PORTAL_NOISE_RE.match(name)
+                    and not name.lower().startswith("approval needed")
+                ]
+                if valid:
+                    return valid[-1]
+    item_id = str(item.get("id") or "")
+    if item_id.startswith(BOUNTY_APPROVAL_PREFIX):
+        suffix = item_id[len(BOUNTY_APPROVAL_PREFIX) :].strip("-_ ")
+        suffix = re.sub(r"[-_ ]?\d+$", "", suffix).strip("-_ ")
+        if suffix and not suffix.isdigit():
+            name = _clean_portal_label(
+                suffix.replace("_", " ").replace("-", " ")
+            )
+            if name and not _PORTAL_NOISE_RE.match(name):
+                return " ".join(
+                    part.capitalize() for part in name.split()
+                )
+    return "Other"
+
+
+def _render_bounty_summary(
+    items: list[dict[str, Any]],
+    *,
+    url_limit: int,
+    tracker_url: str,
+) -> str:
+    total = len(items)
+    counts: dict[str, int] = {}
+    for item in items:
+        portal = _item_portal_name(item)
+        counts[portal] = counts.get(portal, 0) + 1
+    ordered = sorted(counts.items(), key=lambda pair: (pair[0].lower(), pair[0]))
+    breakdown = ", ".join(
+        f"{html.escape(name, quote=False)} {count}"
+        for name, count in ordered
+    )
+    noun = "bounty approval" if total == 1 else "bounty approvals"
+    line = f"• <b>{total} {noun}</b> ready"
+    if breakdown:
+        line += f" — {breakdown}"
+    url = normalize_url(tracker_url)
+    if url and url_limit > 0 and len(url) <= url_limit:
+        line += (
+            f' · <a href="{html.escape(url, quote=True)}">Open tracker</a>'
+        )
+    return line
+
+
 def _render_item(
     item: dict[str, Any],
     *,
@@ -870,6 +1107,7 @@ def _compose_dashboard(
     detail_limit: int,
     url_limit: int,
     marker: str = "",
+    tracker_public_url: str | None = None,
 ) -> str:
     if not ordered_items:
         return QUIET_MESSAGE if not marker else marker
@@ -881,10 +1119,27 @@ def _compose_dashboard(
         f"<b>{DASHBOARD_HEADER}</b> · {len(ordered_items)} item"
         f"{'s' if len(ordered_items) != 1 else ''}"
     ]
+    tracker_url = resolve_tracker_public_url(tracker_public_url)
     for category, group_items in groups.items():
         lines = [
             f"<b>{html.escape(category, quote=False)} ({len(group_items)})</b>"
         ]
+        bounty_items = [
+            item for item in group_items if _is_bounty_approval_item(item)
+        ]
+        other_items = [
+            item
+            for item in group_items
+            if not _is_bounty_approval_item(item)
+        ]
+        if bounty_items:
+            lines.append(
+                _render_bounty_summary(
+                    bounty_items,
+                    url_limit=url_limit,
+                    tracker_url=tracker_url,
+                )
+            )
         lines.extend(
             _render_item(
                 item,
@@ -892,7 +1147,7 @@ def _compose_dashboard(
                 detail_limit=detail_limit,
                 url_limit=url_limit,
             )
-            for item in group_items
+            for item in other_items
         )
         blocks.append("\n".join(lines))
     if marker:
@@ -909,6 +1164,7 @@ def render_dashboard_body(
     items: list[dict[str, Any]],
     *,
     max_chars: int = DASHBOARD_MAX_CHARS - TIMESTAMP_RESERVE,
+    tracker_public_url: str | None = None,
 ) -> str:
     ordered = _ordered_items(items)
     if not ordered:
@@ -926,6 +1182,7 @@ def render_dashboard_body(
             title_limit=title_limit,
             detail_limit=detail_limit,
             url_limit=url_limit,
+            tracker_public_url=tracker_public_url,
         )
         if utf16_len(body) <= max_chars:
             return body
@@ -939,6 +1196,7 @@ def render_dashboard_body(
             detail_limit=60,
             url_limit=100,
             marker=marker,
+            tracker_public_url=tracker_public_url,
         )
         if utf16_len(body) <= max_chars:
             return body
@@ -953,6 +1211,7 @@ def render_dashboard_body(
             title_limit=title_limit,
             detail_limit=detail_limit,
             url_limit=url_limit,
+            tracker_public_url=tracker_public_url,
         )
         if utf16_len(body) <= max_chars:
             return body
@@ -964,9 +1223,12 @@ def dashboard_content_hash(
     items: list[dict[str, Any]],
     *,
     max_chars: int = DASHBOARD_MAX_CHARS,
+    tracker_public_url: str | None = None,
 ) -> str:
     body = render_dashboard_body(
-        items, max_chars=max(32, max_chars - TIMESTAMP_RESERVE)
+        items,
+        max_chars=max(32, max_chars - TIMESTAMP_RESERVE),
+        tracker_public_url=tracker_public_url,
     )
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
@@ -984,16 +1246,51 @@ def render_dashboard_html(
     *,
     now: Any = None,
     max_chars: int = DASHBOARD_MAX_CHARS,
+    tracker_public_url: str | None = None,
+    notice: Any = None,
 ) -> str:
-    body_limit = max(32, max_chars - TIMESTAMP_RESERVE)
-    body = render_dashboard_body(items, max_chars=body_limit)
+    notice_text = _truncate_raw(notice, 220) if notice else ""
+    notice_footer = (
+        f"<i>{html.escape(notice_text, quote=False)}</i>\n"
+        if notice_text
+        else ""
+    )
+    reserve = TIMESTAMP_RESERVE + utf16_len(notice_footer)
+    body_limit = max(32, max_chars - reserve)
+    body = render_dashboard_body(
+        items,
+        max_chars=body_limit,
+        tracker_public_url=tracker_public_url,
+    )
     stamp = html.escape(format_updated_timestamp(now), quote=False)
-    footer = f"<i>{stamp}</i>"
+    footer = f"{notice_footer}<i>{stamp}</i>"
     separator = "\n" if body == QUIET_MESSAGE else "\n\n"
     rendered = body + separator + footer
     if utf16_len(rendered) > max_chars:
-        body = render_dashboard_body(items, max_chars=max(32, body_limit - 32))
+        body = render_dashboard_body(
+            items,
+            max_chars=max(32, body_limit - 32),
+            tracker_public_url=tracker_public_url,
+        )
         separator = "\n" if body == QUIET_MESSAGE else "\n\n"
+        rendered = body + separator + footer
+    if notice_text and utf16_len(rendered) > max_chars:
+        stamp_footer = f"<i>{stamp}</i>"
+        available = (
+            max_chars
+            - utf16_len(rendered)
+            + utf16_len(notice_footer)
+        )
+        if available > 8:
+            short_notice = _truncate_raw(
+                notice_text, max(1, available - 8)
+            )
+            footer = (
+                f"<i>{html.escape(short_notice, quote=False)}</i>\n"
+                f"{stamp_footer}"
+            )
+        else:
+            footer = stamp_footer
         rendered = body + separator + footer
     return rendered
 
@@ -1002,8 +1299,17 @@ def render_dashboard_text(
     items: list[dict[str, Any]],
     *,
     now: Any = None,
+    tracker_public_url: str | None = None,
+    notice: Any = None,
 ) -> str:
-    return html_to_plain_text(render_dashboard_html(items, now=now))
+    return html_to_plain_text(
+        render_dashboard_html(
+            items,
+            now=now,
+            tracker_public_url=tracker_public_url,
+            notice=notice,
+        )
+    )
 
 
 def render_alert_html(item: dict[str, Any], *, max_chars: int = 1000) -> str:
@@ -1042,6 +1348,17 @@ _VERIFY_GATE_RE = re.compile(
 )
 
 
+def _tracker_bug_ready(bug: dict[str, Any], portal: dict[str, Any] | None) -> bool:
+    """Match the tracker web UI's ``isReadyNow`` eligibility check."""
+    if not isinstance(portal, dict):
+        return False
+    if not bug.get("verification_url"):
+        return False
+    if not bool(portal.get("open")):
+        return False
+    return not portal.get("reason")
+
+
 def tracker_attention_items(
     board: dict[str, Any] | None,
     *,
@@ -1066,6 +1383,11 @@ def tracker_attention_items(
         if bug_id is None:
             continue
         portal = portals.get(str(bug.get("portal") or "")) or {}
+        if not _tracker_bug_ready(bug, portal):
+            continue
+        portal_name = str(
+            portal.get("name") or bug.get("portal") or ""
+        ).strip()
         portal_url = normalize_url(portal.get("url"))
         bug_url = (
             normalize_url(bug.get("portal_url"))
@@ -1087,18 +1409,19 @@ def tracker_attention_items(
         if bug.get("weak"):
             details.append("weak score")
         title = _truncate_raw(bug.get("title") or f"Bounty #{bug_id}", 120)
-        items.append(
-            {
-                "id": f"bounty-approval-{bug_id}",
-                "category": "Approvals / Bounty",
-                "title": f"Approval needed: Bounty #{bug_id}",
-                "detail": " · ".join(details) or title,
-                "url": bug_url,
-                "severity": "urgent",
-                "source": "bug_tracker",
-                "notify": True,
-            }
-        )
+        item = {
+            "id": f"bounty-approval-{bug_id}",
+            "category": "Approvals / Bounty",
+            "title": f"Approval needed: Bounty #{bug_id}",
+            "detail": " · ".join(details) or title,
+            "url": bug_url,
+            "severity": "urgent",
+            "source": "bug_tracker",
+            "notify": True,
+        }
+        if portal_name:
+            item["portal"] = portal_name
+        items.append(item)
 
     for portal_id, portal in portals.items():
         reason = str(portal.get("reason") or "").strip()
@@ -1135,7 +1458,9 @@ def tracker_attention_items(
     return items
 
 
-def fetch_tracker_board(url: str, *, timeout: float = 15.0) -> dict[str, Any]:
+def fetch_tracker_board(
+    url: str, *, timeout: float = DEFAULT_TRACKER_TIMEOUT
+) -> dict[str, Any]:
     request = urllib.request.Request(
         url,
         headers={
@@ -1165,7 +1490,7 @@ def sync_tracker_attention(
     state_file: Path | str | None = None,
     now: Any = None,
     board: dict[str, Any] | None = None,
-    timeout: float = 15.0,
+    timeout: float = DEFAULT_TRACKER_TIMEOUT,
 ) -> dict[str, int]:
     payload = (
         board
@@ -1179,6 +1504,7 @@ def sync_tracker_attention(
         state_dir=state_dir,
         state_file=state_file,
         now=now,
+        seed_alerts=True,
     )
 
 

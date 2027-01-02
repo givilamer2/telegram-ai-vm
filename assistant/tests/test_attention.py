@@ -329,6 +329,7 @@ class AttentionStoreTests(unittest.TestCase):
                     "pay_usd": 1500,
                     "chance": 80,
                     "portal": "hackerone",
+                    "verification_url": "https://example.com/verify/7",
                     "portal_url": "https://hackerone.com/reports/7",
                 },
                 {
@@ -336,6 +337,25 @@ class AttentionStoreTests(unittest.TestCase):
                     "title": "Other stage",
                     "stage": "ready",
                     "portal": "hackerone",
+                },
+                {
+                    "id": 9,
+                    "title": "XSS in search",
+                    "stage": "approve",
+                    "program": "Demo",
+                    "pay_usd": 500,
+                    "chance": 70,
+                    "portal": "bugcrowd",
+                    "verification_url": "https://example.com/verify/9",
+                    "portal_url": "https://example.com/reports/9",
+                },
+                {
+                    "id": 10,
+                    "title": "Missing verification",
+                    "stage": "approve",
+                    "program": "Demo",
+                    "portal": "bugcrowd",
+                    "verification_url": "",
                 },
             ],
             "portals": [
@@ -360,6 +380,13 @@ class AttentionStoreTests(unittest.TestCase):
                     "url": "https://other.example/",
                     "reason": "No submission limits recorded for this program.",
                 },
+                {
+                    "id": "bugcrowd",
+                    "name": "Bugcrowd",
+                    "open": True,
+                    "url": "https://bugcrowd.example/",
+                    "reason": "",
+                },
             ],
         }
         items = attention.tracker_attention_items(
@@ -369,16 +396,17 @@ class AttentionStoreTests(unittest.TestCase):
         self.assertEqual(
             set(by_id),
             {
-                "bounty-approval-7",
+                "bounty-approval-9",
                 "portal-login-hackerone",
                 "portal-verify-google",
             },
         )
         self.assertEqual(
-            by_id["bounty-approval-7"]["category"],
+            by_id["bounty-approval-9"]["category"],
             "Approvals / Bounty",
         )
-        self.assertTrue(by_id["bounty-approval-7"]["notify"])
+        self.assertTrue(by_id["bounty-approval-9"]["notify"])
+        self.assertEqual(by_id["bounty-approval-9"]["portal"], "Bugcrowd")
         self.assertEqual(
             by_id["portal-login-hackerone"]["category"],
             "Logins / Human Gates",
@@ -399,8 +427,48 @@ class AttentionStoreTests(unittest.TestCase):
             now=datetime(2027, 1, 2, tzinfo=timezone.utc),
         )
         self.assertEqual(stats["added"], 3)
+        self.assertEqual(stats["seeded"], 3)
         self.assertEqual(
             len(attention.active_items(state_dir=self.root)), 3
+        )
+        self.assertEqual(
+            attention.pending_alert_items(state_dir=self.root), []
+        )
+        state = json.loads((self.root / "attention.json").read_text())
+        self.assertIn("bug_tracker", state["seeded_sources"])
+
+        progressed = {
+            "bugs": [
+                {
+                    "id": 11,
+                    "title": "SQL injection in export",
+                    "stage": "approve",
+                    "program": "Demo",
+                    "portal": "bugcrowd",
+                    "verification_url": "https://example.com/verify/11",
+                }
+            ],
+            "portals": board["portals"],
+        }
+        second = attention.sync_tracker_attention(
+            "http://127.0.0.1:1/unused",
+            state_dir=self.root,
+            board=progressed,
+            now=datetime(2027, 1, 2, 0, 5, tzinfo=timezone.utc),
+        )
+        self.assertEqual(second["added"], 1)
+        self.assertEqual(second["removed"], 1)
+        pending = attention.pending_alert_items(state_dir=self.root)
+        self.assertEqual(
+            [item["id"] for item in pending], ["bounty-approval-11"]
+        )
+        self.assertTrue(
+            attention.mark_alerted(
+                "bounty-approval-11", state_dir=self.root
+            )
+        )
+        self.assertEqual(
+            attention.pending_alert_items(state_dir=self.root), []
         )
         updated = attention.sync_tracker_attention(
             "http://127.0.0.1:1/unused",
@@ -410,6 +478,229 @@ class AttentionStoreTests(unittest.TestCase):
         )
         self.assertEqual(updated["removed"], 3)
         self.assertEqual(attention.active_items(state_dir=self.root), [])
+
+    def test_tracker_readiness_filter_prunes_moved_bugs_and_seed_persists(self):
+        portals = [
+            {
+                "id": "open",
+                "name": "OpenPortal",
+                "open": True,
+                "url": "https://open.example/",
+                "reason": "",
+            },
+            {
+                "id": "closed",
+                "name": "ClosedPortal",
+                "open": False,
+                "url": "https://closed.example/",
+                "reason": "Report limit reached.",
+            },
+            {
+                "id": "login",
+                "name": "LoginPortal",
+                "open": False,
+                "url": "https://login.example/",
+                "reason": "Portal login expired",
+            },
+        ]
+        board = {
+            "portals": portals,
+            "bugs": [
+                {
+                    "id": 1,
+                    "title": "Ready bug",
+                    "stage": "approve",
+                    "program": "One",
+                    "portal": "open",
+                    "verification_url": "https://example.com/verify/1",
+                },
+                {
+                    "id": 2,
+                    "title": "Closed portal bug",
+                    "stage": "approve",
+                    "program": "Two",
+                    "portal": "closed",
+                    "verification_url": "https://example.com/verify/2",
+                },
+                {
+                    "id": 3,
+                    "title": "Login portal bug",
+                    "stage": "approve",
+                    "program": "Three",
+                    "portal": "login",
+                    "verification_url": "https://example.com/verify/3",
+                },
+                {
+                    "id": 4,
+                    "title": "No verification bug",
+                    "stage": "approve",
+                    "program": "Four",
+                    "portal": "open",
+                },
+            ],
+        }
+        items = attention.tracker_attention_items(
+            board, public_url="https://tracker.example"
+        )
+        self.assertEqual(
+            {item["id"] for item in items},
+            {"bounty-approval-1", "portal-login-login"},
+        )
+        attention.sync_tracker_attention(
+            "http://127.0.0.1:1/unused",
+            state_dir=self.root,
+            board=board,
+            now=datetime(2027, 1, 2, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            {item["id"] for item in attention.active_items(state_dir=self.root)},
+            {"bounty-approval-1", "portal-login-login"},
+        )
+        self.assertEqual(
+            attention.pending_alert_items(state_dir=self.root), []
+        )
+
+        moved = {
+            "portals": portals,
+            "bugs": [
+                {
+                    "id": 1,
+                    "title": "Ready bug",
+                    "stage": "sent",
+                    "program": "One",
+                    "portal": "open",
+                    "verification_url": "https://example.com/verify/1",
+                }
+            ],
+        }
+        stats = attention.sync_tracker_attention(
+            "http://127.0.0.1:1/unused",
+            state_dir=self.root,
+            board=moved,
+            now=datetime(2027, 1, 2, 0, 5, tzinfo=timezone.utc),
+        )
+        self.assertEqual(stats["removed"], 1)
+        self.assertEqual(
+            [item["id"] for item in attention.active_items(state_dir=self.root)],
+            ["portal-login-login"],
+        )
+        self.assertEqual(
+            attention.pending_alert_items(state_dir=self.root), []
+        )
+        reloaded = attention._load_state(self.root / "attention.json")
+        self.assertIn("bug_tracker", reloaded["seeded_sources"])
+
+    def test_render_dashboard_collapses_bounty_approvals(self):
+        now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
+        non_bounty = {
+            "id": "approve-manual",
+            "category": "Approvals / Bounty",
+            "title": "Manual approval",
+            "detail": "Other work",
+            "severity": "urgent",
+        }
+        empty = attention.render_dashboard_html([non_bounty], now=now)
+        self.assertNotIn("bounty approval", empty)
+        self.assertNotIn("Open tracker", empty)
+        self.assertIn("Manual approval", empty)
+
+        one = {
+            "id": "bounty-approval-1",
+            "category": "Approvals / Bounty",
+            "title": "Approval needed: Bounty #1",
+            "detail": "$500 estimated",
+            "severity": "urgent",
+            "notify": True,
+            "portal": "Bugcrowd",
+        }
+        single = attention.render_dashboard_html(
+            [one, non_bounty], now=now
+        )
+        self.assertIn("1 bounty approval</b>", single)
+        self.assertNotIn("1 bounty approvals", single)
+        self.assertIn("Bugcrowd 1", single)
+        self.assertIn("Open tracker", single)
+        self.assertNotIn("Approval needed: Bounty #1", single)
+        self.assertIn("Manual approval", single)
+        self.assertIn("Approvals / Bounty (2)", single)
+
+        many = [
+            {
+                "id": "bounty-approval-10",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #10",
+                "detail": "$100 estimated",
+                "severity": "urgent",
+                "portal": "Yandex BBP",
+            },
+            {
+                "id": "bounty-approval-11",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #11",
+                "detail": "$200 estimated",
+                "severity": "urgent",
+                "metadata": {"portal": "Bugcrowd"},
+            },
+            {
+                "id": "bounty-approval-12",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #12",
+                "detail": "Immunefi · $300 estimated",
+                "severity": "urgent",
+            },
+            {
+                "id": "bounty-approval-13",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #13 (Bugcrowd)",
+                "detail": "$400 estimated",
+                "severity": "urgent",
+            },
+            {
+                "id": "bounty-approval-14",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #14",
+                "detail": "$500 estimated",
+                "severity": "urgent",
+            },
+        ]
+        with mock.patch.dict(
+            os.environ,
+            {"ATTENTION_TRACKER_PUBLIC_URL": "https://tracker.example/t"},
+            clear=False,
+        ):
+            rendered = attention.render_dashboard_html(many, now=now)
+        self.assertIn("5 bounty approvals", rendered)
+        self.assertIn("Bugcrowd 2", rendered)
+        self.assertIn("Immunefi 1", rendered)
+        self.assertIn("Other 1", rendered)
+        self.assertIn("Yandex BBP 1", rendered)
+        self.assertIn(
+            'href="https://tracker.example/t"', rendered
+        )
+        for item in many:
+            self.assertNotIn(item["title"], rendered)
+        order = [
+            rendered.index(portal)
+            for portal in ("Bugcrowd 2", "Immunefi 1", "Other 1", "Yandex BBP 1")
+        ]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(
+            attention.dashboard_content_hash(many, tracker_public_url="https://configured.example"),
+            attention.dashboard_content_hash(many, tracker_public_url="https://configured.example/"),
+        )
+        self.assertNotEqual(
+            attention.dashboard_content_hash(many, tracker_public_url="https://a.example"),
+            attention.dashboard_content_hash(many, tracker_public_url="https://b.example"),
+        )
+        explained = attention.render_dashboard_html(
+            many,
+            now=now,
+            tracker_public_url="https://configured.example",
+            notice="Cleared 2 messages; skipped 1 older than 48h (Telegram 48-hour delete limit).",
+        )
+        self.assertIn('href="https://configured.example"', explained)
+        self.assertIn("48h", explained)
+        self.assertLessEqual(attention.utf16_len(explained), 4000)
 
     def test_cli_notify_and_clear_helpers(self):
         out = io.StringIO()

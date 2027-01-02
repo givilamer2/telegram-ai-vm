@@ -36,6 +36,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,7 +71,7 @@ MAX_BRIDGE_IDS = 500
 MAX_TRACKED_SENT_MESSAGES = 200
 CLEAR_DELETE_WINDOW_SECONDS = 48 * 3600
 DEFAULT_DASHBOARD_POLL_INTERVAL = 5.0
-DEFAULT_TRACKER_TIMEOUT = 5.0
+DEFAULT_TRACKER_TIMEOUT = 15.0
 DEFAULT_ACTIVE_CHANNEL = "t3"
 ACTIVE_CHANNELS = frozenset({"t3", "telegram"})
 NON_HUMAN_CREATION_SOURCES = frozenset({"mcp", "server", "provider"})
@@ -142,7 +143,9 @@ _EXT_TO_MIME = {
     ".txt": "text/plain",
 }
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-CLEAR_COMMAND_RE = re.compile(r"^/clear(?:@[A-Za-z0-9_]+)?$", re.IGNORECASE)
+CLEAR_COMMAND_RE = re.compile(
+    r"^\s*/clear(?:@[A-Za-z0-9_]+)?\s*$", re.IGNORECASE
+)
 MEDIA_KEYS = (
     "photo",
     "voice",
@@ -267,6 +270,7 @@ class BridgeConfig:
     dashboard_interval: float = DEFAULT_DASHBOARD_POLL_INTERVAL
     tracker_url: str = ""
     tracker_public_url: str = attention.DEFAULT_TRACKER_PUBLIC_URL
+    tracker_timeout: float = DEFAULT_TRACKER_TIMEOUT
 
     @classmethod
     def from_env(cls) -> "BridgeConfig":
@@ -367,6 +371,17 @@ class BridgeConfig:
                 DEFAULT_DASHBOARD_POLL_INTERVAL,
             ),
         )
+        tracker_timeout = max(
+            1.0,
+            _as_float(
+                get(
+                    "T3_CHAT_BRIDGE_TRACKER_TIMEOUT",
+                    "ATTENTION_TRACKER_TIMEOUT",
+                    default=str(DEFAULT_TRACKER_TIMEOUT),
+                ),
+                DEFAULT_TRACKER_TIMEOUT,
+            ),
+        )
         return cls(
             telegram_token=telegram_token,
             owner_id=owner_id,
@@ -401,6 +416,7 @@ class BridgeConfig:
                 "ATTENTION_TRACKER_PUBLIC_URL",
                 default=attention.DEFAULT_TRACKER_PUBLIC_URL,
             ),
+            tracker_timeout=tracker_timeout,
         )
 
 
@@ -1844,6 +1860,22 @@ def _is_edit_target_missing(error: TelegramError) -> bool:
     )
 
 
+def _is_delete_target_benign(error: TelegramError) -> bool:
+    if error.code != 400:
+        return False
+    desc = (error.description or "").lower()
+    return any(
+        marker in desc
+        for marker in (
+            "message to delete not found",
+            "message not found",
+            "message_id_invalid",
+            "message can't be deleted",
+            "message cannot be deleted",
+        )
+    )
+
+
 class TelegramClient:
     def __init__(
         self,
@@ -2800,7 +2832,7 @@ class Bridge:
                 public_url=self.config.tracker_public_url,
                 state_file=self._attention_path,
                 now=now,
-                timeout=DEFAULT_TRACKER_TIMEOUT,
+                timeout=self.config.tracker_timeout,
             )
         except Exception as error:
             message = f"{type(error).__name__}: {str(error)[:160]}"
@@ -2946,6 +2978,7 @@ class Bridge:
         force: bool = False,
         now: Any = None,
         sync_tracker: bool = True,
+        notice: Any = None,
     ) -> str:
         """Create/edit the single live dashboard and send pending alerts."""
         if not self.config.dashboard_enabled:
@@ -2956,13 +2989,26 @@ class Bridge:
             items = attention.active_items(
                 state_file=self._attention_path, now=now
             )
-            content_hash = attention.dashboard_content_hash(items)
+            tracker_public_url = self._tracker_public_url()
+            content_hash = attention.dashboard_content_hash(
+                items, tracker_public_url=tracker_public_url
+            )
             dashboard = self.state.dashboard_state()
             message_id = dashboard.get("message_id")
             last_hash = dashboard.get("last_hash")
             action = "unchanged"
-            if force or message_id is None or last_hash != content_hash:
-                html_text = attention.render_dashboard_html(items, now=now)
+            if (
+                force
+                or notice
+                or message_id is None
+                or last_hash != content_hash
+            ):
+                html_text = attention.render_dashboard_html(
+                    items,
+                    now=now,
+                    tracker_public_url=tracker_public_url,
+                    notice=notice,
+                )
                 if message_id is None:
                     action = self._create_dashboard_locked(
                         html_text, content_hash, items
@@ -3016,6 +3062,85 @@ class Bridge:
             )
             return action
 
+    def _tracker_public_url(self) -> str:
+        configured = self.config.tracker_public_url
+        if (
+            not configured
+            or configured.rstrip("/")
+            == attention.DEFAULT_TRACKER_PUBLIC_URL.rstrip("/")
+        ):
+            return attention.resolve_tracker_public_url(None)
+        return attention.resolve_tracker_public_url(configured)
+
+    def _build_clear_notice(
+        self,
+        *,
+        deleted: int,
+        skipped: int,
+        missing: int,
+        failed: int,
+        nothing_tracked: bool,
+    ) -> str:
+        if nothing_tracked:
+            if self.config.dashboard_enabled:
+                return "Nothing tracked to clear — dashboard refreshed."
+            return "Nothing tracked to clear."
+        noun = "message" if deleted == 1 else "messages"
+        parts = [f"Cleared {deleted} {noun}"]
+        if skipped:
+            parts.append(
+                f"skipped {skipped} older than 48h "
+                "(Telegram's 48h delete limit)"
+            )
+        if missing:
+            parts.append(f"{missing} already deleted or not found")
+        if failed:
+            parts.append(f"{failed} could not be deleted")
+        text = "; ".join(parts)
+        if self.config.dashboard_enabled:
+            return text + " — dashboard refreshed."
+        return text + "."
+
+    def _send_clear_notice(self, notice: str) -> None:
+        if not notice:
+            return
+        try:
+            message_ids = self.telegram.send_html_message(
+                f"<i>{html.escape(notice, quote=False)}</i>",
+                chat_id=self.config.owner_id,
+                disable_notification=True,
+            )
+        except Exception as error:
+            self._log(
+                "clear_notice_error",
+                status_code=getattr(error, "code", None),
+                error=type(error).__name__,
+            )
+            return
+        if message_ids:
+            self._record_sent_ids(message_ids)
+
+    def _delete_for_clear(
+        self, message_ids: list[int]
+    ) -> list[tuple[int, str, TelegramError | None]]:
+        def attempt(message_id: int):
+            try:
+                self.telegram.delete_message(
+                    message_id, chat_id=self.config.owner_id
+                )
+            except TelegramError as error:
+                if _is_delete_target_benign(error):
+                    return (message_id, "missing", error)
+                return (message_id, "failed", error)
+            return (message_id, "deleted", None)
+
+        if len(message_ids) <= 8:
+            return [attempt(message_id) for message_id in message_ids]
+        with ThreadPoolExecutor(
+            max_workers=min(8, len(message_ids))
+        ) as pool:
+            return list(pool.map(attempt, message_ids))
+
     def _handle_clear(
         self, update_id: int, message: dict[str, Any]
     ) -> str:
@@ -3025,10 +3150,9 @@ class Bridge:
             now_epoch = self._now()
             tracked = self.state.sent_messages()
             tracked_ids: set[int] = set()
-            deleted = 0
+            to_delete: list[int] = []
+            queued_ids: set[int] = set()
             skipped = 0
-            failed = 0
-            last_error_code: int | None = None
             for entry in tracked:
                 message_id = entry.get("message_id")
                 if not isinstance(message_id, int) or isinstance(
@@ -3036,6 +3160,8 @@ class Bridge:
                 ):
                     continue
                 tracked_ids.add(message_id)
+                if message_id in queued_ids:
+                    continue
                 raw_sent_at = entry.get("sent_at")
                 sent_at = (
                     float(raw_sent_at)
@@ -3047,29 +3173,46 @@ class Bridge:
                 if age < 0 or age > CLEAR_DELETE_WINDOW_SECONDS:
                     skipped += 1
                     continue
-                try:
-                    self.telegram.delete_message(
-                        message_id, chat_id=self.config.owner_id
-                    )
-                    deleted += 1
-                except TelegramError as error:
-                    failed += 1
-                    last_error_code = error.code
+                queued_ids.add(message_id)
+                to_delete.append(message_id)
             dashboard = self.state.dashboard_state()
             old_dashboard_id = dashboard.get("message_id")
-            if (
+            has_old_dashboard_id = (
                 isinstance(old_dashboard_id, int)
                 and not isinstance(old_dashboard_id, bool)
+            )
+            if (
+                has_old_dashboard_id
                 and old_dashboard_id not in tracked_ids
+                and old_dashboard_id not in queued_ids
             ):
-                try:
-                    self.telegram.delete_message(
-                        old_dashboard_id, chat_id=self.config.owner_id
-                    )
+                queued_ids.add(old_dashboard_id)
+                to_delete.append(old_dashboard_id)
+            nothing_tracked = not tracked_ids and not has_old_dashboard_id
+            deleted = 0
+            missing = 0
+            failed = 0
+            last_error_code: int | None = None
+            last_error_description: str | None = None
+            for _, outcome, error in self._delete_for_clear(to_delete):
+                if outcome == "deleted":
                     deleted += 1
-                except TelegramError as error:
+                elif outcome == "missing":
+                    missing += 1
+                    last_error_code = error.code if error is not None else None
+                    last_error_description = (
+                        (error.description or "")[:160]
+                        if error is not None
+                        else None
+                    )
+                else:
                     failed += 1
-                    last_error_code = error.code
+                    last_error_code = error.code if error is not None else None
+                    last_error_description = (
+                        (error.description or "")[:160]
+                        if error is not None
+                        else None
+                    )
             command_deleted = False
             command_id = message.get("message_id")
             if isinstance(command_id, int) and not isinstance(
@@ -3083,6 +3226,18 @@ class Bridge:
                     deleted += 1
                 except TelegramError as error:
                     last_error_code = error.code
+                    last_error_description = (error.description or "")[:160]
+                    if _is_delete_target_benign(error):
+                        missing += 1
+                    else:
+                        failed += 1
+            notice = self._build_clear_notice(
+                deleted=deleted,
+                skipped=skipped,
+                missing=missing,
+                failed=failed,
+                nothing_tracked=nothing_tracked,
+            )
             self.state.set_telegram_offset(update_id + 1)
             self.state.clear_dashboard()
             self.state.clear_sent_messages()
@@ -3091,15 +3246,17 @@ class Bridge:
                 update_id=update_id,
                 deleted=deleted,
                 skipped=skipped,
+                missing=missing,
                 failed=failed,
                 command_deleted=command_deleted,
                 last_error_code=last_error_code,
+                last_error_description=last_error_description,
                 latency_ms=round((self._clock() - started) * 1000),
             )
             if self.config.dashboard_enabled:
                 try:
                     self.sync_dashboard(
-                        force=True, sync_tracker=False
+                        force=True, sync_tracker=False, notice=notice
                     )
                 except Exception as error:
                     self._log(
@@ -3108,6 +3265,9 @@ class Bridge:
                         status_code=getattr(error, "code", None),
                         error=type(error).__name__,
                     )
+                    self._send_clear_notice(notice)
+            else:
+                self._send_clear_notice(notice)
         return "cleared"
 
     # -- inbound --------------------------------------------------------
