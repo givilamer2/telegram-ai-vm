@@ -41,6 +41,49 @@ def payload(total=40.0, **overrides):
     return data
 
 
+def account_entry(
+    account_id="primary",
+    label="Primary",
+    total=100.0,
+    currency="SGD",
+    expiry="2027-02-03T11:54:24Z",
+    error=None,
+    **overrides,
+):
+    credits = []
+    if expiry is not None:
+        credits = [
+            {
+                "display_name": "GCP Free Credit",
+                "remaining": total,
+                "value": total,
+                "currency": currency,
+                "end_time": expiry,
+                "active": True,
+            }
+        ]
+    entry = {
+        "id": account_id,
+        "label": label,
+        "currency": currency,
+        "total_remaining": total,
+        "credits": credits,
+        "error": error,
+        "checked_at": "2027-01-01T00:00:00Z",
+    }
+    entry.update(overrides)
+    return entry
+
+
+def snapshot_entry(at, balance, account_id="primary", currency="SGD"):
+    return {
+        "at": at.isoformat() if isinstance(at, datetime) else at,
+        "account_id": account_id,
+        "currency": currency,
+        "total_remaining": balance,
+    }
+
+
 class GcpCreditsTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -523,6 +566,489 @@ class GcpCreditsTests(unittest.TestCase):
         url = f"http://127.0.0.1:{server.server_address[1]}/credits"
         with self.assertRaisesRegex(RuntimeError, "session expired"):
             gcp_credits.fetch_local_credits(url)
+
+    def test_dashboard_burn_collecting_under_24h(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        state = {"accounts": [account_entry(total=100.0, expiry=expiry)]}
+        snapshots = [
+            snapshot_entry(now - timedelta(hours=12), 105.0),
+            snapshot_entry(now, 100.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn("GCP: SGD 100.00", line)
+        self.assertIn("exp 2027-01-21", line)
+        self.assertIn("collecting", line)
+        self.assertNotIn("runs out", line)
+        self.assertNotIn("lasts past expiry", line)
+        self.assertNotIn("/day", line)
+
+        lines = gcp_credits.credit_burn_lines(state, now=now, snapshots=[])
+        self.assertEqual(len(lines), 1)
+        self.assertIn("collecting", lines[0])
+
+    def test_dashboard_burn_surplus_lasts_past_expiry(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        state = {"accounts": [account_entry(total=300.0, expiry=expiry)]}
+        snapshots = [
+            snapshot_entry(now - timedelta(days=2), 320.0),
+            snapshot_entry(now, 300.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn("GCP: SGD 300.00", line)
+        self.assertIn("exp 2027-01-21", line)
+        self.assertIn("SGD 10.00/day", line)
+        self.assertIn("✓ lasts past expiry (+SGD 100.00 left)", line)
+
+    def test_dashboard_burn_shortfall_runs_out_before_expiry(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        state = {"accounts": [account_entry(total=100.0, expiry=expiry)]}
+        snapshots = [
+            snapshot_entry(now - timedelta(days=2), 120.0),
+            snapshot_entry(now, 100.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn("SGD 10.00/day", line)
+        self.assertIn("⚠ runs out 2027-01-11 (10d short)", line)
+
+    def test_dashboard_burn_multi_expiry_uses_earliest_bucket_balance(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        earliest = now + timedelta(days=20)
+        later = now + timedelta(days=300)
+        account = account_entry(total=300.0, expiry="")
+        account["credits"] = [
+            {
+                "display_name": "Early credit",
+                "remaining": 100.0,
+                "currency": "SGD",
+                "end_time": earliest.isoformat(),
+                "active": True,
+            },
+            {
+                "display_name": "Later credit",
+                "remaining": 200.0,
+                "currency": "SGD",
+                "end_time": later.isoformat(),
+                "active": True,
+            },
+        ]
+        state = {"accounts": [account]}
+        snapshots = [
+            snapshot_entry(now - timedelta(days=2), 320.0),
+            snapshot_entry(now, 300.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn("GCP: SGD 300.00", line)
+        self.assertIn(
+            "exp 2027-01-21 (100.00, +200.00 later)", line
+        )
+        self.assertIn("SGD 10.00/day", line)
+        self.assertIn("⚠ runs out 2027-01-11 (10d short)", line)
+        self.assertNotIn("lasts past expiry", line)
+
+    def test_dashboard_burn_multi_expiry_surplus_uses_earliest_bucket(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        earliest = now + timedelta(days=20)
+        later = now + timedelta(days=300)
+        account = account_entry(total=350.0, expiry="")
+        account["credits"] = [
+            {
+                "remaining": 300.0,
+                "end_time": earliest.isoformat(),
+                "active": True,
+            },
+            {
+                "remaining": 50.0,
+                "end_time": later.isoformat(),
+                "active": True,
+            },
+        ]
+        state = {"accounts": [account]}
+        snapshots = [
+            snapshot_entry(now - timedelta(days=2), 370.0),
+            snapshot_entry(now, 350.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn(
+            "exp 2027-01-21 (300.00, +50.00 later)", line
+        )
+        self.assertIn("✓ lasts past expiry (+SGD 100.00 left)", line)
+        self.assertNotIn("+SGD 150.00 left", line)
+
+    def test_dashboard_burn_multi_expiry_note_sums_later_buckets(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        account = account_entry(total=170.21, expiry="")
+        account["credits"] = [
+            {
+                "remaining": 148.46,
+                "end_time": "2027-02-03T11:54:24Z",
+                "active": True,
+            },
+            {
+                "remaining": 8.84,
+                "end_time": "2027-11-29T13:35:19Z",
+                "active": True,
+            },
+            {
+                "remaining": 12.91,
+                "end_time": "2027-12-29T13:35:19Z",
+                "active": True,
+            },
+        ]
+        snapshots = [
+            snapshot_entry(now - timedelta(days=2), 180.21),
+            snapshot_entry(now, 170.21),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            {"accounts": [account]}, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn(
+            "exp 2027-02-03 (148.46, +21.75 later)", line
+        )
+        self.assertIn("SGD 5.00/day", line)
+        self.assertIn("⚠ runs out 2027-01-30 (4d short)", line)
+        self.assertNotIn("lasts past expiry", line)
+
+    def test_dashboard_burn_zero_balance_renders_depleted(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        account = {
+            "id": "primary",
+            "label": "Primary",
+            "currency": "SGD",
+            "total_remaining": 0.0,
+            "expiry": expiry,
+            "credits": [
+                {
+                    "remaining": 0.0,
+                    "end_time": expiry,
+                    "active": True,
+                }
+            ],
+        }
+        snapshots = [
+            snapshot_entry(now - timedelta(days=2), 0.0),
+            snapshot_entry(now, 0.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            {"accounts": [account]}, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn("GCP: SGD 0.00", line)
+        self.assertIn("exp 2027-01-21", line)
+        self.assertIn("depleted", line)
+        self.assertNotIn("lasts past expiry", line)
+        self.assertNotIn("no burn", line)
+        self.assertNotIn("collecting", line)
+
+    def test_dashboard_burn_zero_rate_and_topups(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        state = {"accounts": [account_entry(total=100.0, expiry=expiry)]}
+        snapshots = [
+            snapshot_entry(now - timedelta(days=2), 100.0),
+            snapshot_entry(now, 100.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertIn("SGD 0.00/day", lines[0])
+        self.assertIn("✓ lasts past expiry (no burn)", lines[0])
+
+        # A top-up is ignored rather than producing negative burn; positive
+        # spend between snapshots still drives the rolling burn rate.
+        state = {
+            "accounts": [
+                account_entry(
+                    total=140.0,
+                    expiry=(now + timedelta(days=10)).isoformat(),
+                )
+            ]
+        }
+        snapshots = [
+            snapshot_entry(now - timedelta(days=3), 100.0),
+            snapshot_entry(now - timedelta(days=2), 150.0),
+            snapshot_entry(now, 140.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertIn("SGD 3.33/day", lines[0])
+        self.assertIn("lasts past expiry", lines[0])
+        self.assertNotIn("no burn", lines[0])
+        self.assertNotIn("SGD -", lines[0])
+
+    def test_dashboard_burn_expired_date(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        state = {
+            "accounts": [
+                account_entry(
+                    total=12.0,
+                    expiry=(now - timedelta(days=1)).isoformat(),
+                )
+            ]
+        }
+        lines = gcp_credits.credit_burn_lines(state, now=now, snapshots=[])
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn("GCP: SGD 12.00", line)
+        self.assertIn("expired 2026-12-31", line)
+        self.assertNotIn("lasts past expiry", line)
+        self.assertNotIn("runs out", line)
+        self.assertNotIn("collecting", line)
+
+    def test_dashboard_burn_handles_missing_empty_and_corrupt_files(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        state = {"accounts": [account_entry(total=100.0, expiry=expiry)]}
+        gcp_credits.atomic_write_json(self.root / "gcp-credits.json", state)
+
+        lines = gcp_credits.credit_burn_lines_for_state_dir(
+            self.root, now=now
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("collecting", lines[0])
+
+        snapshots_path = self.root / "gcp-credits-snapshots.json"
+        snapshots_path.write_text("{not valid json", encoding="utf-8")
+        lines = gcp_credits.credit_burn_lines_for_state_dir(
+            self.root, now=now
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("collecting", lines[0])
+
+        snapshots_path.write_text("", encoding="utf-8")
+        lines = gcp_credits.credit_burn_lines_for_state_dir(
+            self.root, now=now
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("collecting", lines[0])
+
+        (self.root / "gcp-credits.json").write_text(
+            "corrupt state", encoding="utf-8"
+        )
+        self.assertEqual(
+            gcp_credits.credit_burn_lines_for_state_dir(self.root, now=now),
+            [],
+        )
+        (self.root / "gcp-credits.json").write_text("", encoding="utf-8")
+        self.assertEqual(
+            gcp_credits.credit_burn_lines_for_state_dir(self.root, now=now),
+            [],
+        )
+
+    def test_dashboard_burn_multi_account_labels_and_no_secret_leak(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        billing_code = "DEMO-BILLING-REFERENCE-0123456789ABCDEF"
+        project_name = "demo-project"
+        fake_email = "owner" + chr(64) + "example.invalid"
+        primary = account_entry(
+            total=300.0,
+            expiry=expiry,
+            billing_account=billing_code,
+            project=project_name,
+            console_url=(
+                f"https://console.cloud.google.com/billing/{billing_code}"
+                f"/credits?project={project_name}"
+            ),
+        )
+        secondary = account_entry(
+            account_id="secondary",
+            label=billing_code,
+            total=80.0,
+            currency="EUR",
+            expiry=expiry,
+        )
+        secondary["credits"][0]["display_name"] = (
+            f"Credit {fake_email} {billing_code}"
+        )
+        unauthenticated = account_entry(
+            account_id="tertiary",
+            label="Third",
+            total=None,
+            currency="",
+            expiry=None,
+            error="Google session is not signed in",
+        )
+        state = {
+            "accounts": [primary, secondary, unauthenticated],
+            "billing_account": billing_code,
+            "project": project_name,
+        }
+        snapshots = [
+            snapshot_entry(now - timedelta(days=2), 320.0, "primary", "SGD"),
+            snapshot_entry(now, 300.0, "primary", "SGD"),
+            snapshot_entry(now - timedelta(days=2), 100.0, "secondary", "EUR"),
+            snapshot_entry(now, 80.0, "secondary", "EUR"),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("Primary: SGD 300.00"))
+        self.assertTrue(lines[1].startswith("Secondary: EUR 80.00"))
+        self.assertIn("✓ lasts past expiry (+SGD 100.00 left)", lines[0])
+        self.assertIn("⚠ runs out 2027-01-09 (12d short)", lines[1])
+        joined = "\n".join(lines)
+        for secret in (
+            billing_code,
+            project_name,
+            fake_email,
+            "console.cloud.google.com",
+            "@",
+        ):
+            self.assertNotIn(secret, joined)
+
+    def test_dashboard_burn_reuses_legacy_history_schema(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        state = {
+            "currency": "SGD",
+            "total_remaining": 100.0,
+            "accounts": [account_entry(total=100.0, expiry=expiry)],
+        }
+        legacy = [
+            {
+                "at": (now - timedelta(days=2)).isoformat(),
+                "total": 120.0,
+                "currency": "SGD",
+            },
+            {"at": now.isoformat(), "total": 100.0, "currency": "SGD"},
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=[], legacy_history=legacy
+        )
+        self.assertIn("SGD 10.00/day", lines[0])
+        self.assertIn("⚠ runs out 2027-01-11 (10d short)", lines[0])
+
+        legacy_mixed = [
+            {
+                "at": (now - timedelta(days=2)).isoformat(),
+                "currency": "MIXED",
+                "totals_by_currency": {"SGD": 120.0, "EUR": 50.0},
+            },
+            {
+                "at": now.isoformat(),
+                "currency": "MIXED",
+                "totals_by_currency": {"SGD": 100.0, "EUR": 50.0},
+            },
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=[], legacy_history=legacy_mixed
+        )
+        self.assertIn("SGD 10.00/day", lines[0])
+
+    def test_partial_failure_records_per_account_snapshot_history(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        targets = [
+            {"id": "primary", "label": "Primary", "url": "http://localhost:9320/credits"},
+            {"id": "secondary", "label": "Second account", "url": "http://localhost:9322/credits"},
+        ]
+
+        def fetch_target(target):
+            if target["id"] == "secondary":
+                raise RuntimeError("Google session is not signed in")
+            return payload(
+                total=fetch_target.total,
+                credits=[
+                    {
+                        "display_name": "GCP Free Credit",
+                        "remaining": fetch_target.total,
+                        "value": fetch_target.total,
+                        "currency": "SGD",
+                        "end_time": expiry,
+                        "active": True,
+                    }
+                ],
+            )
+
+        fetch_target.total = 100.0
+        state = gcp_credits.run_once(
+            now=now,
+            fetch_fn=fetch_target,
+            notify_fn=self.notify,
+            threshold=50.0,
+            targets=targets,
+        )
+        self.assertEqual(state["total_remaining"], 100.0)
+        self.assertFalse((self.root / "gcp-credits-history.json").exists())
+        samples = gcp_credits.load_account_snapshots(self.root)
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(samples[0]["account_id"], "primary")
+        self.assertEqual(samples[0]["total_remaining"], 100.0)
+
+        later = now + timedelta(days=2)
+        fetch_target.total = 80.0
+        state = gcp_credits.run_once(
+            now=later,
+            fetch_fn=fetch_target,
+            notify_fn=self.notify,
+            threshold=50.0,
+            targets=targets,
+        )
+        self.assertEqual(state["total_remaining"], 80.0)
+        samples = gcp_credits.load_account_snapshots(self.root)
+        self.assertEqual(len(samples), 2)
+        self.assertEqual([sample["total_remaining"] for sample in samples], [100.0, 80.0])
+        lines = gcp_credits.credit_burn_lines_for_state_dir(
+            self.root, now=later
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("Primary: SGD 80.00"))
+        self.assertIn("SGD 10.00/day", lines[0])
+        self.assertIn("⚠ runs out 2027-01-11 (10d short)", lines[0])
+
+    def test_account_expiry_uses_earliest_active_positive_credit(self):
+        account = {
+            "credits": [
+                {
+                    "remaining": 0,
+                    "end_time": "2027-01-01T00:00:00Z",
+                    "active": True,
+                },
+                {
+                    "remaining": 5,
+                    "end_time": "2027-03-01T00:00:00Z",
+                    "active": True,
+                },
+                {
+                    "remaining": 10,
+                    "end_time": "2027-02-01T00:00:00Z",
+                    "active": True,
+                },
+            ]
+        }
+        self.assertEqual(
+            gcp_credits.account_expiry(account),
+            datetime(2027, 2, 1, tzinfo=timezone.utc),
+        )
 
 
 if __name__ == "__main__":

@@ -46,6 +46,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import attention  # noqa: E402
+import gcp_credits  # noqa: E402
 from assistant_common import atomic_write_json, load_env_file  # noqa: E402
 
 
@@ -69,6 +70,9 @@ MAX_CHARS_PER_ITEM = 20000
 MAX_SEEN_ITEM_IDS = 1000
 MAX_BRIDGE_IDS = 500
 MAX_TRACKED_SENT_MESSAGES = 200
+MAX_CARD_MESSAGES = 200
+MAX_CALLBACK_TOKENS = 500
+MAX_DISMISSALS = 500
 CLEAR_DELETE_WINDOW_SECONDS = 48 * 3600
 DEFAULT_DASHBOARD_POLL_INTERVAL = 5.0
 DEFAULT_TRACKER_TIMEOUT = 15.0
@@ -145,6 +149,10 @@ _EXT_TO_MIME = {
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 CLEAR_COMMAND_RE = re.compile(
     r"^\s*/clear(?:@[A-Za-z0-9_]+)?\s*$", re.IGNORECASE
+)
+START_COMMAND_RE = re.compile(
+    r"^\s*/start(?:@[A-Za-z0-9_]+)?(?:\s+[\s\S]*)?\s*$",
+    re.IGNORECASE,
 )
 MEDIA_KEYS = (
     "photo",
@@ -244,6 +252,12 @@ def is_clear_command(text: Any) -> bool:
     if not isinstance(text, str):
         return False
     return bool(CLEAR_COMMAND_RE.fullmatch(text.strip()))
+
+
+def is_start_command(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    return bool(START_COMMAND_RE.fullmatch(text))
 
 
 @dataclass(frozen=True)
@@ -442,6 +456,9 @@ class StateStore:
             "dashboard_message_id": None,
             "dashboard_last_hash": None,
             "sent_messages": [],
+            "card_messages": {},
+            "callback_tokens": {},
+            "dismissals": {},
         }
 
     def _load(self) -> dict[str, Any]:
@@ -525,6 +542,136 @@ class StateStore:
                     }
                 )
             data["sent_messages"] = tracked[-MAX_TRACKED_SENT_MESSAGES:]
+        raw_cards = raw.get("card_messages")
+        if isinstance(raw_cards, dict):
+            cards: dict[str, dict[str, Any]] = {}
+            for key, entry in raw_cards.items():
+                if not isinstance(key, str) or not key or len(key) > 260:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                message_id = entry.get("message_id")
+                sent_at = entry.get("sent_at")
+                content_hash = entry.get("content_hash")
+                if (
+                    not isinstance(message_id, int)
+                    or isinstance(message_id, bool)
+                    or message_id <= 0
+                ):
+                    continue
+                if (
+                    not isinstance(sent_at, (int, float))
+                    or isinstance(sent_at, bool)
+                ):
+                    continue
+                if not isinstance(content_hash, str) or not content_hash:
+                    continue
+                kind = entry.get("kind")
+                if kind not in {
+                    attention.CARD_STATUS_KEY,
+                    attention.CARD_BOUNTY_KEY,
+                    "item",
+                }:
+                    if key == attention.CARD_STATUS_KEY:
+                        kind = attention.CARD_STATUS_KEY
+                    elif key == attention.CARD_BOUNTY_KEY:
+                        kind = attention.CARD_BOUNTY_KEY
+                    elif key.startswith(attention.CARD_ITEM_PREFIX):
+                        kind = "item"
+                    else:
+                        continue
+                normalized: dict[str, Any] = {
+                    "message_id": message_id,
+                    "content_hash": content_hash,
+                    "sent_at": float(sent_at),
+                    "kind": kind,
+                }
+                if kind == "item":
+                    item_id = entry.get("item_id")
+                    if not isinstance(item_id, str) or not item_id:
+                        if key.startswith(attention.CARD_ITEM_PREFIX):
+                            item_id = key[len(attention.CARD_ITEM_PREFIX) :]
+                        else:
+                            continue
+                    token = entry.get("token")
+                    if not isinstance(token, str) or not token:
+                        token = attention.item_callback_token(item_id)
+                    normalized["item_id"] = item_id
+                    normalized["token"] = token
+                cards[key] = normalized
+            if len(cards) > MAX_CARD_MESSAGES:
+                protected = {
+                    attention.CARD_STATUS_KEY,
+                    attention.CARD_BOUNTY_KEY,
+                }
+                removable = [
+                    key for key in cards if key not in protected
+                ]
+                for drop_key in removable[
+                    : len(cards) - MAX_CARD_MESSAGES
+                ]:
+                    cards.pop(drop_key, None)
+            data["card_messages"] = cards
+        raw_tokens = raw.get("callback_tokens")
+        if isinstance(raw_tokens, dict):
+            tokens: dict[str, str] = {}
+            for token, item_id in raw_tokens.items():
+                if (
+                    isinstance(token, str)
+                    and token
+                    and isinstance(item_id, str)
+                    and item_id
+                ):
+                    tokens[token] = item_id
+            data["callback_tokens"] = dict(
+                list(tokens.items())[-MAX_CALLBACK_TOKENS:]
+            )
+        raw_dismissals = raw.get("dismissals")
+        if isinstance(raw_dismissals, dict):
+            dismissals: dict[str, dict[str, Any]] = {}
+            for item_id, entry in raw_dismissals.items():
+                if not isinstance(item_id, str) or not item_id:
+                    continue
+                if isinstance(entry, str):
+                    fingerprint = entry
+                    dismissed_at = 0.0
+                    source = ""
+                    item_created_at = ""
+                elif isinstance(entry, dict):
+                    fingerprint = entry.get("fingerprint")
+                    raw_at = entry.get("dismissed_at")
+                    dismissed_at = (
+                        float(raw_at)
+                        if isinstance(raw_at, (int, float))
+                        and not isinstance(raw_at, bool)
+                        else 0.0
+                    )
+                    source = str(entry.get("source") or "")[:120]
+                    raw_created = entry.get("item_created_at")
+                    item_created_at = (
+                        raw_created[:120]
+                        if isinstance(raw_created, str)
+                        else ""
+                    )
+                else:
+                    continue
+                if not isinstance(fingerprint, str) or not fingerprint:
+                    continue
+                parsed_dismissal = {
+                    "fingerprint": fingerprint,
+                    "dismissed_at": dismissed_at,
+                    "source": source,
+                }
+                if item_created_at:
+                    parsed_dismissal["item_created_at"] = item_created_at
+                dismissals[item_id] = parsed_dismissal
+            data["dismissals"] = dict(
+                list(dismissals.items())[-MAX_DISMISSALS:]
+            )
+        status_card = data["card_messages"].get(attention.CARD_STATUS_KEY)
+        if status_card is not None:
+            data["dashboard_message_id"] = status_card["message_id"]
+            data["dashboard_last_hash"] = status_card["content_hash"]
         return data
 
     def _save_locked(self) -> None:
@@ -680,6 +827,198 @@ class StateStore:
     def clear_dashboard(self) -> None:
         self.set_dashboard_message(None, None)
 
+    def card_messages(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._data.get("card_messages", {}))
+
+    def set_card_message(
+        self,
+        key: str,
+        *,
+        message_id: int,
+        content_hash: str,
+        sent_at: float,
+        kind: str,
+        item_id: str | None = None,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(key, str) or not key:
+            raise ValueError("card key is required")
+        if (
+            not isinstance(message_id, int)
+            or isinstance(message_id, bool)
+            or message_id <= 0
+        ):
+            raise ValueError("message_id must be a positive integer")
+        if kind not in {
+            attention.CARD_STATUS_KEY,
+            attention.CARD_BOUNTY_KEY,
+            "item",
+        }:
+            raise ValueError(f"invalid card kind: {kind!r}")
+        if not isinstance(content_hash, str) or not content_hash:
+            raise ValueError("content_hash is required")
+        entry: dict[str, Any] = {
+            "message_id": message_id,
+            "content_hash": content_hash,
+            "sent_at": float(sent_at),
+            "kind": kind,
+        }
+        if kind == "item":
+            normalized_id = str(item_id or "").strip()
+            if not normalized_id:
+                if key.startswith(attention.CARD_ITEM_PREFIX):
+                    normalized_id = key[len(attention.CARD_ITEM_PREFIX) :]
+                else:
+                    raise ValueError("item_id is required for item cards")
+            normalized_token = str(token or "").strip() or (
+                attention.item_callback_token(normalized_id)
+            )
+            entry["item_id"] = normalized_id
+            entry["token"] = normalized_token
+        with self._lock:
+            cards = self._data.setdefault("card_messages", {})
+            cards[key] = entry
+            if len(cards) > MAX_CARD_MESSAGES:
+                protected = {
+                    attention.CARD_STATUS_KEY,
+                    attention.CARD_BOUNTY_KEY,
+                }
+                removable = [
+                    card_key
+                    for card_key in cards
+                    if card_key not in protected
+                ]
+                for drop_key in removable[
+                    : len(cards) - MAX_CARD_MESSAGES
+                ]:
+                    cards.pop(drop_key, None)
+            if kind == "item" and entry.get("token") and entry.get("item_id"):
+                self._remember_callback_token_locked(
+                    entry["token"], entry["item_id"]
+                )
+            if key == attention.CARD_STATUS_KEY:
+                self._data["dashboard_message_id"] = message_id
+                self._data["dashboard_last_hash"] = content_hash
+            self._save_locked()
+            return copy.deepcopy(entry)
+
+    def remove_card_message(self, key: str) -> dict[str, Any] | None:
+        with self._lock:
+            cards = self._data.setdefault("card_messages", {})
+            removed = cards.pop(key, None)
+            if removed is None:
+                return None
+            if key == attention.CARD_STATUS_KEY:
+                self._data["dashboard_message_id"] = None
+                self._data["dashboard_last_hash"] = None
+            self._save_locked()
+            return copy.deepcopy(removed)
+
+    def clear_card_messages(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            removed = copy.deepcopy(
+                self._data.get("card_messages", {})
+            )
+            changed = bool(removed) or bool(
+                self._data.get("dashboard_message_id")
+            ) or bool(self._data.get("dashboard_last_hash"))
+            self._data["card_messages"] = {}
+            self._data["dashboard_message_id"] = None
+            self._data["dashboard_last_hash"] = None
+            if changed:
+                self._save_locked()
+            return removed
+
+    def _remember_callback_token_locked(
+        self, token: str, item_id: str
+    ) -> None:
+        tokens = self._data.setdefault("callback_tokens", {})
+        if tokens.get(token) == item_id:
+            return
+        tokens[token] = item_id
+        if len(tokens) > MAX_CALLBACK_TOKENS:
+            for drop_token in list(tokens.keys())[
+                : len(tokens) - MAX_CALLBACK_TOKENS
+            ]:
+                tokens.pop(drop_token, None)
+
+    def remember_callback_token(self, token: str, item_id: str) -> None:
+        if not isinstance(token, str) or not token:
+            return
+        if not isinstance(item_id, str) or not item_id:
+            return
+        with self._lock:
+            before = self._data.setdefault("callback_tokens", {}).get(token)
+            if before == item_id:
+                return
+            self._remember_callback_token_locked(token, item_id)
+            self._save_locked()
+
+    def callback_token_item(self, token: str) -> str | None:
+        if not isinstance(token, str) or not token:
+            return None
+        with self._lock:
+            mapped = self._data.get("callback_tokens", {}).get(token)
+            if isinstance(mapped, str) and mapped:
+                return mapped
+            for entry in self._data.get("card_messages", {}).values():
+                if isinstance(entry, dict) and entry.get("token") == token:
+                    item_id = entry.get("item_id")
+                    if isinstance(item_id, str) and item_id:
+                        return item_id
+        return None
+
+    def dismissals(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._data.get("dismissals", {}))
+
+    def set_dismissal(
+        self,
+        item_id: str,
+        fingerprint: str,
+        *,
+        dismissed_at: float,
+        source: str = "",
+        item_created_at: str = "",
+    ) -> None:
+        normalized_id = str(item_id or "").strip()
+        if not normalized_id:
+            raise ValueError("item_id is required")
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise ValueError("fingerprint is required")
+        with self._lock:
+            entries = self._data.setdefault("dismissals", {})
+            entry = {
+                "fingerprint": fingerprint,
+                "dismissed_at": float(dismissed_at),
+                "source": str(source or "")[:120],
+            }
+            created = str(item_created_at or "")[:120]
+            if created:
+                entry["item_created_at"] = created
+            entries[normalized_id] = entry
+            if len(entries) > MAX_DISMISSALS:
+                ordered = sorted(
+                    entries.items(),
+                    key=lambda pair: float(
+                        pair[1].get("dismissed_at", 0.0)
+                    ),
+                )
+                for drop_id, _ in ordered[
+                    : len(entries) - MAX_DISMISSALS
+                ]:
+                    entries.pop(drop_id, None)
+            self._save_locked()
+
+    def remove_dismissal(self, item_id: str) -> bool:
+        with self._lock:
+            entries = self._data.setdefault("dismissals", {})
+            if entries.pop(str(item_id or ""), None) is None:
+                return False
+            self._save_locked()
+            return True
+
     def record_sent_messages(
         self,
         message_ids: Any,
@@ -726,6 +1065,35 @@ class StateStore:
         with self._lock:
             self._data["sent_messages"] = []
             self._save_locked()
+
+    def remove_sent_messages(self, message_ids: Any) -> None:
+        if isinstance(message_ids, int) and not isinstance(message_ids, bool):
+            values = [message_ids]
+        else:
+            try:
+                values = list(message_ids or [])
+            except TypeError:
+                values = []
+        targets = {
+            value
+            for value in values
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and value > 0
+        }
+        if not targets:
+            return
+        with self._lock:
+            entries = self._data.get("sent_messages", [])
+            filtered = [
+                entry
+                for entry in entries
+                if isinstance(entry, dict)
+                and entry.get("message_id") not in targets
+            ]
+            if len(filtered) != len(entries):
+                self._data["sent_messages"] = filtered
+                self._save_locked()
 
 
 class TelegramError(Exception):
@@ -2103,7 +2471,7 @@ class TelegramClient:
         *,
         offset: int,
         timeout: int = TELEGRAM_LONG_POLL_TIMEOUT,
-        allowed_updates: tuple[str, ...] = ("message",),
+        allowed_updates: tuple[str, ...] = ("message", "callback_query"),
     ) -> list[dict[str, Any]]:
         result = self._call(
             "getUpdates",
@@ -2123,6 +2491,7 @@ class TelegramClient:
         text: str,
         *,
         chat_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> list[int]:
         chat = str(chat_id or self.owner_id)
         if not chat:
@@ -2131,10 +2500,14 @@ class TelegramClient:
         if not rendered_html:
             return []
         message_ids: list[int] = []
-        for chunk_html in split_telegram_html(
-            rendered_html, TELEGRAM_HTML_MAX_CHARS
+        for index, chunk_html in enumerate(
+            split_telegram_html(rendered_html, TELEGRAM_HTML_MAX_CHARS)
         ):
-            result = self._send_chunk(chat, chunk_html)
+            result = self._send_chunk(
+                chat,
+                chunk_html,
+                reply_markup=reply_markup if index == 0 else None,
+            )
             if isinstance(result, dict) and isinstance(
                 result.get("message_id"), int
             ):
@@ -2148,6 +2521,7 @@ class TelegramClient:
         chat_id: str | None = None,
         disable_notification: bool = False,
         disable_web_page_preview: bool = True,
+        reply_markup: dict[str, Any] | None = None,
     ) -> list[int]:
         """Send already-rendered Telegram HTML without Markdown conversion."""
         chat = str(chat_id or self.owner_id)
@@ -2156,14 +2530,15 @@ class TelegramClient:
         if not html_text or not html_text.strip():
             return []
         message_ids: list[int] = []
-        for chunk_html in split_telegram_html(
-            html_text, TELEGRAM_HTML_MAX_CHARS
+        for index, chunk_html in enumerate(
+            split_telegram_html(html_text, TELEGRAM_HTML_MAX_CHARS)
         ):
             result = self._send_chunk(
                 chat,
                 chunk_html,
                 disable_notification=disable_notification,
                 disable_web_page_preview=disable_web_page_preview,
+                reply_markup=reply_markup if index == 0 else None,
             )
             if isinstance(result, dict) and isinstance(
                 result.get("message_id"), int
@@ -2180,6 +2555,7 @@ class TelegramClient:
         *,
         chat_id: str | None = None,
         disable_web_page_preview: bool = True,
+        reply_markup: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Edit an existing Telegram message with HTML (plain fallback)."""
         chat = str(chat_id or self.owner_id)
@@ -2200,6 +2576,8 @@ class TelegramClient:
             }
             if not plain:
                 payload["parse_mode"] = "HTML"
+            if reply_markup is not None:
+                payload["reply_markup"] = reply_markup
             try:
                 result = self._call("editMessageText", payload)
                 if isinstance(result, dict):
@@ -2227,6 +2605,38 @@ class TelegramClient:
                 raise
 
     edit_message_text = edit_message
+
+    def answer_callback_query(
+        self,
+        callback_query_id: str,
+        text: str | None = None,
+        *,
+        show_alert: bool = False,
+    ) -> bool:
+        """Acknowledge an inline-keyboard callback query quickly."""
+        query_id = str(callback_query_id or "").strip()
+        if not query_id:
+            raise ValueError("callback_query_id is required")
+        payload: dict[str, Any] = {"callback_query_id": query_id}
+        if text is not None:
+            payload["text"] = str(text)[:200]
+        if show_alert:
+            payload["show_alert"] = True
+        attempts = 0
+        while True:
+            try:
+                result = self._call("answerCallbackQuery", payload)
+                if isinstance(result, bool):
+                    return result
+                return True
+            except TelegramError as error:
+                if error.transient and attempts < self.max_attempts - 1:
+                    self._sleep_before_retry(attempts, error)
+                    attempts += 1
+                    continue
+                raise
+
+    answer_callback = answer_callback_query
 
     def delete_message(
         self,
@@ -2298,6 +2708,7 @@ class TelegramClient:
         *,
         disable_notification: bool = False,
         disable_web_page_preview: bool = True,
+        reply_markup: dict[str, Any] | None = None,
     ) -> Any:
         plain = False
         attempts = 0
@@ -2309,6 +2720,8 @@ class TelegramClient:
             }
             if not plain:
                 payload["parse_mode"] = "HTML"
+            if reply_markup is not None:
+                payload["reply_markup"] = reply_markup
             if disable_notification:
                 payload["disable_notification"] = True
             try:
@@ -2773,6 +3186,7 @@ class Bridge:
         )
         self._last_tracker_error: str | None = None
         self._last_tracker_summary: tuple[int, int, int, int] | None = None
+        self._last_credit_error: str | None = None
         dashboard_state = state.dashboard_state()
         self._health_lock = threading.Lock()
         self._health: dict[str, Any] = {
@@ -2856,6 +3270,20 @@ class Bridge:
                 removed=summary[2],
                 active_total=summary[3],
             )
+
+    def _credit_burn_lines(self, *, now: Any = None) -> list[str]:
+        try:
+            lines = gcp_credits.credit_burn_lines_for_state_dir(
+                self._attention_path.parent, now=now
+            )
+        except Exception as error:
+            message = f"{type(error).__name__}: {str(error)[:160]}"
+            if message != self._last_credit_error:
+                self._last_credit_error = message
+                self._log("credit_burn_error", error=message)
+            return []
+        self._last_credit_error = None
+        return lines
 
     def _create_dashboard_locked(
         self,
@@ -2972,6 +3400,95 @@ class Bridge:
             )
         return sent
 
+    def _send_card_message_locked(
+        self, card: dict[str, Any], *, sent_at: float
+    ) -> int:
+        message_ids = self.telegram.send_html_message(
+            card["html"],
+            chat_id=self.config.owner_id,
+            disable_notification=True,
+            reply_markup=card.get("reply_markup"),
+        )
+        if not message_ids:
+            raise TelegramError(
+                "sendMessage",
+                code=None,
+                description="dashboard card send returned no message_id",
+            )
+        self._record_sent_ids(message_ids, sent_at=sent_at)
+        return message_ids[0]
+
+    def _pin_status_card_locked(self, message_id: int) -> bool:
+        if not self.config.dashboard_pin:
+            return False
+        try:
+            self.telegram.pin_message(
+                message_id,
+                chat_id=self.config.owner_id,
+                disable_notification=True,
+            )
+            return True
+        except Exception as error:
+            self._log(
+                "dashboard_pin_error",
+                message_id=message_id,
+                status_code=getattr(error, "code", None),
+                error=type(error).__name__,
+            )
+            return False
+
+    def _filter_dismissed_items_locked(
+        self, items: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Hide dismissed items while their condition is unchanged.
+
+        A dismissal lives only while its underlying active item is present
+        with the same content fingerprint.  Once the producer removes the
+        item (recovery) or recreates a fresh incident, the dismissal is
+        pruned so a later identical sign-out/re-expire appears again.
+        """
+        dismissals = self.state.dismissals()
+        if not dismissals:
+            return list(items)
+        by_id = {
+            str(item.get("id") or ""): item
+            for item in items
+            if isinstance(item, dict) and item.get("id")
+        }
+        for item_id, entry in list(dismissals.items()):
+            item = by_id.get(item_id)
+            if item is None:
+                self.state.remove_dismissal(item_id)
+                dismissals.pop(item_id, None)
+                continue
+            stored_created = entry.get("item_created_at")
+            current_created = item.get("created_at")
+            if (
+                stored_created
+                and current_created
+                and stored_created != current_created
+            ):
+                self.state.remove_dismissal(item_id)
+                dismissals.pop(item_id, None)
+                continue
+            if attention.dismissal_fingerprint(item) != entry.get(
+                "fingerprint"
+            ):
+                self.state.remove_dismissal(item_id)
+                dismissals.pop(item_id, None)
+        visible: list[dict[str, Any]] = []
+        for item in items:
+            item_id = str(item.get("id") or "")
+            entry = dismissals.get(item_id)
+            if (
+                entry is not None
+                and entry.get("fingerprint")
+                == attention.dismissal_fingerprint(item)
+            ):
+                continue
+            visible.append(item)
+        return visible
+
     def sync_dashboard(
         self,
         *,
@@ -2979,86 +3496,336 @@ class Bridge:
         now: Any = None,
         sync_tracker: bool = True,
         notice: Any = None,
+        send_alerts: bool = True,
     ) -> str:
-        """Create/edit the single live dashboard and send pending alerts."""
+        """Reconcile the per-card attention dashboard and pending alerts."""
         if not self.config.dashboard_enabled:
             return "disabled"
         with self._dashboard_lock:
             if sync_tracker:
                 self._sync_tracker_if_configured(now=now)
-            items = attention.active_items(
+            raw_items = attention.active_items(
                 state_file=self._attention_path, now=now
             )
+            visible_items = self._filter_dismissed_items_locked(raw_items)
+            credit_lines = self._credit_burn_lines(now=now)
             tracker_public_url = self._tracker_public_url()
-            content_hash = attention.dashboard_content_hash(
-                items, tracker_public_url=tracker_public_url
+            cards = attention.render_dashboard_cards(
+                visible_items,
+                now=now,
+                tracker_public_url=tracker_public_url,
+                credit_lines=credit_lines,
+                notice=notice,
             )
+            desired = {card["key"]: card for card in cards}
+            existing_cards = self.state.card_messages()
             dashboard = self.state.dashboard_state()
-            message_id = dashboard.get("message_id")
-            last_hash = dashboard.get("last_hash")
-            action = "unchanged"
+            legacy_id = dashboard.get("message_id")
+            legacy_migrated = False
             if (
-                force
-                or notice
-                or message_id is None
-                or last_hash != content_hash
+                isinstance(legacy_id, int)
+                and not isinstance(legacy_id, bool)
+                and legacy_id > 0
+                and attention.CARD_STATUS_KEY not in existing_cards
             ):
-                html_text = attention.render_dashboard_html(
-                    items,
-                    now=now,
-                    tracker_public_url=tracker_public_url,
-                    notice=notice,
-                )
-                if message_id is None:
-                    action = self._create_dashboard_locked(
-                        html_text, content_hash, items
+                outcome = "deleted"
+                error_code: int | None = None
+                error_desc: str | None = None
+                try:
+                    self.telegram.delete_message(
+                        legacy_id, chat_id=self.config.owner_id
                     )
-                else:
+                except TelegramError as error:
+                    error_code = error.code
+                    error_desc = (error.description or "")[:160]
+                    if _is_delete_target_benign(error):
+                        outcome = "deleted"
+                    elif error.permanent:
+                        outcome = "pruned_permanent"
+                    else:
+                        self._log(
+                            "dashboard_migration_retry",
+                            old_message_id=legacy_id,
+                            status_code=error_code,
+                            error=error_desc,
+                        )
+                        raise
+                self.state.clear_dashboard()
+                self.state.remove_sent_messages([legacy_id])
+                legacy_migrated = True
+                suppressed_alerts = 0
+                for item in visible_items:
+                    item_id = item.get("id")
+                    if isinstance(item_id, str) and item_id:
+                        attention.mark_alerted(
+                            item_id,
+                            attention.item_fingerprint(item),
+                            state_file=self._attention_path,
+                            now=now,
+                        )
+                        suppressed_alerts += 1
+                self._log(
+                    "dashboard_migrated",
+                    old_message_id=legacy_id,
+                    delete_outcome=outcome,
+                    status_code=error_code,
+                    error=error_desc,
+                    card_count=len(cards),
+                    item_count=len(visible_items),
+                    alerts_suppressed=suppressed_alerts,
+                )
+            had_cards = bool(existing_cards)
+            created = 0
+            edited = 0
+            recreated = 0
+            deleted = 0
+            now_epoch = self._now()
+            for card in cards:
+                if card["kind"] == "item":
+                    self.state.remember_callback_token(
+                        card["token"], card["item_id"]
+                    )
+            for card in cards:
+                key = card["key"]
+                running = existing_cards.get(key)
+                reply_markup = card.get("reply_markup")
+                if running is not None:
+                    content_changed = (
+                        running.get("content_hash")
+                        != card["content_hash"]
+                    )
+                    force_status = bool(
+                        force
+                        and card["kind"] == attention.CARD_STATUS_KEY
+                    )
+                    notice_status = bool(
+                        notice
+                        and card["kind"] == attention.CARD_STATUS_KEY
+                    )
+                    if not (
+                        content_changed or force_status or notice_status
+                    ):
+                        if card["kind"] == "item" and (
+                            running.get("item_id") != card["item_id"]
+                            or running.get("token") != card["token"]
+                        ):
+                            self.state.set_card_message(
+                                key,
+                                message_id=running["message_id"],
+                                content_hash=running["content_hash"],
+                                sent_at=running["sent_at"],
+                                kind=card["kind"],
+                                item_id=card.get("item_id"),
+                                token=card.get("token"),
+                            )
+                        continue
                     try:
                         self.telegram.edit_message(
-                            message_id,
-                            html_text,
+                            running["message_id"],
+                            card["html"],
                             chat_id=self.config.owner_id,
+                            reply_markup=reply_markup,
                         )
                     except TelegramError as error:
                         if _is_message_not_modified(error):
-                            self.state.set_dashboard_message(
-                                message_id, content_hash
+                            self.state.set_card_message(
+                                key,
+                                message_id=running["message_id"],
+                                content_hash=card["content_hash"],
+                                sent_at=running["sent_at"],
+                                kind=card["kind"],
+                                item_id=card.get("item_id"),
+                                token=card.get("token"),
                             )
-                        elif error.permanent and _is_edit_target_missing(error):
-                            old_message_id = message_id
-                            self.state.clear_dashboard()
-                            action = self._create_dashboard_locked(
-                                html_text,
-                                content_hash,
-                                items,
-                                event="dashboard_recreated",
+                            continue
+                        if error.permanent and _is_edit_target_missing(error):
+                            old_message_id = running["message_id"]
+                            try:
+                                self.telegram.delete_message(
+                                    old_message_id,
+                                    chat_id=self.config.owner_id,
+                                )
+                            except TelegramError as delete_error:
+                                if not _is_delete_target_benign(
+                                    delete_error
+                                ):
+                                    self._log(
+                                        "dashboard_recreate_delete_error",
+                                        card_key=key,
+                                        message_id=old_message_id,
+                                        status_code=delete_error.code,
+                                        error=(
+                                            delete_error.description or ""
+                                        )[:160],
+                                    )
+                            new_message_id = (
+                                self._send_card_message_locked(
+                                    card, sent_at=now_epoch
+                                )
+                            )
+                            self.state.remove_sent_messages(
+                                [old_message_id]
+                            )
+                            self.state.set_card_message(
+                                key,
+                                message_id=new_message_id,
+                                content_hash=card["content_hash"],
+                                sent_at=now_epoch,
+                                kind=card["kind"],
+                                item_id=card.get("item_id"),
+                                token=card.get("token"),
+                            )
+                            if card["kind"] == attention.CARD_STATUS_KEY:
+                                self._pin_status_card_locked(
+                                    new_message_id
+                                )
+                            recreated += 1
+                            self._log(
+                                "dashboard_recreated",
+                                card_key=key,
+                                message_id=new_message_id,
                                 old_message_id=old_message_id,
+                                item_count=(
+                                    len(visible_items)
+                                    if card["kind"]
+                                    == attention.CARD_STATUS_KEY
+                                    else None
+                                ),
                             )
-                        else:
-                            raise
+                            continue
+                        raise
                     else:
-                        self.state.set_dashboard_message(
-                            message_id, content_hash
+                        self.state.set_card_message(
+                            key,
+                            message_id=running["message_id"],
+                            content_hash=card["content_hash"],
+                            sent_at=running["sent_at"],
+                            kind=card["kind"],
+                            item_id=card.get("item_id"),
+                            token=card.get("token"),
                         )
-                        action = "edited"
+                        edited += 1
                         self._log(
                             "dashboard_edited",
-                            message_id=message_id,
-                            item_count=len(items),
+                            card_key=key,
+                            kind=card["kind"],
+                            message_id=running["message_id"],
+                            item_count=(
+                                len(visible_items)
+                                if card["kind"]
+                                == attention.CARD_STATUS_KEY
+                                else None
+                            ),
                         )
-            alerts_sent = (
-                self._send_pending_alerts_locked(items, now=now)
-                if self.config.dashboard_alerts
-                else 0
-            )
-            if action == "unchanged" and alerts_sent:
+                else:
+                    message_id = self._send_card_message_locked(
+                        card, sent_at=now_epoch
+                    )
+                    self.state.set_card_message(
+                        key,
+                        message_id=message_id,
+                        content_hash=card["content_hash"],
+                        sent_at=now_epoch,
+                        kind=card["kind"],
+                        item_id=card.get("item_id"),
+                        token=card.get("token"),
+                    )
+                    created += 1
+                    if card["kind"] == attention.CARD_STATUS_KEY:
+                        pinned = self._pin_status_card_locked(message_id)
+                        self._log(
+                            "dashboard_created",
+                            card_key=key,
+                            message_id=message_id,
+                            item_count=len(visible_items),
+                            card_count=len(cards),
+                            pinned=pinned,
+                        )
+                    else:
+                        self._log(
+                            "dashboard_card_created",
+                            card_key=key,
+                            kind=card["kind"],
+                            message_id=message_id,
+                            item_id=card.get("item_id"),
+                        )
+            for key, entry in list(existing_cards.items()):
+                if key in desired:
+                    continue
+                message_id = entry.get("message_id")
+                if (
+                    not isinstance(message_id, int)
+                    or isinstance(message_id, bool)
+                    or message_id <= 0
+                ):
+                    self.state.remove_card_message(key)
+                    continue
+                outcome = "deleted"
+                status_code: int | None = None
+                error_desc = None
+                try:
+                    self.telegram.delete_message(
+                        message_id, chat_id=self.config.owner_id
+                    )
+                except TelegramError as error:
+                    status_code = error.code
+                    error_desc = (error.description or "")[:160]
+                    if _is_delete_target_benign(error):
+                        outcome = "pruned"
+                    elif error.permanent:
+                        outcome = "pruned_permanent"
+                    else:
+                        self._log(
+                            "dashboard_card_delete_error",
+                            card_key=key,
+                            message_id=message_id,
+                            status_code=status_code,
+                            error=error_desc,
+                            transient=True,
+                        )
+                        raise
+                self.state.remove_card_message(key)
+                self.state.remove_sent_messages([message_id])
+                deleted += 1
+                self._log(
+                    "dashboard_card_deleted",
+                    card_key=key,
+                    kind=entry.get("kind"),
+                    message_id=message_id,
+                    outcome=outcome,
+                    status_code=status_code,
+                    error=error_desc,
+                )
+            alerts_sent = 0
+            if (
+                not legacy_migrated
+                and send_alerts
+                and self.config.dashboard_alerts
+            ):
+                alerts_sent = self._send_pending_alerts_locked(
+                    visible_items, now=now
+                )
+            if recreated:
+                action = "recreated"
+            elif created and not had_cards:
+                action = "created"
+            elif created or edited or deleted:
+                action = "edited"
+            elif alerts_sent:
                 action = "alerted"
-            dashboard = self.state.dashboard_state()
+            else:
+                action = "unchanged"
+            cards_now = self.state.card_messages()
+            status_card = cards_now.get(attention.CARD_STATUS_KEY)
             self.write_health(
                 dashboard_ok=True,
-                dashboard_message_id=dashboard.get("message_id"),
-                dashboard_item_count=len(items),
+                dashboard_message_id=(
+                    status_card.get("message_id")
+                    if status_card is not None
+                    else self.state.dashboard_state().get("message_id")
+                ),
+                dashboard_card_count=len(cards_now),
+                dashboard_item_count=len(visible_items),
             )
             return action
 
@@ -3149,46 +3916,67 @@ class Bridge:
         with self._dashboard_lock:
             now_epoch = self._now()
             tracked = self.state.sent_messages()
+            card_messages = self.state.card_messages()
+            dashboard = self.state.dashboard_state()
+            legacy_id = dashboard.get("message_id")
+            has_legacy_dashboard_id = (
+                isinstance(legacy_id, int)
+                and not isinstance(legacy_id, bool)
+                and legacy_id > 0
+            )
             tracked_ids: set[int] = set()
-            to_delete: list[int] = []
-            queued_ids: set[int] = set()
-            skipped = 0
+            candidates: dict[int, float | None] = {}
             for entry in tracked:
                 message_id = entry.get("message_id")
                 if not isinstance(message_id, int) or isinstance(
                     message_id, bool
                 ):
                     continue
-                tracked_ids.add(message_id)
-                if message_id in queued_ids:
+                if message_id <= 0:
                     continue
+                tracked_ids.add(message_id)
                 raw_sent_at = entry.get("sent_at")
                 sent_at = (
                     float(raw_sent_at)
                     if isinstance(raw_sent_at, (int, float))
                     and not isinstance(raw_sent_at, bool)
-                    else 0.0
+                    else None
                 )
-                age = now_epoch - sent_at
-                if age < 0 or age > CLEAR_DELETE_WINDOW_SECONDS:
-                    skipped += 1
+                candidates.setdefault(message_id, sent_at)
+            for entry in card_messages.values():
+                message_id = entry.get("message_id")
+                if (
+                    not isinstance(message_id, int)
+                    or isinstance(message_id, bool)
+                    or message_id <= 0
+                ):
                     continue
+                tracked_ids.add(message_id)
+                raw_sent_at = entry.get("sent_at")
+                sent_at = (
+                    float(raw_sent_at)
+                    if isinstance(raw_sent_at, (int, float))
+                    and not isinstance(raw_sent_at, bool)
+                    else None
+                )
+                candidates.setdefault(message_id, sent_at)
+            if has_legacy_dashboard_id:
+                tracked_ids.add(legacy_id)
+                candidates.setdefault(legacy_id, None)
+            nothing_tracked = not candidates and not card_messages
+            to_delete: list[int] = []
+            queued_ids: set[int] = set()
+            skipped = 0
+            for message_id, sent_at in candidates.items():
+                if message_id in queued_ids:
+                    continue
+                if sent_at is not None:
+                    age = now_epoch - sent_at
+                    if age < 0 or age > CLEAR_DELETE_WINDOW_SECONDS:
+                        skipped += 1
+                        continue
                 queued_ids.add(message_id)
                 to_delete.append(message_id)
-            dashboard = self.state.dashboard_state()
-            old_dashboard_id = dashboard.get("message_id")
-            has_old_dashboard_id = (
-                isinstance(old_dashboard_id, int)
-                and not isinstance(old_dashboard_id, bool)
-            )
-            if (
-                has_old_dashboard_id
-                and old_dashboard_id not in tracked_ids
-                and old_dashboard_id not in queued_ids
-            ):
-                queued_ids.add(old_dashboard_id)
-                to_delete.append(old_dashboard_id)
-            nothing_tracked = not tracked_ids and not has_old_dashboard_id
             deleted = 0
             missing = 0
             failed = 0
@@ -3239,6 +4027,7 @@ class Bridge:
                 nothing_tracked=nothing_tracked,
             )
             self.state.set_telegram_offset(update_id + 1)
+            self.state.clear_card_messages()
             self.state.clear_dashboard()
             self.state.clear_sent_messages()
             self._log(
@@ -3249,6 +4038,7 @@ class Bridge:
                 missing=missing,
                 failed=failed,
                 command_deleted=command_deleted,
+                cards_cleared=len(card_messages),
                 last_error_code=last_error_code,
                 last_error_description=last_error_description,
                 latency_ms=round((self._clock() - started) * 1000),
@@ -3256,7 +4046,10 @@ class Bridge:
             if self.config.dashboard_enabled:
                 try:
                     self.sync_dashboard(
-                        force=True, sync_tracker=False, notice=notice
+                        force=True,
+                        sync_tracker=False,
+                        notice=notice,
+                        send_alerts=False,
                     )
                 except Exception as error:
                     self._log(
@@ -3269,6 +4062,111 @@ class Bridge:
             else:
                 self._send_clear_notice(notice)
         return "cleared"
+
+    def _handle_start(
+        self, update_id: int, message: dict[str, Any]
+    ) -> str:
+        """Intercept /start locally, clear old cards, and re-send the set."""
+        started = self._clock()
+        with self._dashboard_lock:
+            command_deleted = False
+            cards_deleted = 0
+            cards_missing = 0
+            cards_failed = 0
+            last_error_code: int | None = None
+            last_error_description: str | None = None
+            command_id = message.get("message_id")
+            if isinstance(command_id, int) and not isinstance(command_id, bool):
+                try:
+                    self.telegram.delete_message(
+                        command_id, chat_id=self.config.owner_id
+                    )
+                    command_deleted = True
+                except TelegramError as error:
+                    last_error_code = error.code
+                    last_error_description = (error.description or "")[:160]
+            card_messages = self.state.card_messages()
+            dashboard = self.state.dashboard_state()
+            legacy_id = dashboard.get("message_id")
+            old_card_ids: list[int] = []
+            seen_ids: set[int] = set()
+            for entry in card_messages.values():
+                message_id = entry.get("message_id")
+                if (
+                    isinstance(message_id, int)
+                    and not isinstance(message_id, bool)
+                    and message_id > 0
+                    and message_id != command_id
+                    and message_id not in seen_ids
+                ):
+                    seen_ids.add(message_id)
+                    old_card_ids.append(message_id)
+            if (
+                isinstance(legacy_id, int)
+                and not isinstance(legacy_id, bool)
+                and legacy_id > 0
+                and legacy_id != command_id
+                and legacy_id not in seen_ids
+            ):
+                seen_ids.add(legacy_id)
+                old_card_ids.append(legacy_id)
+            for _, outcome, error in self._delete_for_clear(old_card_ids):
+                if outcome == "deleted":
+                    cards_deleted += 1
+                elif outcome == "missing":
+                    cards_missing += 1
+                    last_error_code = (
+                        error.code if error is not None else None
+                    )
+                    last_error_description = (
+                        (error.description or "")[:160]
+                        if error is not None
+                        else None
+                    )
+                else:
+                    cards_failed += 1
+                    last_error_code = (
+                        error.code if error is not None else None
+                    )
+                    last_error_description = (
+                        (error.description or "")[:160]
+                        if error is not None
+                        else None
+                    )
+            if old_card_ids:
+                self.state.remove_sent_messages(old_card_ids)
+            self.state.clear_card_messages()
+            self.state.clear_dashboard()
+            self.state.set_telegram_offset(update_id + 1)
+            dashboard_action = "disabled"
+            if self.config.dashboard_enabled:
+                try:
+                    dashboard_action = self.sync_dashboard(
+                        force=True,
+                        sync_tracker=False,
+                        send_alerts=False,
+                    )
+                except Exception as error:
+                    dashboard_action = "error"
+                    self._log(
+                        "start_dashboard_error",
+                        update_id=update_id,
+                        status_code=getattr(error, "code", None),
+                        error=type(error).__name__,
+                    )
+            self._log(
+                "start_command",
+                update_id=update_id,
+                command_deleted=command_deleted,
+                cards_deleted=cards_deleted,
+                cards_missing=cards_missing,
+                cards_failed=cards_failed,
+                last_error_code=last_error_code,
+                last_error_description=last_error_description,
+                dashboard_action=dashboard_action,
+                latency_ms=round((self._clock() - started) * 1000),
+            )
+        return "started"
 
     # -- inbound --------------------------------------------------------
 
@@ -3287,6 +4185,312 @@ class Bridge:
             and str(sender.get("id")) == owner
         )
 
+    def is_owner_callback_query(self, callback: dict[str, Any]) -> bool:
+        if not isinstance(callback, dict):
+            return False
+        sender = callback.get("from")
+        message = callback.get("message")
+        chat = message.get("chat") if isinstance(message, dict) else None
+        if not isinstance(sender, dict) or sender.get("is_bot"):
+            return False
+        if not isinstance(chat, dict) or chat.get("type") != "private":
+            return False
+        owner = str(self.config.owner_id)
+        return (
+            str(sender.get("id")) == owner
+            and str(chat.get("id")) == owner
+        )
+
+    def _answer_callback_query(
+        self,
+        callback_query_id: Any,
+        text: str,
+        *,
+        update_id: int,
+    ) -> bool:
+        if (
+            not isinstance(callback_query_id, (str, int))
+            or isinstance(callback_query_id, bool)
+            or not str(callback_query_id).strip()
+        ):
+            return False
+        try:
+            self.telegram.answer_callback_query(
+                str(callback_query_id), text=text
+            )
+            return True
+        except Exception as error:
+            self._log(
+                "callback_answer_error",
+                update_id=update_id,
+                status_code=getattr(error, "code", None),
+                error=(
+                    getattr(error, "description", "")
+                    or type(error).__name__
+                )[:160],
+            )
+            return False
+
+    def _delete_item_card_locked(
+        self,
+        card_key: str | None,
+        card_entry: dict[str, Any] | None,
+        callback_message_id: int | None,
+    ) -> bool:
+        """Delete one dismissed item card, pruning stale state safely."""
+        message_id: int | None = None
+        if card_entry is not None:
+            raw_id = card_entry.get("message_id")
+            if (
+                isinstance(raw_id, int)
+                and not isinstance(raw_id, bool)
+                and raw_id > 0
+            ):
+                message_id = raw_id
+        elif callback_message_id is not None:
+            message_id = callback_message_id
+        if message_id is None:
+            if card_key:
+                self.state.remove_card_message(card_key)
+            return False
+        deleted = False
+        outcome = "deleted"
+        status_code: int | None = None
+        error_desc: str | None = None
+        try:
+            self.telegram.delete_message(
+                message_id, chat_id=self.config.owner_id
+            )
+            deleted = True
+        except TelegramError as error:
+            status_code = error.code
+            error_desc = (error.description or "")[:160]
+            if _is_delete_target_benign(error):
+                outcome = "pruned"
+                deleted = True
+            elif error.permanent:
+                outcome = "pruned_permanent"
+                deleted = True
+            else:
+                self._log(
+                    "dashboard_card_delete_error",
+                    card_key=card_key,
+                    message_id=message_id,
+                    status_code=status_code,
+                    error=error_desc,
+                    transient=True,
+                )
+        if deleted:
+            if card_key and card_entry is not None:
+                self.state.remove_card_message(card_key)
+            self.state.remove_sent_messages([message_id])
+            self._log(
+                "dashboard_card_deleted",
+                card_key=card_key,
+                kind="item",
+                message_id=message_id,
+                outcome=outcome,
+                status_code=status_code,
+                error=error_desc,
+            )
+        return deleted
+
+    def _handle_callback_query(
+        self, update_id: int, callback: dict[str, Any]
+    ) -> str:
+        started = self._clock()
+        if not self.is_owner_callback_query(callback):
+            message = callback.get("message")
+            chat = (
+                message.get("chat")
+                if isinstance(message, dict)
+                and isinstance(message.get("chat"), dict)
+                else {}
+            )
+            self.state.set_telegram_offset(update_id + 1)
+            self._log(
+                "ignored_update",
+                update_id=update_id,
+                chat_type=chat.get("type"),
+                reason="not_owner_dm",
+                callback_query=True,
+            )
+            return "ignored"
+        callback_id = callback.get("id")
+        raw_data = callback.get("data")
+        data = raw_data if isinstance(raw_data, str) else ""
+        message = callback.get("message")
+        message = message if isinstance(message, dict) else {}
+        raw_callback_message_id = message.get("message_id")
+        callback_message_id = (
+            raw_callback_message_id
+            if isinstance(raw_callback_message_id, int)
+            and not isinstance(raw_callback_message_id, bool)
+            and raw_callback_message_id > 0
+            else None
+        )
+        if data == attention.CARD_REFRESH_CALLBACK:
+            answered = self._answer_callback_query(
+                callback_id, "Refreshed", update_id=update_id
+            )
+            dashboard_action = "error"
+            with self._dashboard_lock:
+                self.state.set_telegram_offset(update_id + 1)
+                try:
+                    dashboard_action = self.sync_dashboard(
+                        force=True, sync_tracker=True
+                    )
+                except Exception as error:
+                    dashboard_action = "error"
+                    self._log(
+                        "callback_sync_error",
+                        update_id=update_id,
+                        action="refresh",
+                        status_code=getattr(error, "code", None),
+                        error=type(error).__name__,
+                    )
+            self._log(
+                "callback_query",
+                update_id=update_id,
+                action="refresh",
+                answered=answered,
+                dashboard_action=dashboard_action,
+                latency_ms=round((self._clock() - started) * 1000),
+            )
+            return "callback"
+        if data.startswith(attention.CARD_DISMISS_PREFIX):
+            token = data[len(attention.CARD_DISMISS_PREFIX) :]
+            item_id = self.state.callback_token_item(token) if token else None
+            existing_item = None
+            if item_id:
+                try:
+                    existing_item = attention.get_item(
+                        item_id, state_file=self._attention_path
+                    )
+                except Exception:
+                    existing_item = None
+                if existing_item is not None:
+                    dismissal = self.state.dismissals().get(item_id)
+                    if (
+                        dismissal is not None
+                        and dismissal.get("fingerprint")
+                        == attention.dismissal_fingerprint(existing_item)
+                    ):
+                        existing_item = None
+            answer_text = (
+                "Done — removed"
+                if existing_item is not None
+                else "Item already cleared"
+            )
+            answered = self._answer_callback_query(
+                callback_id, answer_text, update_id=update_id
+            )
+            resolved = False
+            card_deleted = False
+            dashboard_action = "unchanged"
+            with self._dashboard_lock:
+                self.state.set_telegram_offset(update_id + 1)
+                now_epoch = self._now()
+                cards = self.state.card_messages()
+                card_key = (
+                    f"{attention.CARD_ITEM_PREFIX}{item_id}"
+                    if item_id
+                    else None
+                )
+                card_entry = (
+                    cards.get(card_key) if card_key is not None else None
+                )
+                if card_entry is None and token:
+                    for key, entry in cards.items():
+                        if entry.get("token") == token:
+                            card_key = key
+                            card_entry = entry
+                            break
+                current_item = None
+                if item_id:
+                    try:
+                        current_item = attention.get_item(
+                            item_id, state_file=self._attention_path
+                        )
+                    except Exception:
+                        current_item = None
+                if current_item is not None:
+                    dismissal = self.state.dismissals().get(item_id)
+                    if (
+                        dismissal is not None
+                        and dismissal.get("fingerprint")
+                        == attention.dismissal_fingerprint(current_item)
+                    ):
+                        current_item = None
+                dismissal_set = False
+                item_source = ""
+                if current_item is not None and item_id:
+                    item_source = str(current_item.get("source") or "")
+                    self.state.set_dismissal(
+                        item_id,
+                        attention.dismissal_fingerprint(current_item),
+                        dismissed_at=now_epoch,
+                        source=item_source,
+                        item_created_at=str(
+                            current_item.get("created_at") or ""
+                        ),
+                    )
+                    dismissal_set = True
+                if card_entry is not None or callback_message_id is not None:
+                    card_deleted = self._delete_item_card_locked(
+                        card_key, card_entry, callback_message_id
+                    )
+                if (
+                    dismissal_set
+                    and item_id
+                    and (
+                        item_id.startswith("notify-")
+                        or item_source in {"notify", "assistant-notify"}
+                    )
+                ):
+                    resolved = attention.resolve_item(
+                        item_id, state_file=self._attention_path
+                    )
+                try:
+                    dashboard_action = self.sync_dashboard(
+                        force=False,
+                        sync_tracker=False,
+                        send_alerts=False,
+                    )
+                except Exception as error:
+                    dashboard_action = "error"
+                    self._log(
+                        "callback_sync_error",
+                        update_id=update_id,
+                        action="dismiss",
+                        status_code=getattr(error, "code", None),
+                        error=type(error).__name__,
+                    )
+            self._log(
+                "callback_query",
+                update_id=update_id,
+                action="dismiss",
+                item_id=item_id,
+                resolved=resolved,
+                card_deleted=card_deleted,
+                answered=answered,
+                dashboard_action=dashboard_action,
+                latency_ms=round((self._clock() - started) * 1000),
+            )
+            return "callback"
+        answered = self._answer_callback_query(
+            callback_id, "Unknown action", update_id=update_id
+        )
+        self.state.set_telegram_offset(update_id + 1)
+        self._log(
+            "callback_query",
+            update_id=update_id,
+            action="unknown",
+            answered=answered,
+            latency_ms=round((self._clock() - started) * 1000),
+        )
+        return "callback"
+
     @staticmethod
     def has_media(message: dict[str, Any]) -> bool:
         return any(message.get(key) for key in MEDIA_KEYS)
@@ -3304,6 +4508,9 @@ class Bridge:
                 telegram_offset=offset,
             )
             return "duplicate"
+        callback = update.get("callback_query")
+        if isinstance(callback, dict):
+            return self._handle_callback_query(update_id, callback)
         message = update.get("message")
         if not isinstance(message, dict):
             self.state.set_telegram_offset(update_id + 1)
@@ -3326,6 +4533,8 @@ class Bridge:
             return "ignored"
         text = message.get("text")
         if isinstance(text, str) and text.strip():
+            if is_start_command(text):
+                return self._handle_start(update_id, message)
             if is_clear_command(text):
                 return self._handle_clear(update_id, message)
             return self._forward_inbound_text(update_id, text)

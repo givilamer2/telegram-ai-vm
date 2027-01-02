@@ -46,6 +46,9 @@ TELEGRAM_MAX_CHARS = 4096
 DASHBOARD_MAX_CHARS = 4000
 TIMESTAMP_RESERVE = 64
 DASHBOARD_HEADER = "Needs your attention"
+CREDIT_BURN_HEADER = "GCP Credit Burn"
+MAX_CREDIT_LINES = 4
+MAX_CREDIT_LINE_CHARS = 240
 QUIET_MESSAGE = "All clear — nothing needs your attention."
 MAX_TITLE_CHARS = 140
 MAX_DETAIL_CHARS = 240
@@ -55,6 +58,18 @@ MAX_TTL_SECONDS = 365 * 24 * 3600
 DEFAULT_TRACKER_PUBLIC_URL = "https://tracker.jiaqiz.duckdns.org"
 DEFAULT_TRACKER_TIMEOUT = 15.0
 BOUNTY_APPROVAL_PREFIX = "bounty-approval-"
+CARD_STATUS_KEY = "status"
+CARD_BOUNTY_KEY = "bounty_approvals"
+CARD_ITEM_PREFIX = "item:"
+CARD_REFRESH_CALLBACK = "att:r"
+CARD_DISMISS_PREFIX = "att:d:"
+CARD_TOKEN_LENGTH = 16
+MAX_CALLBACK_DATA_BYTES = 64
+CARD_ITEM_TITLE_LIMIT = 180
+CARD_ITEM_DETAIL_LIMIT = 600
+CARD_ITEM_MAX_CHARS = 1000
+BOUNTY_CONDENSED_NAME_LIMIT = 48
+MAX_BOUNTY_BREAKDOWN_PORTALS = 8
 
 CATEGORY_ORDER = (
     "Approvals / Bounty",
@@ -1100,6 +1115,32 @@ def _render_item(
     return line
 
 
+def _normalize_credit_lines(
+    credit_lines: Any, *, line_limit: int = MAX_CREDIT_LINE_CHARS
+) -> list[str]:
+    if not isinstance(credit_lines, (list, tuple)):
+        return []
+    lines: list[str] = []
+    for raw in credit_lines:
+        if len(lines) >= MAX_CREDIT_LINES:
+            break
+        line = _truncate_raw(raw, line_limit)
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _render_credit_block(
+    credit_lines: Any, *, line_limit: int = MAX_CREDIT_LINE_CHARS
+) -> str:
+    lines = _normalize_credit_lines(credit_lines, line_limit=line_limit)
+    if not lines:
+        return ""
+    block = [f"<b>{html.escape(CREDIT_BURN_HEADER, quote=False)}</b>"]
+    block.extend(f"• {html.escape(line, quote=False)}" for line in lines)
+    return "\n".join(block)
+
+
 def _compose_dashboard(
     ordered_items: list[dict[str, Any]],
     *,
@@ -1108,9 +1149,14 @@ def _compose_dashboard(
     url_limit: int,
     marker: str = "",
     tracker_public_url: str | None = None,
+    credit_lines: list[str] | tuple[str, ...] | None = None,
 ) -> str:
+    credit_block = _render_credit_block(credit_lines)
     if not ordered_items:
-        return QUIET_MESSAGE if not marker else marker
+        quiet = QUIET_MESSAGE if not marker else marker
+        if not credit_block:
+            return quiet
+        return quiet + "\n\n" + credit_block
     groups: dict[str, list[dict[str, Any]]] = {}
     for item in ordered_items:
         category = normalize_category(item.get("category"))
@@ -1152,6 +1198,8 @@ def _compose_dashboard(
         blocks.append("\n".join(lines))
     if marker:
         blocks.append(html.escape(marker, quote=False))
+    if credit_block:
+        blocks.append(credit_block)
     return "\n\n".join(blocks)
 
 
@@ -1165,9 +1213,35 @@ def render_dashboard_body(
     *,
     max_chars: int = DASHBOARD_MAX_CHARS - TIMESTAMP_RESERVE,
     tracker_public_url: str | None = None,
+    credit_lines: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     ordered = _ordered_items(items)
+    normalized_credit_lines = _normalize_credit_lines(credit_lines)
     if not ordered:
+        if normalized_credit_lines:
+            body = _compose_dashboard(
+                [],
+                title_limit=MAX_TITLE_CHARS,
+                detail_limit=MAX_DETAIL_CHARS,
+                url_limit=MAX_URL_CHARS,
+                tracker_public_url=tracker_public_url,
+                credit_lines=normalized_credit_lines,
+            )
+            if utf16_len(body) <= max_chars:
+                return body
+            for line_limit in (160, 120, 80, 50, 30):
+                candidate = _compose_dashboard(
+                    [],
+                    title_limit=MAX_TITLE_CHARS,
+                    detail_limit=MAX_DETAIL_CHARS,
+                    url_limit=MAX_URL_CHARS,
+                    tracker_public_url=tracker_public_url,
+                    credit_lines=_normalize_credit_lines(
+                        credit_lines, line_limit=line_limit
+                    ),
+                )
+                if utf16_len(candidate) <= max_chars:
+                    return candidate
         return QUIET_MESSAGE
     limits = (
         (MAX_TITLE_CHARS, MAX_DETAIL_CHARS, MAX_URL_CHARS),
@@ -1183,6 +1257,7 @@ def render_dashboard_body(
             detail_limit=detail_limit,
             url_limit=url_limit,
             tracker_public_url=tracker_public_url,
+            credit_lines=normalized_credit_lines,
         )
         if utf16_len(body) <= max_chars:
             return body
@@ -1197,6 +1272,7 @@ def render_dashboard_body(
             url_limit=100,
             marker=marker,
             tracker_public_url=tracker_public_url,
+            credit_lines=normalized_credit_lines,
         )
         if utf16_len(body) <= max_chars:
             return body
@@ -1212,9 +1288,24 @@ def render_dashboard_body(
             detail_limit=detail_limit,
             url_limit=url_limit,
             tracker_public_url=tracker_public_url,
+            credit_lines=normalized_credit_lines,
         )
         if utf16_len(body) <= max_chars:
             return body
+    if normalized_credit_lines:
+        for title_limit, detail_limit, url_limit in (
+            (30, 20, 0),
+            (20, 0, 0),
+        ):
+            body = _compose_dashboard(
+                [ordered[0]],
+                title_limit=title_limit,
+                detail_limit=detail_limit,
+                url_limit=url_limit,
+                tracker_public_url=tracker_public_url,
+            )
+            if utf16_len(body) <= max_chars:
+                return body
     fallback = f"<b>{DASHBOARD_HEADER}</b> · {total} item{'s' if total != 1 else ''}"
     return fallback[: max(1, max_chars)]
 
@@ -1224,11 +1315,13 @@ def dashboard_content_hash(
     *,
     max_chars: int = DASHBOARD_MAX_CHARS,
     tracker_public_url: str | None = None,
+    credit_lines: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     body = render_dashboard_body(
         items,
         max_chars=max(32, max_chars - TIMESTAMP_RESERVE),
         tracker_public_url=tracker_public_url,
+        credit_lines=credit_lines,
     )
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
@@ -1248,6 +1341,7 @@ def render_dashboard_html(
     max_chars: int = DASHBOARD_MAX_CHARS,
     tracker_public_url: str | None = None,
     notice: Any = None,
+    credit_lines: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     notice_text = _truncate_raw(notice, 220) if notice else ""
     notice_footer = (
@@ -1261,6 +1355,7 @@ def render_dashboard_html(
         items,
         max_chars=body_limit,
         tracker_public_url=tracker_public_url,
+        credit_lines=credit_lines,
     )
     stamp = html.escape(format_updated_timestamp(now), quote=False)
     footer = f"{notice_footer}<i>{stamp}</i>"
@@ -1271,6 +1366,7 @@ def render_dashboard_html(
             items,
             max_chars=max(32, body_limit - 32),
             tracker_public_url=tracker_public_url,
+            credit_lines=credit_lines,
         )
         separator = "\n" if body == QUIET_MESSAGE else "\n\n"
         rendered = body + separator + footer
@@ -1301,6 +1397,7 @@ def render_dashboard_text(
     now: Any = None,
     tracker_public_url: str | None = None,
     notice: Any = None,
+    credit_lines: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     return html_to_plain_text(
         render_dashboard_html(
@@ -1308,6 +1405,7 @@ def render_dashboard_text(
             now=now,
             tracker_public_url=tracker_public_url,
             notice=notice,
+            credit_lines=credit_lines,
         )
     )
 
@@ -1334,6 +1432,375 @@ def render_alert_html(item: dict[str, Any], *, max_chars: int = 1000) -> str:
         ]
         rendered = "\n".join(lines)
     return rendered
+
+
+# -- per-item dashboard cards ----------------------------------------------
+
+
+_CARD_EMAIL_RE = re.compile(
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+)
+_CARD_BILLING_RE = re.compile(
+    r"\b[A-Za-z0-9]{6}-[A-Za-z0-9]{6}-[A-Za-z0-9]{6}\b"
+)
+_CARD_THREAD_RE = re.compile(r"\bthread:[A-Za-z0-9:_-]{4,}\b")
+_CARD_TOKEN_RE = re.compile(
+    r"\b(?:ghp|gho|ghu|ghs|ghr|sk|xox[baprs])[-_][A-Za-z0-9_-]{12,}\b"
+)
+_CARD_LOGIN_RE = re.compile(
+    r"\b(?:login|log\s+in|sign\s+in|signin|session|expired|re-?auth|"
+    r"verify|verification)\b",
+    re.IGNORECASE,
+)
+
+
+def redact_card_text(value: Any) -> str:
+    """Redact likely secrets/PII before rendering a Telegram card."""
+    text = str(value or "")
+    text = _CARD_EMAIL_RE.sub("[email redacted]", text)
+    text = _CARD_BILLING_RE.sub("[billing redacted]", text)
+    text = _CARD_THREAD_RE.sub("thread:[redacted]", text)
+    text = _CARD_TOKEN_RE.sub("[redacted]", text)
+    return text
+
+
+def item_callback_token(item_id: Any) -> str:
+    """Return a short, deterministic callback token for an item id."""
+    raw = str(item_id or "").strip()
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:CARD_TOKEN_LENGTH]
+
+
+def item_done_callback_data(item_id: Any) -> str:
+    return f"{CARD_DISMISS_PREFIX}{item_callback_token(item_id)}"
+
+
+def callback_data_bytes(value: Any) -> int:
+    return len(str(value or "").encode("utf-8"))
+
+
+def _is_login_gate_card(item: dict[str, Any]) -> bool:
+    if normalize_category(item.get("category")) == "Logins / Human Gates":
+        return True
+    haystack = f"{item.get('title') or ''} {item.get('detail') or ''}"
+    return bool(_CARD_LOGIN_RE.search(haystack))
+
+
+def item_action_label(item: dict[str, Any]) -> str:
+    """Pick a concise action button label for an attention item card."""
+    if _is_login_gate_card(item):
+        return "Done"
+    category = normalize_category(item.get("category"))
+    if category in {
+        "Decisions / Blockers",
+        "Reminders / Calendar",
+        "Approvals / Bounty",
+    }:
+        return "Done"
+    return "Dismiss"
+
+
+def dashboard_card_hash(
+    html_text: str, reply_markup: dict[str, Any] | None = None
+) -> str:
+    """Hash card text together with its inline keyboard markup."""
+    payload = {
+        "html": str(html_text or ""),
+        "reply_markup": reply_markup if isinstance(reply_markup, dict) else None,
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def dismissal_fingerprint(item: dict[str, Any]) -> str:
+    """Content fingerprint for a dismissed item.
+
+    Unlike the alert dedupe fingerprint, this includes ``detail`` so a
+    live-synced item that changes (balance, error text, portal state, ...)
+    becomes visible again instead of staying hidden forever.
+    """
+    payload = {
+        "id": str(item.get("id") or ""),
+        "category": normalize_category(item.get("category")),
+        "title": str(item.get("title") or "").strip(),
+        "detail": str(item.get("detail") or "").strip(),
+        "url": normalize_url(item.get("url")),
+        "severity": normalize_severity(item.get("severity")),
+        "source": str(item.get("source") or "").strip(),
+        "expires_at": item.get("expires_at"),
+        "notify": bool(item.get("notify")),
+        "portal": str(item.get("portal") or "").strip(),
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
+
+
+def _render_status_card(
+    ordered_items: list[dict[str, Any]],
+    *,
+    now: Any = None,
+    credit_lines: list[str] | tuple[str, ...] | None = None,
+    notice: Any = None,
+) -> dict[str, Any]:
+    total = len(ordered_items)
+
+    def build_body(line_limit: int) -> str:
+        if total == 0:
+            body = QUIET_MESSAGE
+        else:
+            body = (
+                f"<b>{html.escape(DASHBOARD_HEADER, quote=False)}</b> · "
+                f"{total} item{'s' if total != 1 else ''}"
+            )
+        credit_block = _render_credit_block(
+            credit_lines, line_limit=line_limit
+        )
+        if credit_block:
+            body += "\n\n" + credit_block
+        return body
+
+    stable_body = build_body(MAX_CREDIT_LINE_CHARS)
+    body_budget = DASHBOARD_MAX_CHARS - 400
+    if utf16_len(stable_body) > body_budget:
+        for line_limit in (160, 120, 80, 50, 30):
+            candidate = build_body(line_limit)
+            if utf16_len(candidate) <= body_budget:
+                stable_body = candidate
+                break
+    reply_markup = {
+        "inline_keyboard": [
+            [{"text": "Refresh", "callback_data": CARD_REFRESH_CALLBACK}]
+        ]
+    }
+    notice_text = (
+        _truncate_raw(redact_card_text(notice), 220) if notice else ""
+    )
+    stamp = html.escape(format_updated_timestamp(now), quote=False)
+    parts = [stable_body]
+    if notice_text:
+        parts.append(
+            f"<i>{html.escape(notice_text, quote=False)}</i>"
+        )
+    parts.append(f"<i>{stamp}</i>")
+    full_html = "\n\n".join(parts)
+    if utf16_len(full_html) > DASHBOARD_MAX_CHARS:
+        full_html = stable_body + f"\n\n<i>{stamp}</i>"
+    if utf16_len(full_html) > DASHBOARD_MAX_CHARS:
+        full_html = full_html[:DASHBOARD_MAX_CHARS]
+    return {
+        "key": CARD_STATUS_KEY,
+        "kind": CARD_STATUS_KEY,
+        "item_id": None,
+        "token": None,
+        "html": full_html,
+        "content_hash": dashboard_card_hash(stable_body, reply_markup),
+        "reply_markup": reply_markup,
+    }
+
+
+def _bounty_breakdown_fragment(
+    name: str, count: int, *, limit: int | None = None
+) -> str:
+    label = redact_card_text(name)
+    if limit is not None:
+        label = _truncate_raw(label, limit)
+    return f"{html.escape(label, quote=False)} {count}"
+
+
+def _condense_bounty_breakdown(
+    counts: dict[str, int], *, max_chars: int
+) -> str:
+    """Fit a top-portal breakdown plus ``+N more`` within ``max_chars``."""
+    if max_chars <= 0 or not counts:
+        return ""
+    ordered = sorted(
+        counts.items(),
+        key=lambda pair: (-int(pair[1]), pair[0].lower(), pair[0]),
+    )
+    total = len(ordered)
+    fragments = [
+        _bounty_breakdown_fragment(
+            name, count, limit=BOUNTY_CONDENSED_NAME_LIMIT
+        )
+        for name, count in ordered
+    ]
+    chosen: list[str] = []
+    limit = min(total, MAX_BOUNTY_BREAKDOWN_PORTALS)
+    for index in range(limit):
+        remaining = total - (index + 1)
+        trial = " · ".join(chosen + [fragments[index]])
+        if remaining > 0:
+            trial += f" · +{remaining} more"
+        if utf16_len(trial) > max_chars:
+            break
+        chosen.append(fragments[index])
+    remaining = total - len(chosen)
+    if remaining <= 0:
+        return " · ".join(chosen)
+    candidate = (
+        " · ".join(chosen) + f" · +{remaining} more"
+        if chosen
+        else f"+{remaining} more"
+    )
+    while chosen and utf16_len(candidate) > max_chars:
+        chosen.pop()
+        remaining = total - len(chosen)
+        candidate = (
+            " · ".join(chosen) + f" · +{remaining} more"
+            if chosen
+            else f"+{remaining} more"
+        )
+    return candidate if utf16_len(candidate) <= max_chars else ""
+
+
+def _render_bounty_card(
+    bounty_items: list[dict[str, Any]],
+    *,
+    tracker_public_url: str | None = None,
+) -> dict[str, Any]:
+    total = len(bounty_items)
+    counts: dict[str, int] = {}
+    for item in bounty_items:
+        portal = _item_portal_name(item)
+        counts[portal] = counts.get(portal, 0) + 1
+    ordered = sorted(
+        counts.items(), key=lambda pair: (pair[0].lower(), pair[0])
+    )
+    breakdown = " · ".join(
+        _bounty_breakdown_fragment(name, count)
+        for name, count in ordered
+    )
+    noun = "bounty approval" if total == 1 else "bounty approvals"
+    header = f"<b>{total} {noun} ready</b>"
+    if (
+        breakdown
+        and utf16_len(header + "\n" + breakdown) <= DASHBOARD_MAX_CHARS
+    ):
+        text = header + "\n" + breakdown
+    elif breakdown:
+        condensed = _condense_bounty_breakdown(
+            counts,
+            max_chars=DASHBOARD_MAX_CHARS - utf16_len(header) - 1,
+        )
+        text = header + "\n" + condensed if condensed else header
+    else:
+        text = header
+    tracker_url = normalize_url(
+        resolve_tracker_public_url(tracker_public_url)
+    )
+    reply_markup = None
+    if tracker_url:
+        reply_markup = {
+            "inline_keyboard": [
+                [{"text": "Open tracker", "url": tracker_url}]
+            ]
+        }
+    return {
+        "key": CARD_BOUNTY_KEY,
+        "kind": CARD_BOUNTY_KEY,
+        "item_id": None,
+        "token": None,
+        "html": text,
+        "content_hash": dashboard_card_hash(text, reply_markup),
+        "reply_markup": reply_markup,
+    }
+
+
+def _render_item_card(item: dict[str, Any]) -> dict[str, Any]:
+    item_id = str(item.get("id") or "").strip()
+    token = item_callback_token(item_id)
+    title_raw = redact_card_text(
+        _truncate_raw(
+            item.get("title") or item_id or "Item", CARD_ITEM_TITLE_LIMIT
+        )
+    )
+    detail_raw = redact_card_text(
+        _truncate_raw(item.get("detail"), CARD_ITEM_DETAIL_LIMIT)
+    )
+    severity = normalize_severity(item.get("severity"))
+    label = _SEVERITY_LABELS.get(severity, "")
+    title = html.escape(title_raw, quote=False)
+    if label:
+        header = (
+            f"<b>{html.escape(label, quote=False)}: {title}</b>"
+        )
+    else:
+        header = f"<b>{title}</b>"
+    lines = [header]
+    if detail_raw:
+        lines.append(html.escape(detail_raw, quote=False))
+    html_text = "\n".join(lines)
+    if utf16_len(html_text) > CARD_ITEM_MAX_CHARS:
+        detail_raw = _truncate_raw(detail_raw, 240)
+        lines = [header]
+        if detail_raw:
+            lines.append(html.escape(detail_raw, quote=False))
+        html_text = "\n".join(lines)
+    buttons: list[dict[str, str]] = []
+    url = normalize_url(item.get("url"))
+    if url:
+        buttons.append(
+            {
+                "text": "Sign in" if _is_login_gate_card(item) else "Open",
+                "url": url,
+            }
+        )
+    callback_data = item_done_callback_data(item_id)
+    if callback_data_bytes(callback_data) > MAX_CALLBACK_DATA_BYTES:
+        raise ValueError("callback_data exceeds Telegram's 64-byte limit")
+    buttons.append(
+        {
+            "text": item_action_label(item),
+            "callback_data": callback_data,
+        }
+    )
+    reply_markup = {"inline_keyboard": [buttons]}
+    return {
+        "key": f"{CARD_ITEM_PREFIX}{item_id}",
+        "kind": "item",
+        "item_id": item_id,
+        "token": token,
+        "html": html_text,
+        "content_hash": dashboard_card_hash(html_text, reply_markup),
+        "reply_markup": reply_markup,
+    }
+
+
+def render_dashboard_cards(
+    items: list[dict[str, Any]],
+    *,
+    now: Any = None,
+    tracker_public_url: str | None = None,
+    credit_lines: list[str] | tuple[str, ...] | None = None,
+    notice: Any = None,
+) -> list[dict[str, Any]]:
+    """Render the status, grouped-bounty, and per-item Telegram cards."""
+    ordered = _ordered_items(items)
+    bounty_items = [
+        item for item in ordered if _is_bounty_approval_item(item)
+    ]
+    item_cards = [
+        item for item in ordered if not _is_bounty_approval_item(item)
+    ]
+    cards = [
+        _render_status_card(
+            ordered,
+            now=now,
+            credit_lines=credit_lines,
+            notice=notice,
+        )
+    ]
+    if bounty_items:
+        cards.append(
+            _render_bounty_card(
+                bounty_items, tracker_public_url=tracker_public_url
+            )
+        )
+    cards.extend(_render_item_card(item) for item in item_cards)
+    return cards
 
 
 # -- source-backed tracker collector ---------------------------------------
@@ -1879,10 +2346,32 @@ def main(argv: list[str] | None = None) -> int:
             state_file=args.state_file,
             now=args.now,
         )
+        credit_lines: list[str] = []
+        try:
+            import gcp_credits
+
+            base_dir = (
+                Path(args.state_dir)
+                if args.state_dir
+                else (
+                    Path(args.state_file).parent
+                    if args.state_file
+                    else default_state_dir()
+                )
+            )
+            credit_lines = gcp_credits.credit_burn_lines_for_state_dir(
+                base_dir, now=args.now
+            )
+        except Exception:
+            credit_lines = []
         rendered = (
-            render_dashboard_text(items, now=args.now)
+            render_dashboard_text(
+                items, now=args.now, credit_lines=credit_lines
+            )
             if args.plain
-            else render_dashboard_html(items, now=args.now)
+            else render_dashboard_html(
+                items, now=args.now, credit_lines=credit_lines
+            )
         )
         print(rendered)
         return 0

@@ -318,6 +318,85 @@ class AttentionStoreTests(unittest.TestCase):
         self.assertLessEqual(attention.utf16_len(alert), 1000)
         self.assertIn("Urgent", alert)
 
+    def test_dashboard_renders_compact_credit_burn_lines_and_budget(self):
+        now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
+        credit_lines = [
+            "Primary: SGD 170.21 · exp 2027-02-03 · SGD 1.25/day · "
+            "✓ lasts past expiry (+SGD 45.20 left)",
+            "Secondary: EUR 80.00 · exp 2027-01-21 · collecting",
+        ]
+        items = [
+            {
+                "id": "updates",
+                "category": "Updates",
+                "title": "Aurora window",
+                "detail": "Kp 5",
+                "severity": "normal",
+            }
+        ]
+        rendered = attention.render_dashboard_html(
+            items, now=now, credit_lines=credit_lines
+        )
+        self.assertIn("GCP Credit Burn", rendered)
+        self.assertIn("Primary: SGD 170.21", rendered)
+        self.assertIn("Secondary: EUR 80.00", rendered)
+        self.assertLessEqual(attention.utf16_len(rendered), 4000)
+
+        plain = attention.render_dashboard_text(
+            items, now=now, credit_lines=credit_lines
+        )
+        self.assertIn("GCP Credit Burn", plain)
+        self.assertIn("✓ lasts past expiry (+SGD 45.20 left)", plain)
+        self.assertLessEqual(attention.utf16_len(plain), 4096)
+
+        quiet_credit = attention.render_dashboard_html(
+            [], now=now, credit_lines=credit_lines
+        )
+        self.assertIn(attention.QUIET_MESSAGE, quiet_credit)
+        self.assertIn("GCP Credit Burn", quiet_credit)
+        self.assertLessEqual(attention.utf16_len(quiet_credit), 4000)
+
+        self.assertNotEqual(
+            attention.dashboard_content_hash([], credit_lines=credit_lines),
+            attention.dashboard_content_hash([]),
+        )
+        self.assertEqual(
+            attention.dashboard_content_hash(items, credit_lines=credit_lines),
+            attention.dashboard_content_hash(
+                list(reversed(items)), credit_lines=credit_lines
+            ),
+        )
+        changed = list(credit_lines)
+        changed[0] = changed[0].replace("45.20", "10.00")
+        self.assertNotEqual(
+            attention.dashboard_content_hash(items, credit_lines=credit_lines),
+            attention.dashboard_content_hash(items, credit_lines=changed),
+        )
+
+        many = [
+            {
+                "id": f"item-{index}",
+                "category": "Updates",
+                "title": "😀" * 100 + f" title {index}",
+                "detail": "& < > " * 100,
+                "url": "https://example.com/" + "a" * 300,
+                "severity": "urgent",
+            }
+            for index in range(120)
+        ]
+        bounded = attention.render_dashboard_html(
+            many, now=now, credit_lines=credit_lines
+        )
+        self.assertLessEqual(attention.utf16_len(bounded), 4000)
+        self.assertIn("GCP Credit Burn", bounded)
+        self.assertIn("Primary: SGD 170.21", bounded)
+
+        escaping = attention.render_dashboard_html(
+            [], now=now, credit_lines=["GCP: <script>alert(1)</script> & co"]
+        )
+        self.assertNotIn("<script>", escaping)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", escaping)
+
     def test_tracker_collector_maps_approvals_and_human_gates(self):
         board = {
             "bugs": [
@@ -590,6 +669,52 @@ class AttentionStoreTests(unittest.TestCase):
         reloaded = attention._load_state(self.root / "attention.json")
         self.assertIn("bug_tracker", reloaded["seeded_sources"])
 
+    def test_bounty_card_condenses_long_escaped_portals_within_cap(self):
+        now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
+        items = []
+        for index in range(14):
+            portal = (
+                f"{index:02d}&"
+                + "&" * 96
+                + f" Portal {index}"
+            )
+            items.append(
+                {
+                    "id": f"bounty-approval-{index}",
+                    "category": "Approvals / Bounty",
+                    "title": f"Approval needed: Bounty #{index}",
+                    "detail": "$100 estimated",
+                    "url": f"https://example.com/bounty/{index}",
+                    "severity": "urgent",
+                    "notify": True,
+                    "portal": portal,
+                }
+            )
+        cards = attention.render_dashboard_cards(
+            items,
+            now=now,
+            tracker_public_url="https://tracker.example",
+        )
+        bounty = next(
+            card for card in cards if card["key"] == "bounty_approvals"
+        )
+        self.assertLessEqual(
+            attention.utf16_len(bounty["html"]),
+            attention.DASHBOARD_MAX_CHARS,
+        )
+        self.assertLessEqual(attention.utf16_len(bounty["html"]), 4000)
+        self.assertTrue(
+            bounty["html"].startswith(
+                "<b>14 bounty approvals ready</b>\n"
+            )
+        )
+        self.assertIn("&amp;", bounty["html"])
+        self.assertIn("+6 more", bounty["html"])
+        self.assertEqual(
+            bounty["reply_markup"]["inline_keyboard"][0][0]["text"],
+            "Open tracker",
+        )
+
     def test_render_dashboard_collapses_bounty_approvals(self):
         now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
         non_bounty = {
@@ -701,6 +826,249 @@ class AttentionStoreTests(unittest.TestCase):
         self.assertIn('href="https://configured.example"', explained)
         self.assertIn("48h", explained)
         self.assertLessEqual(attention.utf16_len(explained), 4000)
+
+    def test_render_dashboard_cards_status_bounty_and_item_buttons(self):
+        now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
+        credit_lines = [
+            "Primary: SGD 170.21 · exp 2027-02-03 · collecting"
+        ]
+        bounty_items = []
+        for index in range(17):
+            if index < 10:
+                portal = "Portal Alpha"
+            elif index == 10:
+                portal = "Portal Beta"
+            else:
+                portal = "Portal Gamma"
+            bounty_items.append(
+                {
+                    "id": f"bounty-approval-{index}",
+                    "category": "Approvals / Bounty",
+                    "title": f"Approval needed: Bounty #{index}",
+                    "detail": "$100 estimated",
+                    "url": f"https://example.com/bounty/{index}",
+                    "severity": "urgent",
+                    "notify": True,
+                    "portal": portal,
+                }
+            )
+        fake_email = "owner" + chr(64) + "example.invalid"
+        billing_ref = "-".join(["DEMOAA", "DEMOBB", "DEMOCC"])
+        login_item = {
+            "id": "portal-login-example",
+            "category": "Logins / Human Gates",
+            "title": "Sign in to Example BBP",
+            "detail": f"Session expired; contact {fake_email}",
+            "url": "https://example.com/login?a=1&b=2",
+            "severity": "urgent",
+            "source": "bug_tracker",
+            "notify": True,
+        }
+        blocker_item = {
+            "id": "blocker-1",
+            "category": "Decisions / Blockers",
+            "title": "Waiting on <b>&</b>",
+            "detail": f"Blocked ref {billing_ref} <script>alert(1)</script>",
+            "url": "https://example.com/blocker",
+            "severity": "warning",
+            "source": "test",
+            "notify": False,
+        }
+        notify_item = {
+            "id": "notify-quota-1",
+            "category": "Updates",
+            "title": f"Quota reset — codex / {fake_email} / 5h: 100% → 12%",
+            "detail": "Next reset: 2027-01-02 09:50 UTC",
+            "url": "",
+            "severity": "normal",
+            "source": "assistant-notify",
+            "notify": False,
+        }
+        long_id = "long-item-" + "x" * 190
+        long_item = {
+            "id": long_id,
+            "category": "Quota / Health Warnings",
+            "title": "Long id warning",
+            "detail": "Still one card",
+            "url": "https://example.com/warn",
+            "severity": "info",
+            "source": "test",
+            "notify": False,
+        }
+        items = bounty_items + [
+            login_item,
+            blocker_item,
+            notify_item,
+            long_item,
+        ]
+        cards = attention.render_dashboard_cards(
+            items,
+            now=now,
+            tracker_public_url="https://tracker.example",
+            credit_lines=credit_lines,
+        )
+        by_key = {card["key"]: card for card in cards}
+        self.assertEqual(
+            list(by_key),
+            [
+                "status",
+                "bounty_approvals",
+                "item:portal-login-example",
+                "item:blocker-1",
+                f"item:{long_id}",
+                "item:notify-quota-1",
+            ],
+        )
+        for item in bounty_items:
+            self.assertNotIn(f"item:{item['id']}", by_key)
+        self.assertEqual(len(cards), 6)
+
+        status = by_key["status"]
+        self.assertEqual(status["kind"], "status")
+        self.assertIn("Needs your attention", status["html"])
+        self.assertIn("21 items", status["html"])
+        self.assertIn("GCP Credit Burn", status["html"])
+        self.assertIn("Primary: SGD 170.21", status["html"])
+        self.assertIn("Updated 2027-01-02 03:04 UTC", status["html"])
+        refresh = status["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(refresh["text"], "Refresh")
+        self.assertEqual(
+            refresh["callback_data"], attention.CARD_REFRESH_CALLBACK
+        )
+        self.assertLessEqual(
+            attention.callback_data_bytes(refresh["callback_data"]), 64
+        )
+        stable_body = status["html"].rsplit("\n\n", 1)[0]
+        self.assertEqual(
+            status["content_hash"],
+            attention.dashboard_card_hash(
+                stable_body,
+                status["reply_markup"],
+            ),
+        )
+
+        bounty = by_key["bounty_approvals"]
+        self.assertEqual(bounty["kind"], "bounty_approvals")
+        self.assertEqual(
+            bounty["html"],
+            "<b>17 bounty approvals ready</b>\n"
+            "Portal Alpha 10 · Portal Beta 1 · Portal Gamma 6",
+        )
+        self.assertEqual(
+            bounty["reply_markup"]["inline_keyboard"][0],
+            [{"text": "Open tracker", "url": "https://tracker.example"}],
+        )
+
+        login_card = by_key["item:portal-login-example"]
+        self.assertIn("Sign in to Example BBP", login_card["html"])
+        self.assertIn("Urgent", login_card["html"])
+        self.assertNotIn(fake_email, login_card["html"])
+        self.assertIn("[email redacted]", login_card["html"])
+        login_buttons = login_card["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(
+            login_buttons[0],
+            {"text": "Sign in", "url": "https://example.com/login?a=1&b=2"},
+        )
+        self.assertEqual(login_buttons[1]["text"], "Done")
+        self.assertTrue(
+            login_buttons[1]["callback_data"].startswith("att:d:")
+        )
+        self.assertLessEqual(
+            attention.callback_data_bytes(login_buttons[1]["callback_data"]),
+            64,
+        )
+
+        blocker_card = by_key["item:blocker-1"]
+        self.assertIn("&lt;b&gt;&amp;&lt;/b&gt;", blocker_card["html"])
+        self.assertNotIn("<script>", blocker_card["html"])
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", blocker_card["html"])
+        self.assertNotIn(billing_ref, blocker_card["html"])
+        self.assertIn("[billing redacted]", blocker_card["html"])
+        blocker_buttons = blocker_card["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(
+            blocker_buttons[0],
+            {"text": "Open", "url": "https://example.com/blocker"},
+        )
+        self.assertEqual(blocker_buttons[1]["text"], "Done")
+
+        notify_card = by_key["item:notify-quota-1"]
+        self.assertNotIn(fake_email, notify_card["html"])
+        self.assertIn("[email redacted]", notify_card["html"])
+        notify_buttons = notify_card["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(len(notify_buttons), 1)
+        self.assertEqual(notify_buttons[0]["text"], "Dismiss")
+        self.assertTrue(
+            notify_buttons[0]["callback_data"].startswith("att:d:")
+        )
+
+        long_card = by_key[f"item:{long_id}"]
+        long_buttons = long_card["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(long_buttons[0]["text"], "Open")
+        self.assertEqual(long_buttons[1]["text"], "Dismiss")
+        self.assertLessEqual(
+            attention.callback_data_bytes(long_buttons[1]["callback_data"]),
+            64,
+        )
+        self.assertEqual(len(long_card["token"]), attention.CARD_TOKEN_LENGTH)
+        self.assertEqual(
+            attention.item_callback_token(long_id),
+            long_card["token"],
+        )
+        self.assertNotEqual(
+            attention.item_callback_token("a"),
+            attention.item_callback_token("b"),
+        )
+
+        # The content hash includes the inline keyboard markup.
+        changed_markup = {
+            "inline_keyboard": [
+                [{"text": "Open tracker", "url": "https://other.example"}]
+            ]
+        }
+        self.assertNotEqual(
+            attention.dashboard_card_hash(bounty["html"], changed_markup),
+            bounty["content_hash"],
+        )
+        self.assertEqual(
+            attention.dashboard_card_hash(bounty["html"], bounty["reply_markup"]),
+            bounty["content_hash"],
+        )
+
+        quiet = attention.render_dashboard_cards(
+            [], now=now, credit_lines=credit_lines
+        )
+        self.assertEqual(len(quiet), 1)
+        self.assertIn(attention.QUIET_MESSAGE, quiet[0]["html"])
+        self.assertIn("GCP Credit Burn", quiet[0]["html"])
+
+    def test_dismissal_fingerprint_tracks_content_changes(self):
+        base = {
+            "id": "portal-login-example",
+            "category": "Logins / Human Gates",
+            "title": "Sign in to Example",
+            "detail": "Session expired",
+            "url": "https://example.com/login",
+            "severity": "urgent",
+            "source": "bug_tracker",
+            "notify": True,
+            "updated_at": "2027-01-01T00:00:00+00:00",
+        }
+        first = attention.dismissal_fingerprint(base)
+        moved_only = dict(base, updated_at="2027-01-02T00:00:00+00:00")
+        self.assertEqual(first, attention.dismissal_fingerprint(moved_only))
+        self.assertEqual(len(first), 32)
+        for field, value in (
+            ("title", "Sign in to Other"),
+            ("detail", "Session expired again"),
+            ("url", "https://example.com/other"),
+            ("severity", "warning"),
+            ("portal", "Example Portal"),
+        ):
+            self.assertNotEqual(
+                first,
+                attention.dismissal_fingerprint(dict(base, **{field: value})),
+                field,
+            )
 
     def test_cli_notify_and_clear_helpers(self):
         out = io.StringIO()

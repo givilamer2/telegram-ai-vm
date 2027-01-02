@@ -254,20 +254,46 @@ Staff T3 Code thread:
   limit, renders Markdown entities with plain-text fallback, and retries
   transient Telegram 429/5xx responses. Routine all-green status replies are
   suppressed locally instead of forwarded.
-- **Live dashboard:** one silent, optionally pinned message shows current
-  attention items and is edited in place with `editMessageText`; unchanged
-  content (hash includes item text/severity/url, excluding timestamps) makes
-  zero Telegram API calls. If the dashboard message was deleted or is no longer
-  editable, the bridge recreates and re-pins it; `message is not modified` is
-  treated as success.
+- **Live dashboard:** a silent, pinned status card plus a clean per-card set
+  replaces the old single packed message. The `status` card shows total active
+  items, the compact **GCP Credit Burn** block (funded account balances, nearest
+  credit expiry, rolling daily burn rate, and runway verdict, or `collecting`
+  until 24h of snapshot history exists), and a `Refresh` callback button. All
+  ready `bounty-approval-*` items stay grouped into one `bounty_approvals` card
+  with portal counts and an `Open tracker` URL button. Every other attention
+  item gets its own card with a concise escaped/redacted title + detail, a
+  `Sign in`/`Open` URL button when it has a valid HTTP(S) link, and a
+  `Done`/`Dismiss` callback button (`callback_data` is `att:d:<short_token>`,
+  mapped in persisted state and always within Telegram's 64-byte limit).
+  Unchanged cards (hash includes text and inline keyboard markup, excluding
+  timestamps) make zero Telegram API calls; changed cards edit in place with
+  `reply_markup`, deleted targets recreate cleanly after a best-effort delete
+  of the old message, and resolved items have their card deleted individually.
+  A legacy `dashboard_message_id` is deleted best-effort on first sync and
+  replaced by the card set with no alert burst; transient delete failures
+  retry instead of clearing legacy state and orphaning the old message.
+  Owner-DM `callback_query` presses always answer `answerCallbackQuery`;
+  `Done`/`Dismiss` hides an active item using a content fingerprint so an
+  unchanged live-synced item does not bounce back, prunes the dismissal once
+  the producer resolves the item, and resolves one-shot `notify-*` items
+  immediately; `Refresh` forces a tracker + card sync without duplicating
+  cards. Callbacks are never forwarded to T3 and never flip `active_channel`.
 - **`/clear`:** intercepted locally in the bridge and never forwarded to T3 or
-  logged as message text. It deletes tracked bot messages sent within
-  Telegram's 48-hour window, attempts to delete the command message itself,
-  tolerates individual delete errors, clears dashboard state, and posts a fresh
-  silent pinned dashboard. Messages older than 48h are skipped (Telegram cannot
-  delete them).
+  logged as message text. It deletes tracked bot messages and card messages
+  sent within Telegram's 48-hour window (bounded parallel, benign delete
+  errors pruned), attempts to delete the command message itself, clears card
+  and sent-message state, and re-sends the fresh active card set at the bottom
+  with concise clear feedback in the status card. Messages older than 48h are
+  skipped (Telegram cannot delete them).
+- **`/start`:** intercepted locally (including `@botname` and deep-link
+  arguments, case-insensitive), never forwarded to T3, never changes
+  `active_channel`; it deletes the command message and old tracked card
+  messages best-effort, clears card state, and re-sends the active card set at
+  the bottom of the chat.
 - **State:** `telegram_offset`, `outbound_thread_id`, `outbound_cursor`,
-  `seen_item_ids`, `dashboard_message_id`/`dashboard_last_hash`, and bounded
+  `seen_item_ids`, `card_messages` (`message_id`, `content_hash`, `sent_at`,
+  `kind`, `token`/`item_id`), `callback_tokens`, `dismissals`, legacy
+  `dashboard_message_id`/`dashboard_last_hash` for migration, and bounded
   `sent_messages` (`message_id` + timestamp, last 200) are stored atomically in
   `state/t3-chat-bridge.json` on `/var/lib/telegram-assistant` (uid 994).
   Health status is written to `/tmp/t3-chat-bridge-health.json` for probes.
@@ -320,6 +346,20 @@ per-account error until the profile is signed in again. Tune with
 `GCP_CREDITS_THRESHOLD` and `GCP_CREDITS_COOLDOWN_MINUTES` in the proactive
 service environment. The `assistant-gcp-credits` wrapper inside the pod prints
 the primary sidecar JSON.
+
+Each hourly check also appends per-account timestamped balances to
+`state/gcp-credits-snapshots.json` (14-day retention), even when another
+account is signed out, so the Telegram dashboard's **GCP Credit Burn** line can
+compute a rolling daily burn rate. The burn rate uses a rolling up-to-7-day
+window with the actual elapsed span between the earliest and latest valid
+snapshot; fewer than 24 hours of history shows `collecting`. Balance top-ups
+are ignored for spend (only positive balance drops are summed, so burn is
+never negative), and the runway verdict compares projected depletion against
+the earliest active credit expiry using that earliest bucket's remaining
+balance while noting any later-expiring amount; zero balances render
+`depleted`. Missing or corrupt snapshot files degrade gracefully to
+`collecting` (or omit the block if no live state exists). Legacy combined
+history files remain readable as a fallback for single-account currencies.
 
 At the first check at or after **09:00 Europe/Oslo**, once per local day, it can
 send a daily report with the current balance, each credit's remaining value,
