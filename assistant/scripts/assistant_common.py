@@ -268,7 +268,14 @@ def notify(
             return True
         if resolve:
             return resolve_item(target_id, state_dir=state_dir)
-        if severity not in URGENT_SEVERITIES and is_routine_status_text(message):
+        routine_probe = "\n".join(
+            part
+            for part in (message, title or "", detail or "")
+            if part.strip()
+        )
+        if severity not in URGENT_SEVERITIES and is_routine_status_text(
+            routine_probe
+        ):
             return True
         if title is None:
             lines = [line.strip() for line in message.splitlines() if line.strip()]

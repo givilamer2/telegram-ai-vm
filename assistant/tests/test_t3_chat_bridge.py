@@ -3497,8 +3497,8 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             {
                 "id": "notify-one",
                 "category": "Updates",
-                "title": "Quota reset",
-                "detail": "Next reset soon",
+                "title": "Deploy notice",
+                "detail": "Check logs for details",
                 "url": "",
                 "severity": "normal",
                 "source": "assistant-notify",
@@ -3974,12 +3974,75 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
                 item["title"], self.telegram.html_sent[-1]["html"]
             )
 
+    def test_persisted_routine_quota_reset_card_auto_deleted(self):
+        self.add_item(
+            "notify-quota-dead",
+            category="Updates",
+            title="Earlier status notice",
+            detail="Details",
+            severity="normal",
+            source="assistant-notify",
+        )
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "created"
+        )
+        old_card = self.bridge.state.card_messages()[
+            "item:notify-quota-dead"
+        ]
+        old_id = old_card["message_id"]
+        fake_email = "owner" + chr(64) + "example.invalid"
+        raw = json.loads(self.attention_file.read_text())
+        raw["items"]["notify-quota-dead"] = {
+            "id": "notify-quota-dead",
+            "category": "Updates",
+            "title": (
+                f"♻️ Quota reset — provider-a / {fake_email} / "
+                "5h: 100% → 14.2%"
+            ),
+            "detail": (
+                "Next reset: 2027-01-02 09:15 UTC "
+                "(2027-01-02 10:15 Europe/Oslo)"
+            ),
+            "url": "",
+            "severity": "normal",
+            "source": "assistant-notify",
+            "updated_at": "2027-01-02T07:12:18+00:00",
+            "expires_at": None,
+            "notify": False,
+            "created_at": "2027-01-02T05:22:29+00:00",
+            "alerted_at": None,
+            "alerted_fingerprint": None,
+        }
+        self.attention_file.write_text(json.dumps(raw))
+
+        self.assertEqual(
+            self.bridge.sync_dashboard(sync_tracker=False), "edited"
+        )
+        self.assertEqual(
+            list(self.bridge.state.card_messages()), ["status"]
+        )
+        self.assertIn(
+            old_id,
+            [entry["message_id"] for entry in self.telegram.deleted],
+        )
+        deleted = [
+            entry
+            for entry in self.logs
+            if entry["event"] == "dashboard_card_deleted"
+            and entry.get("card_key") == "item:notify-quota-dead"
+        ]
+        self.assertEqual(len(deleted), 1)
+        self.assertEqual(deleted[0]["outcome"], "deleted")
+        self.assertIn("All clear", self.telegram.edits[-1]["html"])
+        remaining = json.loads(self.attention_file.read_text())
+        self.assertNotIn("notify-quota-dead", remaining["items"])
+
     def test_dismissed_notify_item_resolves_and_reappears_on_new_incident(self):
         item = {
             "id": "notify-abc123def456",
             "category": "Updates",
-            "title": "Quota reset",
-            "detail": "Next reset soon",
+            "title": "Deploy notice",
+            "detail": "Check logs for details",
             "url": "",
             "severity": "normal",
             "source": "assistant-notify",
@@ -4311,8 +4374,8 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         self.add_item(
             "notify-card",
             category="Updates",
-            title="Quota reset",
-            detail="Next reset soon",
+            title="Deploy notice",
+            detail="Check logs for details",
             severity="normal",
         )
         self.assertEqual(self.bridge.sync_dashboard(), "created")
@@ -4365,7 +4428,7 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             new_sent[1]["html"],
         )
         self.assertIn(
-            "Quota reset", new_sent[2]["html"]
+            "Deploy notice", new_sent[2]["html"]
         )
         self.assertEqual(
             self.bridge.state.dashboard_state()["message_id"],

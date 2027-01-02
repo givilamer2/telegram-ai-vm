@@ -164,6 +164,52 @@ _ROUTINE_STATUS_PATTERNS = (
     re.compile(r"running\s+normally"),
 )
 _UPDATED_LINE_RE = re.compile(r"\bupdated\b[\s\S]*$", re.IGNORECASE)
+_EMAIL_IN_TEXT_RE = re.compile(
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+)
+_QUOTA_RESET_ACTION_RE = re.compile(
+    r"(?:"
+    r"\bsign(?:[-\s]?in|ed\s+out)\b"
+    r"|\blog(?:[-\s]?in|ged\s+out)\b"
+    r"|\bre-?auth(?:enticate|entication)?\b"
+    r"|\bcaptcha\b|\bturnstile\b|\bchallenge\b"
+    r"|\bhuman(?:\s+(?:verification|review|action|check))?\b"
+    r"|\bverify\b|\bverification\b"
+    r"|\bapprov(?:e|al)\b|\bdecision\b|\bdecide\b"
+    r"|\bconfirm\b|\bchoose\b"
+    r"|\bblocked\b|\bblocker\b"
+    r"|\baction\s+(?:needed|required)\b"
+    r"|\bneeds?\s+(?:your\s+)?attention\b"
+    r"|\bfailed\b|\bfailure\b|\berror\b"
+    r"|\bexhaust(?:ed|ion)?\b"
+    r"|\bgcp\b|\bbilling\b|\bpayment\b|\bburn\b"
+    r"|\bcredits?\b|\badd\s+credits?\b|\bupgrade\b"
+    r"|\bexpir(?:ed|es|ing|y)\b"
+    r")",
+    re.IGNORECASE,
+)
+_QUOTA_RESET_HEADLINE_RE = re.compile(
+    r"^(?:(?:routine\s+)?(?:quota|usage|rate[\s-]?limit|window)\s+"
+    r"(?:reset|rollover|refill|replenish(?:ed)?)"
+    r"|rolling\s+window\s+reset)\b"
+    r"(?:\s*[—–:=\-].*)?$",
+    re.IGNORECASE,
+)
+_NEXT_RESET_LINE_RE = re.compile(r"^next\s+reset\b.*$", re.IGNORECASE)
+_QUOTA_WINDOW_TOKEN = (
+    r"(?:\d+(?:\.\d+)?\s*(?:m|h|d|w)"
+    r"|daily|hourly|weekly|monthly|session|rolling(?:\s+window)?)"
+)
+_QUOTA_WINDOW_RESET_RE = re.compile(
+    rf"^{_QUOTA_WINDOW_TOKEN}"
+    r"(?:\s*\([^)]{1,32}\))?\s*"
+    r"(?:(?:usage|quota|window)\s*)?"
+    r"(?:[:=\-—–]\s*)?"
+    r"\d+(?:\.\d+)?\s*%\s*(?:used\s*)?"
+    r"(?:→|->|=>|to)\s*"
+    r"\d+(?:\.\d+)?\s*%\s*(?:used)?$",
+    re.IGNORECASE,
+)
 
 
 def default_state_dir() -> Path:
@@ -274,12 +320,42 @@ def _parse_bool(value: Any, default: bool = False) -> bool:
     return default
 
 
+def is_routine_quota_reset_text(text: Any) -> bool:
+    """Return True for routine quota/usage rolling-window reset notices."""
+    if not isinstance(text, str):
+        return False
+    cleaned = text.strip()
+    if not cleaned or len(cleaned) > 800 or "?" in cleaned:
+        return False
+    guard_text = _EMAIL_IN_TEXT_RE.sub(" ", cleaned)
+    if _QUOTA_RESET_ACTION_RE.search(guard_text):
+        return False
+    lines: list[str] = []
+    for raw_line in re.split(r"[\r\n]+", cleaned):
+        line = re.sub(r"^[^\w]+", "", raw_line, flags=re.UNICODE).strip()
+        if not line or re.match(r"^updated\b", line, re.IGNORECASE):
+            continue
+        lines.append(line)
+    if not lines:
+        return False
+    return all(
+        _QUOTA_RESET_HEADLINE_RE.fullmatch(line)
+        or _NEXT_RESET_LINE_RE.fullmatch(line)
+        or _QUOTA_WINDOW_RESET_RE.fullmatch(line)
+        for line in lines
+    )
+
+
 def is_routine_status_text(text: Any) -> bool:
     """Return True for short non-actionable all-clear/status chatter."""
     if not isinstance(text, str):
         return False
     cleaned = text.strip()
-    if not cleaned or len(cleaned) > 300 or "?" in cleaned:
+    if not cleaned or "?" in cleaned:
+        return False
+    if is_routine_quota_reset_text(cleaned):
+        return True
+    if len(cleaned) > 300:
         return False
     lowered = _UPDATED_LINE_RE.sub("", cleaned).strip()
     lowered = lowered.strip(" \t\r\n.—–-:;,.!")
@@ -302,6 +378,31 @@ def is_routine_status_text(text: Any) -> bool:
         any(pattern.fullmatch(part) for pattern in _ROUTINE_STATUS_PATTERNS)
         for part in parts
     )
+
+
+def _item_routine_text(item: dict[str, Any]) -> str:
+    title = str(item.get("title") or "").strip()
+    detail = str(item.get("detail") or "").strip()
+    if title and detail:
+        return f"{title}\n{detail}"
+    return title or detail
+
+
+def is_routine_quota_reset_item(item: Any) -> bool:
+    """Return True for stored/pending routine quota-reset attention items."""
+    if not isinstance(item, dict):
+        return False
+    if normalize_severity(item.get("severity")) in URGENT_SEVERITIES:
+        return False
+    category = normalize_category(item.get("category"))
+    if category in {
+        "Approvals / Bounty",
+        "Logins / Human Gates",
+        "Decisions / Blockers",
+    }:
+        return False
+    text = _item_routine_text(item)
+    return bool(text) and is_routine_quota_reset_text(text)
 
 
 def _empty_state() -> dict[str, Any]:
@@ -434,6 +535,28 @@ def _prune_expired_locked(
     for item_id in expired:
         items.pop(item_id, None)
     return len(expired)
+
+
+def _prune_routine_quota_reset_locked(state: dict[str, Any]) -> int:
+    items = state.get("items")
+    if not isinstance(items, dict):
+        return 0
+    suppressed = [
+        item_id
+        for item_id, item in items.items()
+        if isinstance(item, dict) and is_routine_quota_reset_item(item)
+    ]
+    for item_id in suppressed:
+        items.pop(item_id, None)
+    return len(suppressed)
+
+
+def _prune_stale_locked(
+    state: dict[str, Any], now_dt: datetime
+) -> int:
+    return _prune_expired_locked(state, now_dt) + _prune_routine_quota_reset_locked(
+        state
+    )
 
 
 def _normalize_item(
@@ -595,12 +718,20 @@ def upsert_item(
     now_dt = _as_datetime(now)
     with _file_lock(path):
         state = _load_state(path)
-        _prune_expired_locked(state, now_dt)
+        removed = _prune_stale_locked(state, now_dt)
         item_id = str(data.get("id") or "").strip()
         existing = state["items"].get(item_id) if item_id else None
         normalized = _normalize_item(
             data, existing=existing, now_dt=now_dt, ttl=ttl
         )
+        if is_routine_quota_reset_item(normalized):
+            if removed:
+                state["updated_at"] = _iso(now_dt)
+                _save_state(path, state)
+            suppressed = dict(normalized)
+            suppressed["suppressed"] = True
+            suppressed["reason"] = "routine_status"
+            return suppressed
         state["items"][normalized["id"]] = normalized
         state["updated_at"] = _iso(now_dt)
         _save_state(path, state)
@@ -622,7 +753,7 @@ def get_item(
     now_dt = _as_datetime(now)
     with _file_lock(path):
         state = _load_state(path)
-        removed = _prune_expired_locked(state, now_dt)
+        removed = _prune_stale_locked(state, now_dt)
         if removed:
             state["updated_at"] = _iso(now_dt)
             _save_state(path, state)
@@ -656,7 +787,7 @@ def active_items(
     now_dt = _as_datetime(now)
     with _file_lock(path):
         state = _load_state(path)
-        removed = _prune_expired_locked(state, now_dt)
+        removed = _prune_stale_locked(state, now_dt)
         if removed:
             state["updated_at"] = _iso(now_dt)
             _save_state(path, state)
@@ -679,7 +810,7 @@ def resolve_item(
     now_dt = _as_datetime(now)
     with _file_lock(path):
         state = _load_state(path)
-        removed = _prune_expired_locked(state, now_dt)
+        removed = _prune_stale_locked(state, now_dt)
         removed_item = state["items"].pop(target, None) is not None
         if removed_item or removed:
             state["updated_at"] = _iso(now_dt)
@@ -708,7 +839,7 @@ def clear_items(
     id_filter = str(item_id or "")
     with _file_lock(path):
         state = _load_state(path)
-        _prune_expired_locked(state, now_dt)
+        _prune_stale_locked(state, now_dt)
         to_remove: list[str] = []
         for key, item in state["items"].items():
             item_source = str(item.get("source") or "")
@@ -764,7 +895,7 @@ def reconcile_source(
         prepared[item_id] = data
     with _file_lock(path):
         state = _load_state(path)
-        _prune_expired_locked(state, now_dt)
+        _prune_stale_locked(state, now_dt)
         seeded_sources = list(state.get("seeded_sources") or [])
         first_seed = should_seed and source_name not in seeded_sources
         existing_source = {
@@ -782,11 +913,16 @@ def reconcile_source(
         added = 0
         updated = 0
         seeded_items = 0
+        suppressed_items = 0
         for item_id, data in prepared.items():
             existing = state["items"].get(item_id)
             normalized = _normalize_item(
                 data, existing=existing, now_dt=now_dt
             )
+            if is_routine_quota_reset_item(normalized):
+                state["items"].pop(item_id, None)
+                suppressed_items += 1
+                continue
             if first_seed:
                 fingerprint = item_fingerprint(normalized)
                 already_alerted = (
@@ -815,7 +951,8 @@ def reconcile_source(
         "added": added,
         "updated": updated,
         "removed": len(removed_ids),
-        "count": len(prepared),
+        "count": len(prepared) - suppressed_items,
+        "suppressed": suppressed_items,
         "active_total": active_total,
         "seeded": seeded_items,
         "baseline_seeded": 1 if first_seed else 0,
@@ -837,7 +974,7 @@ def mark_alerted(
     now_dt = _as_datetime(now)
     with _file_lock(path):
         state = _load_state(path)
-        _prune_expired_locked(state, now_dt)
+        _prune_stale_locked(state, now_dt)
         item = state["items"].get(target)
         if item is None:
             return False
@@ -863,6 +1000,8 @@ def pending_alert_items(
     pending = []
     for item in items:
         if not isinstance(item, dict):
+            continue
+        if is_routine_quota_reset_item(item):
             continue
         if not _parse_bool(item.get("notify"), False):
             continue
@@ -890,7 +1029,7 @@ def prune_expired(
     now_dt = _as_datetime(now)
     with _file_lock(path):
         state = _load_state(path)
-        removed = _prune_expired_locked(state, now_dt)
+        removed = _prune_stale_locked(state, now_dt)
         if removed:
             state["updated_at"] = _iso(now_dt)
             _save_state(path, state)
@@ -1204,7 +1343,13 @@ def _compose_dashboard(
 
 
 def _ordered_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    valid = [item for item in items if isinstance(item, dict) and item.get("id")]
+    valid = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and item.get("id")
+        and not is_routine_quota_reset_item(item)
+    ]
     return sorted(valid, key=_sort_key)
 
 
@@ -2189,10 +2334,19 @@ def _cli_notify(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps({"resolved": resolved, "id": item_id}, sort_keys=True))
         return 0
+    routine_probe = "\n".join(
+        part
+        for part in (
+            text,
+            args.title or os.environ.get("ASSISTANT_NOTIFY_TITLE") or "",
+            args.detail or os.environ.get("ASSISTANT_NOTIFY_DETAIL") or "",
+        )
+        if part.strip()
+    )
     if (
         not args.force
         and severity not in URGENT_SEVERITIES
-        and is_routine_status_text(text)
+        and is_routine_status_text(routine_probe)
     ):
         if args.json:
             print(

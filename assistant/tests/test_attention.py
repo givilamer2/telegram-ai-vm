@@ -206,6 +206,309 @@ class AttentionStoreTests(unittest.TestCase):
         ):
             self.assertFalse(attention.is_routine_status_text(text), text)
 
+    def test_routine_quota_reset_detection_and_action_guard(self):
+        fake_email = "owner" + chr(64) + "example.invalid"
+        quota_messages = [
+            (
+                f"♻️ Quota reset — provider-a / {fake_email} / "
+                "5h: 100% → 14.2%\n"
+                "Next reset: 2027-01-02 09:15 UTC "
+                "(2027-01-02 10:15 Europe/Oslo)"
+            ),
+            (
+                f"♻️ Quota reset — provider-b / {fake_email} / "
+                "5h: 99.9% → 12.3%\n"
+                "Next reset: 2027-01-02 09:36 UTC "
+                "(2027-01-02 10:36 Europe/Oslo)"
+            ),
+            (
+                f"♻️ Quota reset — provider-c / {fake_email} / "
+                "5h: 100% → 12%\n"
+                "Next reset: 2027-01-02 09:50 UTC "
+                "(2027-01-02 10:50 Europe/Oslo)"
+            ),
+            f"Quota reset — provider-c / {fake_email} / 7d: 80% → 5%",
+            "Usage reset — provider-a / 5h: 100% → 12%",
+            "5h: 100% → 12%",
+            "7d: 95% → 90%",
+            "Next reset: 2027-01-02 09:50 UTC",
+        ]
+        for text in quota_messages:
+            self.assertTrue(
+                attention.is_routine_quota_reset_text(text), text
+            )
+            self.assertTrue(attention.is_routine_status_text(text), text)
+            self.assertFalse(attention.is_routine_status_text(text + "?"))
+        action_messages = [
+            "Sign in needed for provider-a — session expired",
+            "Quota reset — sign in to provider-a again",
+            "Quota reset failed: re-auth required",
+            "Turnstile CAPTCHA required on quota page",
+            "Human verification required before quota reset",
+            "Approval ready: Bounty #123",
+            "GCP credit burn warning: balance low, expiring soon",
+            "GCP credits exhausted — quota reset blocked until billing is added",
+            "Quota exhausted — add credits or switch account",
+            "Decision needed: switch provider after quota reset",
+            "Quota reset — waiting on your approval",
+            "Quota reset — action required",
+        ]
+        for text in action_messages:
+            self.assertFalse(
+                attention.is_routine_quota_reset_text(text), text
+            )
+            self.assertFalse(attention.is_routine_status_text(text), text)
+
+    def test_routine_quota_reset_items_suppressed_and_pruned(self):
+        now = datetime(2027, 1, 2, 7, 30, tzinfo=timezone.utc)
+        fake_email = "owner" + chr(64) + "example.invalid"
+        quota_specs = [
+            ("a", "100%", "14.2%", "09:15", "10:15"),
+            ("b", "99.9%", "12.3%", "09:36", "10:36"),
+            ("c", "100%", "12%", "09:50", "10:50"),
+        ]
+        quota_items = {}
+        for index, (
+            name,
+            before,
+            after,
+            utc_time,
+            oslo_time,
+        ) in enumerate(quota_specs, 1):
+            item_id = f"notify-quota-{index}"
+            quota_items[item_id] = {
+                "id": item_id,
+                "category": "Updates",
+                "title": (
+                    f"♻️ Quota reset — provider-{name} / "
+                    f"{fake_email} / 5h: {before} → {after}"
+                ),
+                "detail": (
+                    f"Next reset: 2027-01-02 {utc_time} UTC "
+                    f"(2027-01-02 {oslo_time} Europe/Oslo)"
+                ),
+                "url": "",
+                "severity": "normal",
+                "source": "assistant-notify",
+                "updated_at": "2027-01-02T07:12:18+00:00",
+                "expires_at": "2027-01-03T05:22:29+00:00",
+                "notify": False,
+                "created_at": "2027-01-02T05:22:29+00:00",
+                "alerted_at": "2027-01-02T06:46:33+00:00",
+                "alerted_fingerprint": "abc",
+            }
+        real_items = {
+            "gcp-credits-login-secondary": {
+                "id": "gcp-credits-login-secondary",
+                "category": "Logins / Human Gates",
+                "title": "GCP credits sign-in needed: Second account",
+                "detail": "Google session is not signed in",
+                "url": "https://console.cloud.google.com/billing/x/credits",
+                "severity": "urgent",
+                "source": "gcp_credits:login",
+                "notify": True,
+            },
+            "gcp-credits-low": {
+                "id": "gcp-credits-low",
+                "category": "Quota / Health Warnings",
+                "title": "GCP credits low",
+                "detail": "$40.00 SGD remaining; expiry warning",
+                "url": "https://console.cloud.google.com/billing/x/credits",
+                "severity": "urgent",
+                "source": "gcp_credits:low",
+                "notify": True,
+            },
+            "portal-login-example": {
+                "id": "portal-login-example",
+                "category": "Logins / Human Gates",
+                "title": "Sign in to Example BBP",
+                "detail": "The saved login has expired",
+                "url": "https://example.com/login",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "notify": True,
+            },
+            "bounty-approval-123": {
+                "id": "bounty-approval-123",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #123",
+                "detail": "ExamplePortal · $100 estimated",
+                "url": "https://example.com/bounty/123",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "portal": "ExamplePortal",
+                "notify": True,
+            },
+            "decision-1": {
+                "id": "decision-1",
+                "category": "Decisions / Blockers",
+                "title": "Decision needed: switch provider",
+                "detail": "Choose the next account",
+                "url": "https://example.com/decision",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            },
+            "blocker-quota-exhausted": {
+                "id": "blocker-quota-exhausted",
+                "category": "Quota / Health Warnings",
+                "title": "Quota exhausted — add credits",
+                "detail": "All windows exhausted; needs your action",
+                "url": "https://example.com/billing",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            },
+            "quota-reset-action": {
+                "id": "quota-reset-action",
+                "category": "Quota / Health Warnings",
+                "title": "Quota reset blocked — add credits",
+                "detail": "All windows exhausted; action required",
+                "url": "https://example.com/billing",
+                "severity": "urgent",
+                "source": "test",
+                "notify": True,
+            },
+        }
+        state_path = self.root / "attention.json"
+        state_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "updated_at": "2027-01-02T07:12:18.424081+00:00",
+                    "items": {**quota_items, **real_items},
+                    "seeded_sources": ["bug_tracker"],
+                }
+            )
+        )
+        active_ids = {
+            item["id"]
+            for item in attention.active_items(
+                state_dir=self.root, now=now
+            )
+        }
+        self.assertEqual(active_ids, set(real_items))
+        persisted = json.loads(state_path.read_text())
+        self.assertEqual(set(persisted["items"]), set(real_items))
+
+        raw_items = list(quota_items.values()) + list(real_items.values())
+        cards = attention.render_dashboard_cards(
+            raw_items,
+            now=now,
+            tracker_public_url="https://tracker.example",
+            credit_lines=["Primary: SGD 170.21 · exp 2027-02-03"],
+        )
+        by_key = {card["key"]: card for card in cards}
+        for index in range(1, 4):
+            self.assertNotIn(f"item:notify-quota-{index}", by_key)
+            self.assertNotIn(
+                f"notify-quota-{index}",
+                json.dumps(by_key),
+            )
+        self.assertIn("bounty_approvals", by_key)
+        for item_id in real_items:
+            if item_id.startswith("bounty-approval-"):
+                self.assertNotIn(f"item:{item_id}", by_key)
+            else:
+                self.assertIn(f"item:{item_id}", by_key)
+        status = by_key["status"]
+        self.assertIn("7 items", status["html"])
+        self.assertIn("GCP Credit Burn", status["html"])
+        self.assertNotIn("Quota reset —", status["html"])
+        body = attention.render_dashboard_body(raw_items)
+        self.assertIn("7 items", body)
+        self.assertNotIn("Quota reset —", body)
+
+        suppressed = attention.upsert_item(
+            quota_items["notify-quota-1"],
+            state_dir=self.root,
+            now=now,
+        )
+        self.assertTrue(suppressed.get("suppressed"))
+        self.assertEqual(suppressed.get("reason"), "routine_status")
+        self.assertNotIn(
+            "notify-quota-1",
+            {
+                item["id"]
+                for item in attention.active_items(
+                    state_dir=self.root, now=now
+                )
+            },
+        )
+
+        legacy_root = self.root / "legacy"
+        legacy_root.mkdir()
+        (legacy_root / "attention.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "items": {"notify-quota-1": quota_items["notify-quota-1"]},
+                    "seeded_sources": [],
+                }
+            )
+        )
+        stored_real = attention.upsert_item(
+            real_items["decision-1"],
+            state_dir=legacy_root,
+            now=now,
+        )
+        self.assertEqual(stored_real["id"], "decision-1")
+        self.assertEqual(
+            {
+                item["id"]
+                for item in attention.active_items(
+                    state_dir=legacy_root, now=now
+                )
+            },
+            {"decision-1"},
+        )
+
+        reconcile_root = self.root / "reconcile"
+        reconcile_root.mkdir()
+        stats = attention.reconcile_source(
+            "assistant-notify",
+            [
+                quota_items["notify-quota-2"],
+                {
+                    "id": "notify-real-1",
+                    "category": "Updates",
+                    "title": "Deploy notice",
+                    "detail": "Check logs",
+                    "severity": "normal",
+                    "notify": False,
+                },
+            ],
+            state_dir=reconcile_root,
+            now=now,
+        )
+        self.assertEqual(stats["suppressed"], 1)
+        self.assertEqual(
+            {
+                item["id"]
+                for item in attention.active_items(
+                    state_dir=reconcile_root, now=now
+                )
+            },
+            {"notify-real-1"},
+        )
+
+        action_root = self.root / "actions"
+        action_root.mkdir()
+        for item in real_items.values():
+            stored = attention.upsert_item(
+                item, state_dir=action_root, now=now
+            )
+            self.assertFalse(stored.get("suppressed"), item["id"])
+        self.assertEqual(
+            {
+                item["id"]
+                for item in attention.active_items(
+                    state_dir=action_root, now=now
+                )
+            },
+            set(real_items),
+        )
+
     def test_dashboard_rendering_escapes_groups_and_truncates(self):
         items = [
             {
@@ -875,10 +1178,10 @@ class AttentionStoreTests(unittest.TestCase):
             "notify": False,
         }
         notify_item = {
-            "id": "notify-quota-1",
+            "id": "notify-warning-1",
             "category": "Updates",
-            "title": f"Quota reset — codex / {fake_email} / 5h: 100% → 12%",
-            "detail": "Next reset: 2027-01-02 09:50 UTC",
+            "title": f"Deploy notice — codex / {fake_email}",
+            "detail": "Check logs for details",
             "url": "",
             "severity": "normal",
             "source": "assistant-notify",
@@ -916,7 +1219,7 @@ class AttentionStoreTests(unittest.TestCase):
                 "item:portal-login-example",
                 "item:blocker-1",
                 f"item:{long_id}",
-                "item:notify-quota-1",
+                "item:notify-warning-1",
             ],
         )
         for item in bounty_items:
@@ -991,7 +1294,7 @@ class AttentionStoreTests(unittest.TestCase):
         )
         self.assertEqual(blocker_buttons[1]["text"], "Done")
 
-        notify_card = by_key["item:notify-quota-1"]
+        notify_card = by_key["item:notify-warning-1"]
         self.assertNotIn(fake_email, notify_card["html"])
         self.assertIn("[email redacted]", notify_card["html"])
         notify_buttons = notify_card["reply_markup"]["inline_keyboard"][0]
@@ -1115,6 +1418,68 @@ class AttentionStoreTests(unittest.TestCase):
             0,
         )
         self.assertEqual(attention.active_items(state_dir=self.root), [])
+
+    def test_cli_notify_suppresses_routine_quota_reset(self):
+        fake_email = "owner" + chr(64) + "example.invalid"
+        message = (
+            f"♻️ Quota reset — provider-a / {fake_email} / "
+            "5h: 100% → 14.2%\n"
+            "Next reset: 2027-01-02 09:15 UTC "
+            "(2027-01-02 10:15 Europe/Oslo)"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = attention.main(
+                ["notify", "--state-dir", str(self.root), "--json", message]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["suppressed"])
+        self.assertEqual(payload["reason"], "routine_status")
+        self.assertFalse((self.root / "attention.json").exists())
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = attention.main(
+                [
+                    "notify",
+                    "--state-dir",
+                    str(self.root),
+                    "--json",
+                    "--title",
+                    (
+                        f"Quota reset — provider-b / {fake_email} / "
+                        "5h: 100% → 12%"
+                    ),
+                    "--detail",
+                    "Next reset: 2027-01-02 09:50 UTC",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(out.getvalue())["suppressed"])
+        self.assertFalse((self.root / "attention.json").exists())
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = attention.main(
+                [
+                    "notify",
+                    "--state-dir",
+                    str(self.root),
+                    "--json",
+                    (
+                        f"Quota reset — sign in needed for provider-a / "
+                        f"{fake_email}"
+                    ),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertNotIn("suppressed", payload)
+        self.assertIn("sign in needed", payload["title"])
+        self.assertEqual(
+            len(attention.active_items(state_dir=self.root)), 1
+        )
 
     def test_common_notify_uses_attention_store_and_suppresses_noise(self):
         self.assertTrue(
@@ -1575,6 +1940,37 @@ class ProducerAttentionTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["title"], "Pay invoice tomorrow")
         self.assertTrue(items[0]["notify"])
+
+    def test_assistant_notify_shell_suppresses_routine_quota_reset(self):
+        script = (
+            Path(__file__).resolve().parents[1]
+            / "scripts"
+            / "assistant-notify"
+        )
+        fake_email = "owner" + chr(64) + "example.invalid"
+        message = (
+            f"♻️ Quota reset — provider-a / {fake_email} / "
+            "5h: 100% → 14.2%\n"
+            "Next reset: 2027-01-02 09:15 UTC "
+            "(2027-01-02 10:15 Europe/Oslo)"
+        )
+        env = dict(os.environ)
+        env["ATTENTION_STATE_FILE"] = str(self.root / "attention.json")
+        env["ASSISTANT_STATE_DIR"] = str(self.root)
+        env.pop("ASSISTANT_NOTIFY_MODE", None)
+        env.pop("ASSISTANT_NOTIFY_DIRECT", None)
+        result = subprocess.run(
+            [str(script), message],
+            input="",
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "attention.json").exists())
+        self.assertEqual(attention.active_items(state_dir=self.root), [])
 
 
 if __name__ == "__main__":
