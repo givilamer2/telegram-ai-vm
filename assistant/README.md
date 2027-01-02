@@ -252,8 +252,13 @@ Staff T3 Code thread:
   or subagent chatter), seeds the cursor to the current latest thread item on
   first start or thread repoint, chunks replies for Telegram's 4096-character
   limit, renders Markdown entities with plain-text fallback, and retries
-  transient Telegram 429/5xx responses. Routine all-green status replies are
-  suppressed locally instead of forwarded.
+  transient Telegram 429/5xx responses. The last chunk of each forwarded reply
+  carries an inline `Settle` button (`callback_data=chat:settle`). Routine
+  all-green status replies are suppressed locally instead of forwarded.
+  Incoming owner chat `message_id`s and bridged bot reply `message_id`s are
+  tracked with timestamps in a dedicated `exchange_messages` state list,
+  separate from persistent `card_messages` and standalone owner cards/media
+  queued through `owner-card-outbox.json`.
 - **Live dashboard:** a silent, pinned status card plus a clean per-card set
   replaces the old single packed message. The `status` card shows total active
   items, the compact **GCP Credit Burn** block (funded account balances, nearest
@@ -280,23 +285,42 @@ Staff T3 Code thread:
   cards. Callbacks are never forwarded to T3 and never flip `active_channel`.
 - **`/clear`:** intercepted locally in the bridge and never forwarded to T3 or
   logged as message text. It deletes tracked bot messages and card messages
-  sent within Telegram's 48-hour window (bounded parallel, benign delete
-  errors pruned), attempts to delete the command message itself, clears card
-  and sent-message state, and re-sends the fresh active card set at the bottom
-  with concise clear feedback in the status card. Messages older than 48h are
-  skipped (Telegram cannot delete them).
+  plus tracked incoming owner chat messages and `Settled` summaries sent within
+  Telegram's 48-hour window (bounded parallel; benign 400 errors such as
+  `message can't be deleted` / `message to delete not found` are pruned and
+  older messages are skipped), attempts to delete the command message itself,
+  clears card, exchange, settled, and sent-message state, and re-sends the
+  fresh active card set at the bottom with concise clear feedback in the status
+  card. Messages older than 48h are skipped (Telegram cannot delete them).
 - **`/start`:** intercepted locally (including `@botname` and deep-link
   arguments, case-insensitive), never forwarded to T3, never changes
   `active_channel`; it deletes the command message and old tracked card
   messages best-effort, clears card state, and re-sends the active card set at
   the bottom of the chat.
+- **`/settle`, `Settle`, and `Dismiss`:** `/settle` (exact local command with
+  optional `@botname`) and owner-DM `Settle` callbacks delete all tracked
+  `exchange_messages` (both bot replies and incoming owner messages within
+  48h, ignoring benign 400 `>48h`/missing errors without aborting), leave
+  `card_messages` and standalone owner cards/media untouched, delete any prior
+  active `Settled` summary, and send one compact
+  `<b>Settled</b> · Cleared N messages` summary with an inline `Dismiss`
+  button (`callback_data=chat:d:<token>`). A zero-message settle answers with
+  a short `Nothing to settle` toast and sends no summary. The `Dismiss`
+  callback (owner private DM only) deletes that `Settled` message cleanly,
+  removes it from `settled_messages` and `sent_messages`, and answers the
+  callback; settle/dismiss callbacks never forward to T3 and never flip
+  `active_channel`.
 - **State:** `telegram_offset`, `outbound_thread_id`, `outbound_cursor`,
   `seen_item_ids`, `card_messages` (`message_id`, `content_hash`, `sent_at`,
-  `kind`, `token`/`item_id`), `callback_tokens`, `dismissals`, legacy
+  `kind`, `token`/`item_id`), `exchange_messages` (`message_id`, `sent_at`,
+  `direction`), `settled_messages` (`message_id`, `token`, `sent_at`),
+  `callback_tokens`, `dismissals`, legacy
   `dashboard_message_id`/`dashboard_last_hash` for migration, and bounded
-  `sent_messages` (`message_id` + timestamp, last 200) are stored atomically in
-  `state/t3-chat-bridge.json` on `/var/lib/telegram-assistant` (uid 994).
-  Health status is written to `/tmp/t3-chat-bridge-health.json` for probes.
+  `sent_messages` (`message_id` + timestamp, last 200) are stored atomically
+  in `state/t3-chat-bridge.json` (mode 0600) on `/var/lib/telegram-assistant`
+  (uid 994). Legacy state files missing the newer keys load cleanly with
+  empty `exchange_messages`/`settled_messages` collections. Health status is
+  written to `/tmp/t3-chat-bridge-health.json` for probes.
 - **Repoint:** update `T3_MCP_URL` and `T3_THREAD_ID` in the `oracle-vm`
   Deployment; the changed thread id triggers a fresh cursor seed without
   replaying history. Attachments and voice notes are phase 2.
