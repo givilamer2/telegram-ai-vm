@@ -1507,6 +1507,222 @@ class GcpCreditsApiModeTests(unittest.TestCase):
             "demo-project-123456",
         )
 
+    def test_bigquery_job_project_uses_cross_project_query_endpoint(self):
+        target = api_target(mode="bigquery")
+        target["billing_account"] = ""
+        target["bigquery"]["project"] = "data-project-123456"
+        target["bigquery"]["job_project"] = "job-project-654321"
+        calls = []
+
+        def fake_json_request(
+            url, *, token, method="GET", payload=None, headers=None, timeout=45
+        ):
+            calls.append(
+                {
+                    "url": url,
+                    "method": method,
+                    "payload": payload,
+                    "headers": headers or {},
+                }
+            )
+            return {
+                "jobComplete": True,
+                "schema": {"fields": [{"name": "g0"}, {"name": "g1"}]},
+                "rows": [{"f": [{"v": "3.0"}, {"v": "1.0"}]}],
+            }
+
+        credentials = {
+            "type": "authorized_user",
+            "client_id": "cid",
+            "client_secret": "csecret",
+            "refresh_token": "rtoken",
+        }
+        now = datetime(2027, 1, 2, 14, tzinfo=timezone.utc)
+        with mock.patch.dict(
+            os.environ,
+            {"GCP_CREDITS_ADC_JSON": json.dumps(credentials)},
+            clear=False,
+        ), mock.patch.object(
+            gcp_credits,
+            "_oauth_token_request",
+            return_value={"access_token": "test-token", "expires_in": 3600},
+        ), mock.patch.object(
+            gcp_credits,
+            "_gcp_json_request",
+            side_effect=fake_json_request,
+        ):
+            parsed = gcp_credits._validate_api_target(target)
+            payload = gcp_credits.fetch_api_credits(target, now=now)
+        self.assertEqual(parsed["bigquery"]["project"], "data-project-123456")
+        self.assertEqual(parsed["bigquery"]["job_project"], "job-project-654321")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["method"], "POST")
+        self.assertEqual(
+            calls[0]["url"],
+            "https://bigquery.googleapis.com/bigquery/v2/projects/"
+            "job-project-654321/queries",
+        )
+        sql = calls[0]["payload"]["query"]
+        self.assertIn(
+            "`data-project-123456.billing_export."
+            "gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC`",
+            sql,
+        )
+        self.assertNotIn("`job-project-654321.", sql)
+        expected_total = round(
+            (147.017241 - 3.0) + (8.839534 - 1.0), 6
+        )
+        self.assertEqual(payload["total_remaining"], expected_total)
+
+    def test_bigquery_job_project_defaults_to_project_when_omitted(self):
+        target = api_target(mode="bigquery")
+        target["billing_account"] = ""
+        target["bigquery"].pop("job_project", None)
+        parsed = gcp_credits._validate_api_target(target)
+        self.assertEqual(parsed["bigquery"]["job_project"], "demo-project-123456")
+        calls = []
+
+        def fake_json_request(
+            url, *, token, method="GET", payload=None, headers=None, timeout=45
+        ):
+            calls.append(
+                {
+                    "url": url,
+                    "method": method,
+                    "payload": payload,
+                    "headers": headers or {},
+                }
+            )
+            return {
+                "jobComplete": True,
+                "schema": {"fields": [{"name": "g0"}, {"name": "g1"}]},
+                "rows": [{"f": [{"v": "0"}, {"v": "0"}]}],
+            }
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GCP_CREDITS_ADC_JSON": json.dumps(
+                    {
+                        "type": "authorized_user",
+                        "client_id": "cid",
+                        "client_secret": "csecret",
+                        "refresh_token": "rtoken",
+                    }
+                )
+            },
+            clear=False,
+        ), mock.patch.object(
+            gcp_credits,
+            "_oauth_token_request",
+            return_value={"access_token": "test-token", "expires_in": 3600},
+        ), mock.patch.object(
+            gcp_credits,
+            "_gcp_json_request",
+            side_effect=fake_json_request,
+        ):
+            gcp_credits.fetch_api_credits(
+                target, now=datetime(2027, 1, 2, 14, tzinfo=timezone.utc)
+            )
+        self.assertEqual(
+            calls[0]["url"],
+            "https://bigquery.googleapis.com/bigquery/v2/projects/"
+            "demo-project-123456/queries",
+        )
+        self.assertIn(
+            "`demo-project-123456.billing_export."
+            "gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC`",
+            calls[0]["payload"]["query"],
+        )
+
+    def test_bigquery_job_project_validation_rejects_invalid_values(self):
+        target = api_target(mode="bigquery")
+        target["bigquery"]["job_project"] = "Bad_Job_Project"
+        with self.assertRaisesRegex(
+            RuntimeError, "bigquery.job_project is invalid"
+        ):
+            gcp_credits._validate_api_target(target)
+        with self.assertRaisesRegex(
+            RuntimeError, "bigquery.job_project is invalid"
+        ):
+            gcp_credits._bigquery_query(
+                "SELECT 1",
+                [],
+                project="demo-project-123456",
+                job_project="UPPER-CASE",
+                token="test-token",
+            )
+
+    def test_backfill_table_not_found_keeps_pending_state_without_login_card(
+        self,
+    ):
+        now = datetime(2027, 1, 2, 14, tzinfo=timezone.utc)
+        target = api_target(mode="bigquery")
+        target["billing_account"] = ""
+
+        def missing_table_request(
+            url, *, token, method="GET", payload=None, headers=None, timeout=45
+        ):
+            raise gcp_credits.GcpApiError(
+                "GCP API HTTP 404: Not found: Table "
+                "demo-project-123456:billing_export."
+                "gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC was not found "
+                "in location EU",
+                status_code=404,
+            )
+
+        credentials = {
+            "type": "authorized_user",
+            "client_id": "cid",
+            "client_secret": "csecret",
+            "refresh_token": "rtoken",
+        }
+        notify = mock.Mock(return_value=True)
+        with mock.patch.dict(
+            os.environ,
+            {"GCP_CREDITS_ADC_JSON": json.dumps(credentials)},
+            clear=False,
+        ), mock.patch.object(
+            gcp_credits,
+            "_oauth_token_request",
+            return_value={"access_token": "test-token", "expires_in": 3600},
+        ), mock.patch.object(
+            gcp_credits,
+            "_gcp_json_request",
+            side_effect=missing_table_request,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "backfill pending"):
+                gcp_credits.fetch_api_credits(target, now=now)
+            state = gcp_credits.run_once(
+                now=now,
+                notify_fn=notify,
+                threshold=50.0,
+                targets=[target],
+            )
+        self.assertIsNone(state["total_remaining"])
+        self.assertNotEqual(state["total_remaining"], 0.0)
+        self.assertEqual(state["reason"], "bigquery export backfill pending")
+        self.assertEqual(len(state["accounts"]), 1)
+        account = state["accounts"][0]
+        self.assertEqual(account["mode"], "bigquery")
+        self.assertIsNone(account["total_remaining"])
+        self.assertTrue(account.get("backfill_pending"))
+        self.assertIn("backfill pending", account["error"])
+        self.assertEqual(gcp_credits._login_attention_items(state["accounts"]), [])
+        notify.assert_not_called()
+        attention_state = gcp_credits.load_json(
+            self.root / "attention.json", {}
+        )
+        login_ids = [
+            item_id
+            for item_id in (attention_state.get("items") or {})
+            if str(item_id).startswith("gcp-credits-login-")
+        ]
+        self.assertEqual(login_ids, [])
+        saved = gcp_credits.load_json(self.root / "gcp-credits.json", {})
+        self.assertIsNone(saved["total_remaining"])
+        self.assertEqual(saved["reason"], "bigquery export backfill pending")
+
     def test_api_mode_clamps_depleted_bucket_and_rejects_currency_mismatch(self):
         mismatch = api_target(mode="api", currency="EUR")
         with mock.patch.dict(

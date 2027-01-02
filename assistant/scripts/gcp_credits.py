@@ -80,6 +80,18 @@ LOGIN_ERROR_RE = re.compile(
 )
 
 
+class GcpApiError(RuntimeError):
+    """HTTP error returned by a GCP REST API."""
+
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class GcpBackfillPendingError(RuntimeError):
+    """BigQuery billing export table does not exist yet during initial backfill."""
+
+
 def _login_attention_items(accounts: list[dict]) -> list[dict]:
     items: list[dict] = []
     for index, account in enumerate(accounts):
@@ -705,9 +717,10 @@ def _gcp_json_request(
                     message = err
         except Exception:
             message = ""
-        raise RuntimeError(
+        raise GcpApiError(
             f"GCP API HTTP {error.code}"
-            + (f": {message[:300]}" if message else "")
+            + (f": {message[:300]}" if message else ""),
+            status_code=error.code,
         ) from error
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         reason = getattr(error, "reason", error)
@@ -751,6 +764,9 @@ def _validate_api_target(target: dict) -> dict:
     table = str(bigquery.get("table") or "").strip()
     if not _BQ_PROJECT_RE.match(project):
         raise RuntimeError("bigquery.project is invalid")
+    job_project = str(bigquery.get("job_project") or "").strip() or project
+    if not _BQ_PROJECT_RE.match(job_project):
+        raise RuntimeError("bigquery.job_project is invalid")
     if not _BQ_DATASET_RE.match(dataset):
         raise RuntimeError("bigquery.dataset is invalid")
     if not _BQ_TABLE_RE.match(table):
@@ -870,6 +886,7 @@ def _validate_api_target(target: dict) -> dict:
         "console_url": str(target.get("console_url") or "").strip(),
         "bigquery": {
             "project": project,
+            "job_project": job_project,
             "dataset": dataset,
             "table": table,
             "credits_column": credits_column,
@@ -992,13 +1009,17 @@ def _bigquery_query(
     parameters: list[dict],
     *,
     project: str,
+    job_project: str = "",
     token: str,
     quota_project: str = "",
     location: str = "",
 ) -> list[dict]:
     if not _BQ_PROJECT_RE.match(str(project or "")):
         raise RuntimeError("bigquery.project is invalid")
-    project_path = urllib.parse.quote(project, safe="")
+    job_project = str(job_project or project or "").strip() or project
+    if not _BQ_PROJECT_RE.match(job_project):
+        raise RuntimeError("bigquery.job_project is invalid")
+    project_path = urllib.parse.quote(job_project, safe="")
     headers: dict[str, str] = {}
     if quota_project:
         headers["x-goog-user-project"] = quota_project
@@ -1067,6 +1088,35 @@ def _bigquery_query(
     return rows
 
 
+def _error_status_code(error: Exception) -> int | None:
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        return status
+    match = re.search(r"\bHTTP\s+(\d{3})\b", str(error))
+    return int(match.group(1)) if match else None
+
+
+def _is_bigquery_table_missing(error: Exception) -> bool:
+    message = str(error)
+    lowered = message.lower()
+    if "was not found" in lowered or "not found: table" in lowered:
+        return True
+    if _error_status_code(error) == 404 or "HTTP 404" in message:
+        return "not found" in lowered or "table" in lowered
+    return False
+
+
+def _is_backfill_pending_error(error: Exception) -> bool:
+    if isinstance(error, GcpBackfillPendingError):
+        return True
+    lowered = str(error).lower()
+    return (
+        "backfill pending" in lowered
+        or "not populated yet" in lowered
+        or _is_bigquery_table_missing(error)
+    )
+
+
 def fetch_api_credits(
     target: dict, *, now: datetime | None = None
 ) -> dict:
@@ -1105,14 +1155,24 @@ def fetch_api_credits(
         bigquery["project"] if credential_type == "authorized_user" else ""
     )
     sql, parameters, aliases = _build_bigquery_query(parsed)
-    rows = _bigquery_query(
-        sql,
-        parameters,
-        project=bigquery["project"],
-        token=token,
-        quota_project=quota_project,
-        location=bigquery.get("location") or "",
-    )
+    try:
+        rows = _bigquery_query(
+            sql,
+            parameters,
+            project=bigquery["project"],
+            job_project=bigquery.get("job_project") or bigquery["project"],
+            token=token,
+            quota_project=quota_project,
+            location=bigquery.get("location") or "",
+        )
+    except RuntimeError as error:
+        if _is_bigquery_table_missing(error):
+            raise GcpBackfillPendingError(
+                "BigQuery billing export table is not populated yet "
+                "(backfill pending): "
+                f"{bigquery['project']}.{bigquery['dataset']}.{bigquery['table']}"
+            ) from error
+        raise
     row = rows[0] if rows else {}
     credits: list[dict] = []
     total_remaining = 0.0
@@ -2209,7 +2269,7 @@ def _account_from_payload(
 def _error_account(target: dict, checked_at: str, error: Exception) -> dict:
     billing = str(target.get("billing_account") or "")
     project = str(target.get("project") or "")
-    return {
+    account = {
         "id": str(target.get("id") or "account"),
         "label": str(target.get("label") or target.get("id") or "Account"),
         "mode": _account_mode(target),
@@ -2222,6 +2282,9 @@ def _error_account(target: dict, checked_at: str, error: Exception) -> dict:
         "console_url": _console_url(billing, project),
         "error": str(error),
     }
+    if _is_backfill_pending_error(error):
+        account["backfill_pending"] = True
+    return account
 
 
 def _combine_accounts(accounts: list[dict], checked_at: str) -> dict:
@@ -2381,7 +2444,12 @@ def run_once(
         if not account.get("error") and account.get("total_remaining") is not None
     ]
     if not successes:
-        state["reason"] = "credit check failed"
+        if accounts and all(
+            account.get("backfill_pending") for account in accounts
+        ):
+            state["reason"] = "bigquery export backfill pending"
+        else:
+            state["reason"] = "credit check failed"
         state["errors"] = combined["errors"] or ["credit check failed"]
         log(f"gcp-credits: check failed: {'; '.join(state['errors'])}")
         if not dry_run:

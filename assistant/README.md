@@ -415,6 +415,7 @@ sidecar endpoints.
       "currency": "SGD",
       "bigquery": {
         "project": "<PROJECT_ID>",
+        "job_project": "<JOB_PROJECT_ID>",
         "dataset": "billing_export",
         "table": "gcp_billing_export_v1_<BILLING_ACCOUNT_ID_SANITIZED>"
       },
@@ -450,6 +451,18 @@ per-account snapshot burn-rate, multi-expiry bucket, alert, and pinned
 dashboard rendering logic applies unchanged. Accounts in `api`/`bigquery` mode
 never create `gcp-credits-login-*` 2FA login items, and reconcile stale login
 items away once healthy.
+
+`bigquery.job_project` is optional and defaults to `bigquery.project`. It is
+used for the BigQuery REST query endpoint
+(`POST .../projects/{job_project}/queries`, where the runtime identity needs
+`bigquery.jobs.create`), while `bigquery.project` remains the data project in
+the SQL table reference `{project}.{dataset}.{table}` in the `FROM` clause.
+This lets one
+least-privilege reader service account run query jobs in its own project
+against billing-export tables hosted in other projects without extra IAM.
+While a newly enabled billing export table still awaits its initial GCP
+backfill (HTTP 404 table not found), the account reports a clear pending
+backfill error instead of a zero balance and never emits a 2FA login card.
 
 GCP API credentials are read from `GCP_CREDITS_ADC_JSON` (JSON content),
 `GCP_CREDITS_CREDENTIALS_PATH`, `GOOGLE_APPLICATION_CREDENTIALS`, or the
