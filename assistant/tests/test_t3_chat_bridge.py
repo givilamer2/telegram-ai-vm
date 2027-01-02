@@ -4822,25 +4822,10 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             {entry["message_id"] for entry in exchange},
         )
         markup = self.telegram.sent_reply_markups[-1]
-        self.assertTrue(markup["reply_markup_last"])
-        self.assertEqual(
-            markup["reply_markup"],
-            {
-                "inline_keyboard": [
-                    [
-                        {
-                            "text": "Settle",
-                            "callback_data": bridge.CHAT_SETTLE_CALLBACK,
-                        }
-                    ]
-                ]
-            },
-        )
-        self.assertLessEqual(
-            len(bridge.CHAT_SETTLE_CALLBACK.encode("utf-8")), 64
-        )
+        self.assertFalse(markup["reply_markup_last"])
+        self.assertIsNone(markup["reply_markup"])
 
-    def test_settle_button_placement_single_and_multi_chunk(self):
+    def test_bridged_replies_are_plain_messages_single_and_multi_chunk(self):
         client = bridge.TelegramClient(
             BOT_TOKEN,
             owner_id=OWNER_ID,
@@ -4857,454 +4842,53 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             return {"message_id": len(payloads)}
 
         client._call = fake_call
-        markup = self.bridge._settle_button_markup()
+        b = bridge.Bridge(
+            self.bridge.config,
+            bridge.StateStore(self.state_file),
+            client,
+            self.mcp,
+            clock=lambda: 100.0,
+            sleep_fn=lambda _: None,
+            log_fn=lambda event, **fields: self.logs.append(
+                {"event": event, **fields}
+            ),
+        )
+        b.state.seed_outbound(THREAD_ID, 10)
+        b.state.set_active_channel("telegram")
         long_text = "\n".join(
             f"line {index}: " + "word " * 20 for index in range(90)
         )
-        ids = client.send_message(
-            long_text,
-            chat_id=OWNER_ID,
-            reply_markup=markup,
-            reply_markup_last=True,
+        self.mcp.message_pages.append(
+            {
+                "items": [
+                    assistant_item(11, long_text, item_id="a-long"),
+                    assistant_item(12, "short reply", item_id="a-short"),
+                ],
+                "nextPosition": 12,
+                "hasMore": False,
+            }
         )
-        self.assertGreaterEqual(len(ids), 2)
-        self.assertEqual(len(payloads), len(ids))
-        for payload in payloads[:-1]:
-            self.assertNotIn("reply_markup", payload)
-        self.assertEqual(payloads[-1]["reply_markup"], markup)
+        self.assertEqual(b.poll_outbound_once(), 2)
+        self.assertGreaterEqual(len(payloads), 3)
         for payload in payloads:
+            self.assertNotIn("reply_markup", payload)
             self.assertEqual(payload["parse_mode"], "HTML")
             self.assertTrue(payload["disable_web_page_preview"])
-
-        payloads.clear()
-        ids = client.send_message(
-            "short reply",
-            chat_id=OWNER_ID,
-            reply_markup=markup,
-            reply_markup_last=True,
-        )
-        self.assertEqual(ids, [1])
-        self.assertEqual(len(payloads), 1)
-        self.assertEqual(payloads[0]["reply_markup"], markup)
-
-    def test_settle_command_intercepted_locally_and_preserves_cards(self):
-        now = self.now_epoch[0]
-        self.add_item("thread-settle")
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        cards_before = self.bridge.state.card_messages()
-        card_ids = {
-            entry["message_id"] for entry in cards_before.values()
-        }
-        self.bridge.state.record_sent_messages([900], sent_at=now - 20)
-        self.bridge.state.record_exchange_messages(
-            [501, 502], direction="in", sent_at=now - 30
-        )
-        self.bridge.state.record_exchange_messages(
-            [503], direction="out", sent_at=now - 25
-        )
-        self.bridge.state.record_sent_messages([503], sent_at=now - 25)
-        self.bridge.state.record_exchange_messages(
-            [504], direction="out", sent_at=now - 49 * 3600
-        )
-        self.bridge.state.record_sent_messages(
-            [504], sent_at=now - 49 * 3600
-        )
-        self.bridge.state.record_sent_messages([800], sent_at=now - 100)
-        self.bridge.state.add_settled_message(
-            800, "oldtoken12345678", sent_at=now - 100
-        )
-        self.telegram.delete_errors[501] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message can't be deleted",
-        )
-        self.telegram.delete_errors[800] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message to delete not found",
-        )
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(5000)
-
-        result = self.bridge.process_update(
-            owner_update(5000, "  /settle@Test_Bot  ")
-        )
-        self.assertEqual(result, "settled")
-        self.assertEqual(self.bridge.state.telegram_offset(), 5001)
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(self.bridge.state.exchange_messages(), [])
-
-        attempted = {
-            entry["message_id"] for entry in self.telegram.delete_attempts
-        }
-        deleted = {
-            entry["message_id"] for entry in self.telegram.deleted
-        }
-        for message_id in (501, 502, 503, 5001, 800):
-            self.assertIn(message_id, attempted)
-        for message_id in (502, 503, 5001):
-            self.assertIn(message_id, deleted)
-        self.assertNotIn(501, deleted)
-        self.assertNotIn(800, deleted)
-        self.assertNotIn(504, attempted)
-        self.assertTrue(card_ids.isdisjoint(attempted))
-        self.assertNotIn(900, attempted)
-        self.assertEqual(self.bridge.state.card_messages(), cards_before)
-
-        summary = self.telegram.html_sent[-1]
-        self.assertIn("<b>Settled</b> · Cleared 3 messages", summary["html"])
-        self.assertIn("2 skipped (>48h/missing)", summary["html"])
-        self.assertTrue(summary["disable_notification"])
-        dismiss = summary["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(dismiss["text"], "Dismiss")
-        self.assertTrue(
-            dismiss["callback_data"].startswith(bridge.CHAT_DISMISS_PREFIX)
-        )
-        self.assertLessEqual(
-            len(dismiss["callback_data"].encode("utf-8")), 64
-        )
-        settled = self.bridge.state.settled_messages()
-        self.assertEqual(len(settled), 1)
-        self.assertEqual(settled[0]["message_id"], summary["message_id"])
-        self.assertEqual(
-            dismiss["callback_data"],
-            f"{bridge.CHAT_DISMISS_PREFIX}{settled[0]['token']}",
-        )
-        summary_sent_id = {
-            entry["message_id"]
-            for entry in self.bridge.state.sent_messages()
-        }
-        self.assertIn(summary["message_id"], summary_sent_id)
-        self.assertIn(900, summary_sent_id)
-        for message_id in (503, 504, 800):
-            self.assertNotIn(message_id, summary_sent_id)
-        self.assertTrue(card_ids.issubset(summary_sent_id))
-        settle_log = next(
-            entry for entry in self.logs if entry["event"] == "settle_command"
-        )
-        self.assertEqual(settle_log["deleted"], 3)
-        self.assertEqual(settle_log["skipped"], 1)
-        self.assertEqual(settle_log["missing"], 1)
-        self.assertEqual(settle_log["failed"], 0)
-        self.assertTrue(settle_log["command_deleted"])
-
-    def test_settle_callback_owner_only_zero_message_and_benign_400(self):
-        now = self.now_epoch[0]
-        self.add_item("thread-cb-settle")
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        cards_before = self.bridge.state.card_messages()
-        card_ids = {
-            entry["message_id"] for entry in cards_before.values()
-        }
-        html_sent_before = len(self.telegram.html_sent)
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(6000)
-        empty = self.bridge.process_update(
-            callback_update(
-                6000, bridge.CHAT_SETTLE_CALLBACK, message_id=701
-            )
-        )
-        self.assertEqual(empty, "callback")
-        self.assertEqual(self.bridge.state.telegram_offset(), 6001)
-        self.assertEqual(
-            self.telegram.answered[-1]["text"], "Nothing to settle"
-        )
-        self.assertEqual(
-            len(self.telegram.html_sent), html_sent_before
-        )
-        self.assertEqual(self.telegram.delete_attempts, [])
-        self.assertEqual(self.bridge.state.settled_messages(), [])
-        self.assertEqual(self.bridge.state.card_messages(), cards_before)
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-
-        self.bridge.state.record_exchange_messages(
-            [601], direction="in", sent_at=now - 10
-        )
-        self.bridge.state.record_exchange_messages(
-            [602], direction="out", sent_at=now - 5
-        )
-        self.bridge.state.record_sent_messages([602], sent_at=now - 5)
-        self.telegram.delete_errors[601] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message can't be deleted",
-        )
-        answered_before = len(self.telegram.answered)
-        self.assertEqual(
-            self.bridge.process_update(
-                callback_update(
-                    6001,
-                    bridge.CHAT_SETTLE_CALLBACK,
-                    user_id="999999",
-                    message_id=602,
-                )
-            ),
-            "ignored",
-        )
-        self.assertEqual(self.bridge.state.telegram_offset(), 6002)
-        self.assertEqual(
-            self.bridge.process_update(
-                callback_update(
-                    6002,
-                    bridge.CHAT_SETTLE_CALLBACK,
-                    chat_type="group",
-                    chat_id="-100123",
-                    message_id=602,
-                )
-            ),
-            "ignored",
-        )
-        self.assertEqual(self.bridge.state.telegram_offset(), 6003)
-        self.assertEqual(
-            self.bridge.process_update(
-                callback_update(
-                    6003,
-                    bridge.CHAT_SETTLE_CALLBACK,
-                    chat_id="999999",
-                    message_id=602,
-                )
-            ),
-            "ignored",
-        )
-        self.assertEqual(self.bridge.state.telegram_offset(), 6004)
-        self.assertEqual(len(self.telegram.answered), answered_before)
-        self.assertEqual(len(self.bridge.state.exchange_messages()), 2)
-        self.assertEqual(self.mcp.calls, [])
-
-        result = self.bridge.process_update(
-            callback_update(
-                6004, bridge.CHAT_SETTLE_CALLBACK, message_id=602
-            )
-        )
-        self.assertEqual(result, "callback")
-        self.assertEqual(self.bridge.state.telegram_offset(), 6005)
-        self.assertEqual(self.telegram.answered[-1]["text"], "Settled")
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
-        self.assertEqual(self.bridge.state.exchange_messages(), [])
-        self.assertEqual(self.bridge.state.card_messages(), cards_before)
-        attempted_ids = [
-            entry["message_id"]
-            for entry in self.telegram.delete_attempts
-        ]
-        self.assertTrue(card_ids.isdisjoint(attempted_ids))
-        self.assertEqual(attempted_ids.count(601), 1)
-        self.assertEqual(attempted_ids.count(602), 1)
-        self.assertNotIn(
-            601,
-            [entry["message_id"] for entry in self.telegram.deleted],
-        )
-        self.assertIn(
-            602,
-            [entry["message_id"] for entry in self.telegram.deleted],
-        )
-        summary = self.telegram.html_sent[-1]
-        self.assertIn("<b>Settled</b> · Cleared 1 message", summary["html"])
-        self.assertIn("1 skipped (>48h/missing)", summary["html"])
-        settled = self.bridge.state.settled_messages()
-        self.assertEqual(len(settled), 1)
-        self.assertEqual(
-            {
-                entry["message_id"]
-                for entry in self.bridge.state.sent_messages()
-            },
-            card_ids | {summary["message_id"]},
-        )
-        callback_log = [
-            entry
-            for entry in self.logs
-            if entry["event"] == "callback_query"
-            and entry.get("action") == "settle"
-            and not entry.get("nothing_to_settle")
-        ]
-        self.assertEqual(len(callback_log), 1)
-        self.assertEqual(callback_log[0]["deleted"], 1)
-        self.assertEqual(callback_log[0]["missing"], 1)
-        self.assertEqual(callback_log[0]["failed"], 0)
-
-    def test_multiple_settles_consolidate_into_one_settled_message(self):
-        now = self.now_epoch[0]
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(6500)
-        self.bridge.state.record_exchange_messages(
-            [611], direction="in", sent_at=now - 10
-        )
-        self.assertEqual(
-            self.bridge.process_update(owner_update(6500, "/settle")),
-            "settled",
-        )
-        first = self.telegram.html_sent[-1]
-        first_settled = self.bridge.state.settled_messages()
-        self.assertEqual(len(first_settled), 1)
-        self.assertEqual(first_settled[0]["message_id"], first["message_id"])
-        first_token = first_settled[0]["token"]
-        self.assertIn("Cleared 2 messages", first["html"])
-
-        self.now_epoch[0] = now + 10
-        second_now = self.now_epoch[0]
-        self.bridge.state.record_exchange_messages(
-            [612], direction="in", sent_at=second_now - 5
-        )
-        self.bridge.state.record_exchange_messages(
-            [613], direction="out", sent_at=second_now - 5
-        )
-        self.bridge.state.record_sent_messages(
-            [613], sent_at=second_now - 5
-        )
-        self.assertEqual(
-            self.bridge.process_update(owner_update(6501, "/settle")),
-            "settled",
-        )
-        second = self.telegram.html_sent[-1]
-        self.assertNotEqual(second["message_id"], first["message_id"])
-        self.assertIn("Cleared 3 messages", second["html"])
-        deleted_ids = [
-            entry["message_id"] for entry in self.telegram.deleted
-        ]
-        self.assertIn(first["message_id"], deleted_ids)
-        self.assertIn(612, deleted_ids)
-        self.assertIn(613, deleted_ids)
-        settled = self.bridge.state.settled_messages()
-        self.assertEqual(len(settled), 1)
-        self.assertEqual(settled[0]["message_id"], second["message_id"])
-        self.assertNotEqual(settled[0]["token"], first_token)
+        self.assertNotIn("Settle", json.dumps(payloads))
         sent_ids = [
-            entry["message_id"]
-            for entry in self.bridge.state.sent_messages()
+            entry["message_id"] for entry in b.state.sent_messages()
         ]
-        self.assertEqual(sent_ids, [second["message_id"]])
-        self.assertNotIn(613, sent_ids)
-        reloaded = bridge.StateStore(self.state_file)
+        self.assertEqual(sent_ids, list(range(1, len(payloads) + 1)))
+        exchange = b.state.exchange_messages()
         self.assertEqual(
-            reloaded.settled_messages()[0]["message_id"],
-            second["message_id"],
-        )
-        self.assertEqual(reloaded.exchange_messages(), [])
-
-    def test_dismiss_settled_callback_owner_only_and_clears_tracking(self):
-        now = self.now_epoch[0]
-        self.add_item("thread-dismiss-settled")
-        self.assertEqual(self.bridge.sync_dashboard(), "created")
-        cards_before = self.bridge.state.card_messages()
-        card_ids = {
-            entry["message_id"] for entry in cards_before.values()
-        }
-        self.bridge.state.set_active_channel("t3")
-        self.bridge.state.set_telegram_offset(7000)
-        self.bridge.state.record_exchange_messages(
-            [621], direction="in", sent_at=now - 10
-        )
-        self.assertEqual(
-            self.bridge.process_update(owner_update(7000, "/settle")),
-            "settled",
-        )
-        summary = self.telegram.html_sent[-1]
-        settled = self.bridge.state.settled_messages()
-        self.assertEqual(len(settled), 1)
-        summary_id = settled[0]["message_id"]
-        self.assertEqual(summary_id, summary["message_id"])
-        dismiss_data = (
-            f"{bridge.CHAT_DISMISS_PREFIX}{settled[0]['token']}"
-        )
-        self.assertLessEqual(len(dismiss_data.encode("utf-8")), 64)
-        answered_before = len(self.telegram.answered)
-        delete_attempts_before = len(self.telegram.delete_attempts)
-
-        for update_id, kwargs in (
-            (
-                7001,
-                {
-                    "user_id": "999999",
-                    "message_id": summary_id,
-                },
-            ),
-            (
-                7002,
-                {
-                    "chat_type": "group",
-                    "chat_id": "-100456",
-                    "message_id": summary_id,
-                },
-            ),
-            (
-                7003,
-                {"chat_id": "999999", "message_id": summary_id},
-            ),
-        ):
-            self.assertEqual(
-                self.bridge.process_update(
-                    callback_update(update_id, dismiss_data, **kwargs)
-                ),
-                "ignored",
-            )
-        self.assertEqual(self.bridge.state.telegram_offset(), 7004)
-        self.assertEqual(len(self.telegram.answered), answered_before)
-        self.assertEqual(len(self.bridge.state.settled_messages()), 1)
-        self.assertEqual(self.mcp.calls, [])
-
-        stale = self.bridge.process_update(
-            callback_update(
-                7004,
-                f"{bridge.CHAT_DISMISS_PREFIX}deadbeefdeadbeef",
-                message_id=999,
-            )
-        )
-        self.assertEqual(stale, "callback")
-        self.assertEqual(
-            self.telegram.answered[-1]["text"], "Already dismissed"
-        )
-        self.assertEqual(self.bridge.state.telegram_offset(), 7005)
-        self.assertEqual(len(self.bridge.state.settled_messages()), 1)
-
-        self.telegram.delete_errors[summary_id] = bridge.TelegramError(
-            "deleteMessage",
-            code=400,
-            description="Bad Request: message to delete not found",
-        )
-        result = self.bridge.process_update(
-            callback_update(
-                7005, dismiss_data, message_id=summary_id
-            )
-        )
-        self.assertEqual(result, "callback")
-        self.assertEqual(self.bridge.state.telegram_offset(), 7006)
-        self.assertEqual(self.telegram.answered[-1]["text"], "Dismissed")
-        self.assertEqual(self.bridge.state.settled_messages(), [])
-        self.assertNotIn(
-            summary_id,
             [
-                entry["message_id"]
-                for entry in self.bridge.state.sent_messages()
+                (entry["message_id"], entry["direction"])
+                for entry in exchange
             ],
-        )
-        self.assertEqual(self.bridge.state.card_messages(), cards_before)
-        dismissed_attempts = {
-            entry["message_id"]
-            for entry in self.telegram.delete_attempts[
-                delete_attempts_before:
-            ]
-        }
-        self.assertEqual(dismissed_attempts, {summary_id})
-        self.assertTrue(card_ids.isdisjoint(dismissed_attempts))
-        self.assertEqual(self.bridge.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
-
-        attempts_before_repeat = len(self.telegram.delete_attempts)
-        again = self.bridge.process_update(
-            callback_update(
-                7006, dismiss_data, message_id=summary_id
-            )
-        )
-        self.assertEqual(again, "callback")
-        self.assertEqual(
-            self.telegram.answered[-1]["text"], "Already dismissed"
-        )
-        self.assertEqual(
-            len(self.telegram.delete_attempts), attempts_before_repeat
+            [(message_id, "out") for message_id in sent_ids],
         )
 
-    def test_clear_deletes_exchange_and_settled_owner_messages_and_resends_cards(
+    def test_clear_deletes_exchange_owner_messages_and_resends_cards(
         self,
     ):
         now = self.now_epoch[0]
@@ -5328,10 +4912,6 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             [715], direction="out", sent_at=now - 10
         )
         self.bridge.state.record_sent_messages([715], sent_at=now - 10)
-        self.bridge.state.record_sent_messages([716], sent_at=now - 15)
-        self.bridge.state.add_settled_message(
-            716, "settledtoken1234", sent_at=now - 15
-        )
         self.telegram.delete_errors[711] = bridge.TelegramError(
             "deleteMessage",
             code=400,
@@ -5356,10 +4936,10 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             entry["message_id"] for entry in self.telegram.deleted
         }
         self.assertTrue(old_card_ids.issubset(attempted))
-        for message_id in (711, 712, 713, 715, 716, 7101):
+        for message_id in (711, 712, 713, 715, 7101):
             self.assertIn(message_id, attempted)
         self.assertNotIn(714, attempted)
-        for message_id in (712, 713, 715, 716, 7101):
+        for message_id in (712, 713, 715, 7101):
             self.assertIn(message_id, deleted)
         self.assertNotIn(711, deleted)
 
@@ -5382,7 +4962,7 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             entry for entry in self.logs if entry["event"] == "clear_command"
         )
         self.assertEqual(clear_log["exchange_cleared"], 5)
-        self.assertEqual(clear_log["settled_cleared"], 1)
+        self.assertEqual(clear_log["settled_cleared"], 0)
         self.assertEqual(clear_log["skipped"], 1)
         self.assertEqual(clear_log["missing"], 1)
         self.assertEqual(clear_log["failed"], 0)
@@ -5423,47 +5003,76 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
         store.record_exchange_messages(
             [57], direction="in", sent_at=125.0
         )
-        store.add_settled_message(
-            58, "abcdef0123456789", sent_at=126.0
-        )
         reloaded = bridge.StateStore(self.state_file)
         self.assertEqual(
             reloaded.exchange_messages(),
             [{"message_id": 57, "sent_at": 125.0, "direction": "in"}],
         )
+        self.assertEqual(reloaded.settled_messages(), [])
+        legacy_with_settled = json.loads(
+            self.state_file.read_text(encoding="utf-8")
+        )
+        legacy_with_settled["settled_messages"] = [
+            {
+                "message_id": 58,
+                "token": "abcdef0123456789",
+                "sent_at": 126.0,
+            }
+        ]
+        self.state_file.write_text(
+            json.dumps(legacy_with_settled), encoding="utf-8"
+        )
+        with_legacy = bridge.StateStore(self.state_file)
         self.assertEqual(
-            reloaded.settled_messages(),
+            with_legacy.settled_messages(),
             [
                 {
                     "message_id": 58,
-                    "token": "abcdef0123456789",
-                    "sent_at": 126.0,
                 }
             ],
+        )
+        self.assertEqual(
+            with_legacy.clear_settled_messages(),
+            [{"message_id": 58}],
+        )
+        self.assertEqual(
+            bridge.StateStore(self.state_file).settled_messages(), []
         )
         self.assertEqual(
             os.stat(self.state_file).st_mode & 0o777, 0o600
         )
 
-    def test_non_exact_settle_text_is_forwarded(self):
+    def test_settle_text_is_forwarded_as_plain_message(self):
         self.bridge.state.set_telegram_offset(800)
         self.assertEqual(
+            self.bridge.process_update(owner_update(800, "/settle")),
+            "forwarded",
+        )
+        self.assertEqual(
             self.bridge.process_update(
-                owner_update(800, "/settle extra")
+                owner_update(801, "  /settle@Test_Bot  ")
             ),
             "forwarded",
         )
         self.assertEqual(
-            self.mcp.calls[0][1]["message"], "/settle extra"
+            [call[1]["message"] for call in self.mcp.calls],
+            ["/settle", "  /settle@Test_Bot  "],
         )
         self.assertEqual(self.telegram.delete_attempts, [])
+        self.assertEqual(self.telegram.html_sent, [])
+        self.assertEqual(self.bridge.state.settled_messages(), [])
+        self.assertNotIn(
+            "settle",
+            json.dumps([entry["event"] for entry in self.logs]).lower(),
+        )
         self.assertEqual(
             [
                 (entry["message_id"], entry["direction"])
                 for entry in self.bridge.state.exchange_messages()
             ],
-            [(801, "in")],
+            [(801, "in"), (802, "in")],
         )
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
 
     def event_names(self):
         return [entry["event"] for entry in self.logs]
@@ -5810,10 +5419,6 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
                 "description": "Show items needing your attention",
             },
             {
-                "command": "settle",
-                "description": "Clear settled chat into one summary",
-            },
-            {
                 "command": "clear",
                 "description": "Delete tracked messages and reset chat",
             },
@@ -5830,7 +5435,7 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
         )
         self.assertEqual(
             registered["commands"],
-            ["status", "settle", "clear", "start"],
+            ["status", "clear", "start"],
         )
         serialized = json.dumps(logs)
         self.assertNotIn(BOT_TOKEN, serialized)
@@ -6549,9 +6154,6 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
         )
         b.state.record_sent_messages([502], sent_at=now - 20)
         b.state.record_sent_messages([503], sent_at=now - 15)
-        b.state.add_settled_message(
-            503, "settledtoken1234", sent_at=now - 15
-        )
         benign_id = next(iter(status_card_ids))
         self.telegram.delete_errors[benign_id] = bridge.TelegramError(
             "deleteMessage",
@@ -6608,58 +6210,169 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
         )
         self.assertEqual(clear_log["cards_cleared"], 2)
         self.assertEqual(clear_log["exchange_cleared"], 2)
-        self.assertEqual(clear_log["settled_cleared"], 1)
+        self.assertEqual(clear_log["settled_cleared"], 0)
         self.assertTrue(clear_log["command_deleted"])
 
-    def test_settle_leaves_active_status_cards_untouched(self):
+    def test_startup_cleanup_deletes_legacy_settled_messages_and_is_idempotent(
+        self,
+    ):
         now = self.now_epoch[0]
-        self.add_item(
-            "blocker-settle",
-            title="Waiting on you: Build",
-            url="https://example.com/blocker",
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        preserved_ids = [
+            2322,
+            2323,
+            2331,
+            2332,
+            2333,
+            2334,
+            2335,
+            2336,
+            2337,
+            2342,
+            2343,
+            2344,
+            2345,
+        ]
+        legacy_state = {
+            "version": 1,
+            "telegram_offset": 42,
+            "outbound_thread_id": THREAD_ID,
+            "outbound_cursor": 7,
+            "active_channel": "telegram",
+            "sent_messages": [
+                {"message_id": message_id, "sent_at": now - 60}
+                for message_id in [*preserved_ids, 2346, 2347]
+            ],
+            "settled_messages": [
+                {
+                    "message_id": 2346,
+                    "token": "legacytoken1234",
+                    "sent_at": now - 60,
+                },
+                {
+                    "message_id": 2347,
+                    "token": "legacytoken5678",
+                    "sent_at": now - 60,
+                },
+            ],
+        }
+        self.state_file.write_text(
+            json.dumps(legacy_state), encoding="utf-8"
         )
-        b = self.make_bridge()
-        b.state.set_active_channel("t3")
-        b.state.set_telegram_offset(500)
+        store = bridge.StateStore(self.state_file)
+        store.set_card_message(
+            "status",
+            message_id=2400,
+            content_hash="b" * 64,
+            sent_at=now - 60,
+            kind="status",
+        )
+        b = self.make_bridge(state=bridge.StateStore(self.state_file))
         self.assertEqual(
-            b.process_update(owner_update(500, "/status")), "status"
+            [entry["message_id"] for entry in b.state.settled_messages()],
+            [2346, 2347],
         )
         cards_before = b.state.card_messages()
-        card_ids = {
-            entry["message_id"] for entry in cards_before.values()
-        }
-        b.state.record_exchange_messages(
-            [601], direction="in", sent_at=now - 20
+        self.telegram.delete_errors[2347] = bridge.TelegramError(
+            "deleteMessage",
+            code=400,
+            description="Bad Request: message to delete not found",
         )
-        b.state.record_exchange_messages(
-            [602], direction="out", sent_at=now - 10
-        )
-        b.state.record_sent_messages([602], sent_at=now - 10)
+        self.assertEqual(b.retire_settled_messages_on_startup(), "retired")
         self.assertEqual(
-            b.process_update(owner_update(501, "/settle")), "settled"
+            [entry["message_id"] for entry in self.telegram.delete_attempts],
+            [2346, 2347],
         )
-        self.assertEqual(b.state.telegram_offset(), 502)
-        self.assertEqual(b.state.active_channel(), "t3")
-        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(
+            [entry["message_id"] for entry in self.telegram.deleted],
+            [2346],
+        )
+        self.assertEqual(b.state.settled_messages(), [])
+        self.assertEqual(
+            [entry["message_id"] for entry in b.state.sent_messages()],
+            preserved_ids,
+        )
         self.assertEqual(b.state.card_messages(), cards_before)
-        attempted = {
-            entry["message_id"]
-            for entry in self.telegram.delete_attempts
+        self.assertEqual(self.telegram.html_sent, [])
+        retired_logs = {
+            entry["message_id"]: entry
+            for entry in self.logs
+            if entry["event"] == "settled_message_retired"
         }
-        self.assertTrue(card_ids.isdisjoint(attempted))
-        for message_id in (601, 602, 502):
-            self.assertIn(message_id, attempted)
-        self.assertEqual(b.state.exchange_messages(), [])
-        summary = self.telegram.html_sent[-1]
-        self.assertIn("<b>Settled</b>", summary["html"])
-        sent_ids = {
-            entry["message_id"] for entry in b.state.sent_messages()
-        }
-        self.assertTrue(card_ids.issubset(sent_ids))
-        self.assertIn(summary["message_id"], sent_ids)
-        self.assertNotIn(601, sent_ids)
-        self.assertNotIn(602, sent_ids)
-        self.assertNotIn(502, sent_ids)
+        self.assertEqual(set(retired_logs), {2346, 2347})
+        self.assertEqual(retired_logs[2346]["delete_outcome"], "deleted")
+        self.assertEqual(
+            retired_logs[2347]["delete_outcome"], "already_deleted"
+        )
+        summary = next(
+            entry
+            for entry in self.logs
+            if entry["event"] == "settled_messages_retired"
+        )
+        self.assertEqual(summary["message_ids"], [2346, 2347])
+        reloaded = bridge.StateStore(self.state_file)
+        self.assertEqual(reloaded.settled_messages(), [])
+        self.assertEqual(
+            [entry["message_id"] for entry in reloaded.sent_messages()],
+            preserved_ids,
+        )
+        self.assertEqual(
+            os.stat(self.state_file).st_mode & 0o777, 0o600
+        )
+        calls_before = len(self.telegram.calls)
+        self.assertEqual(b.retire_settled_messages_on_startup(), "noop")
+        self.assertEqual(len(self.telegram.calls), calls_before)
+
+    def test_dead_chat_settle_and_dismiss_callbacks_are_removed_gracefully(
+        self,
+    ):
+        self.bridge.state.set_active_channel("t3")
+        self.bridge.state.set_telegram_offset(750)
+        self.bridge.state.record_exchange_messages(
+            [801], direction="in", sent_at=self.now_epoch[0] - 10
+        )
+        self.bridge.state.record_sent_messages(
+            [801], sent_at=self.now_epoch[0] - 10
+        )
+        for update_id, data in (
+            (750, "chat:settle"),
+            (751, "chat:d:deadbeefdeadbeef"),
+        ):
+            self.assertEqual(
+                self.bridge.process_update(
+                    callback_update(update_id, data, message_id=801)
+                ),
+                "callback",
+            )
+            self.assertEqual(
+                self.telegram.answered[-1]["text"], "Removed"
+            )
+        self.assertEqual(self.bridge.state.telegram_offset(), 752)
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(self.telegram.delete_attempts, [])
+        self.assertEqual(self.telegram.html_sent, [])
+        self.assertEqual(len(self.bridge.state.exchange_messages()), 1)
+        self.assertEqual(
+            [
+                entry["message_id"]
+                for entry in self.bridge.state.sent_messages()
+            ],
+            [801],
+        )
+        self.assertEqual(self.bridge.state.settled_messages(), [])
+        ignored_before = len(self.telegram.answered)
+        self.assertEqual(
+            self.bridge.process_update(
+                callback_update(
+                    752, "chat:settle", user_id="999999", message_id=801
+                )
+            ),
+            "ignored",
+        )
+        self.assertEqual(len(self.telegram.answered), ignored_before)
+        self.assertEqual(self.bridge.state.telegram_offset(), 753)
+        self.assertEqual(self.bridge.state.active_channel(), "t3")
 
     def test_status_suppresses_quota_reset_and_proactive_failure_items(self):
         self.add_item(
@@ -6748,7 +6461,7 @@ class OnDemandStatusBridgeTests(unittest.TestCase):
         self.assertEqual(len(self.telegram.html_sent), html_before + 1)
         help_message = self.telegram.html_sent[-1]
         self.assertIn("/status", help_message["html"])
-        self.assertIn("/settle", help_message["html"])
+        self.assertNotIn("/settle", help_message["html"])
         self.assertIn("/clear", help_message["html"])
         self.assertIn("/start", help_message["html"])
         self.assertIsNone(help_message["reply_markup"])

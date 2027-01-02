@@ -29,7 +29,6 @@ import html
 import json
 import os
 import re
-import secrets
 import signal
 import sys
 import threading
@@ -74,12 +73,10 @@ MAX_BRIDGE_IDS = 500
 MAX_TRACKED_SENT_MESSAGES = 200
 MAX_CARD_MESSAGES = 200
 MAX_EXCHANGE_MESSAGES = 500
-MAX_SETTLED_MESSAGES = 20
+MAX_LEGACY_SETTLED_MESSAGES = 20
 MAX_CALLBACK_TOKENS = 500
 MAX_DISMISSALS = 500
 CLEAR_DELETE_WINDOW_SECONDS = 48 * 3600
-CHAT_SETTLE_CALLBACK = "chat:settle"
-CHAT_DISMISS_PREFIX = "chat:d:"
 DEFAULT_DASHBOARD_POLL_INTERVAL = 5.0
 DEFAULT_TRACKER_TIMEOUT = 15.0
 STATUS_TRACKER_SYNC_TIMEOUT = 5.0
@@ -161,9 +158,6 @@ START_COMMAND_RE = re.compile(
     r"^\s*/start(?:@[A-Za-z0-9_]+)?(?:\s+[\s\S]*)?\s*$",
     re.IGNORECASE,
 )
-SETTLE_COMMAND_RE = re.compile(
-    r"^\s*/settle(?:@[A-Za-z0-9_]+)?\s*$", re.IGNORECASE
-)
 STATUS_COMMAND_RE = re.compile(
     r"^\s*/status(?:@[A-Za-z0-9_]+)?\s*$", re.IGNORECASE
 )
@@ -171,10 +165,6 @@ BOT_COMMANDS: tuple[dict[str, str], ...] = (
     {
         "command": "status",
         "description": "Show items needing your attention",
-    },
-    {
-        "command": "settle",
-        "description": "Clear settled chat into one summary",
     },
     {
         "command": "clear",
@@ -188,7 +178,6 @@ BOT_COMMANDS: tuple[dict[str, str], ...] = (
 START_HELP_HTML = (
     "<b>Telegram assistant</b>\n"
     "/status — show items needing your attention\n"
-    "/settle — clear settled chat into one summary\n"
     "/clear — delete tracked messages and reset chat\n"
     "/start — show bot help / quick status"
 )
@@ -296,12 +285,6 @@ def is_start_command(text: Any) -> bool:
     if not isinstance(text, str):
         return False
     return bool(START_COMMAND_RE.fullmatch(text))
-
-
-def is_settle_command(text: Any) -> bool:
-    if not isinstance(text, str):
-        return False
-    return bool(SETTLE_COMMAND_RE.fullmatch(text))
 
 
 def is_status_command(text: Any) -> bool:
@@ -711,39 +694,26 @@ class StateStore:
             ]
         raw_settled = raw.get("settled_messages")
         if isinstance(raw_settled, list):
-            settled_entries: list[dict[str, Any]] = []
+            settled_ids: list[int] = []
             for entry in raw_settled:
-                if not isinstance(entry, dict):
-                    continue
-                message_id = entry.get("message_id")
-                token = entry.get("token")
-                sent_at = entry.get("sent_at")
+                message_id = None
+                if isinstance(entry, dict):
+                    message_id = entry.get("message_id")
+                elif isinstance(entry, int) and not isinstance(entry, bool):
+                    message_id = entry
                 if (
                     not isinstance(message_id, int)
                     or isinstance(message_id, bool)
                     or message_id <= 0
                 ):
                     continue
-                if (
-                    not isinstance(token, str)
-                    or not token
-                    or len(token) > 48
-                ):
-                    continue
-                if (
-                    not isinstance(sent_at, (int, float))
-                    or isinstance(sent_at, bool)
-                ):
-                    continue
-                settled_entries.append(
-                    {
-                        "message_id": message_id,
-                        "token": token,
-                        "sent_at": float(sent_at),
-                    }
-                )
-            data["settled_messages"] = settled_entries[
-                -MAX_SETTLED_MESSAGES:
+                if message_id not in settled_ids:
+                    settled_ids.append(message_id)
+            data["settled_messages"] = [
+                {"message_id": message_id}
+                for message_id in settled_ids[
+                    -MAX_LEGACY_SETTLED_MESSAGES:
+                ]
             ]
         raw_tokens = raw.get("callback_tokens")
         if isinstance(raw_tokens, dict):
@@ -1257,69 +1227,9 @@ class StateStore:
                 self._save_locked()
             return removed
 
-    def add_settled_message(
-        self, message_id: int, token: str, *, sent_at: float
-    ) -> dict[str, Any]:
-        if (
-            not isinstance(message_id, int)
-            or isinstance(message_id, bool)
-            or message_id <= 0
-        ):
-            raise ValueError("message_id must be a positive integer")
-        if not isinstance(token, str) or not token or len(token) > 48:
-            raise ValueError("valid token is required")
-        entry = {
-            "message_id": message_id,
-            "token": token,
-            "sent_at": float(sent_at),
-        }
-        with self._lock:
-            entries = [
-                existing
-                for existing in self._data.get("settled_messages", [])
-                if isinstance(existing, dict)
-                and existing.get("message_id") != message_id
-                and existing.get("token") != token
-            ]
-            entries.append(entry)
-            self._data["settled_messages"] = entries[
-                -MAX_SETTLED_MESSAGES:
-            ]
-            self._save_locked()
-            return copy.deepcopy(entry)
-
     def settled_messages(self) -> list[dict[str, Any]]:
         with self._lock:
             return copy.deepcopy(self._data.get("settled_messages", []))
-
-    def remove_settled_messages(self, message_ids: Any) -> None:
-        if isinstance(message_ids, int) and not isinstance(message_ids, bool):
-            values = [message_ids]
-        else:
-            try:
-                values = list(message_ids or [])
-            except TypeError:
-                values = []
-        targets = {
-            value
-            for value in values
-            if isinstance(value, int)
-            and not isinstance(value, bool)
-            and value > 0
-        }
-        if not targets:
-            return
-        with self._lock:
-            entries = self._data.get("settled_messages", [])
-            filtered = [
-                entry
-                for entry in entries
-                if isinstance(entry, dict)
-                and entry.get("message_id") not in targets
-            ]
-            if len(filtered) != len(entries):
-                self._data["settled_messages"] = filtered
-                self._save_locked()
 
     def clear_settled_messages(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -4590,6 +4500,74 @@ class Bridge:
             )
             return "retired"
 
+    def retire_settled_messages_on_startup(self) -> str:
+        """Delete leftover Settled cards from the removed chat settle flow."""
+        with self._dashboard_lock:
+            entries = self.state.settled_messages()
+            message_ids: list[int] = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                message_id = entry.get("message_id")
+                if (
+                    isinstance(message_id, int)
+                    and not isinstance(message_id, bool)
+                    and message_id > 0
+                    and message_id not in message_ids
+                ):
+                    message_ids.append(message_id)
+            if not message_ids:
+                if entries:
+                    self.state.clear_settled_messages()
+                return "noop"
+            outcomes: list[dict[str, Any]] = []
+            for message_id in message_ids:
+                delete_outcome = "deleted"
+                delete_code: int | None = None
+                delete_error: str | None = None
+                try:
+                    self.telegram.delete_message(
+                        message_id, chat_id=self.config.owner_id
+                    )
+                except TelegramError as error:
+                    delete_code = error.code
+                    delete_error = (
+                        error.description or type(error).__name__
+                    )[:160]
+                    if _is_delete_target_benign(error):
+                        delete_outcome = "already_deleted"
+                    elif error.permanent:
+                        delete_outcome = "permanent_error"
+                    else:
+                        delete_outcome = "error"
+                except Exception as error:
+                    delete_error = type(error).__name__
+                    delete_outcome = "error"
+                outcome: dict[str, Any] = {
+                    "message_id": message_id,
+                    "delete_outcome": delete_outcome,
+                }
+                if delete_code is not None:
+                    outcome["delete_status_code"] = delete_code
+                if delete_error:
+                    outcome["delete_error"] = delete_error
+                outcomes.append(outcome)
+                self._log(
+                    "settled_message_retired",
+                    message_id=message_id,
+                    delete_outcome=delete_outcome,
+                    delete_status_code=delete_code,
+                    delete_error=delete_error,
+                )
+            self.state.remove_sent_messages(message_ids)
+            self.state.clear_settled_messages()
+            self._log(
+                "settled_messages_retired",
+                message_ids=message_ids,
+                outcomes=outcomes,
+            )
+            return "retired"
+
     def sync_attention_alerts(
         self,
         *,
@@ -5255,264 +5233,6 @@ class Bridge:
                 self._send_clear_notice(notice)
         return "cleared"
 
-    @staticmethod
-    def _settle_button_markup() -> dict[str, Any]:
-        return {
-            "inline_keyboard": [
-                [
-                    {
-                        "text": "Settle",
-                        "callback_data": CHAT_SETTLE_CALLBACK,
-                    }
-                ]
-            ]
-        }
-
-    @staticmethod
-    def _settled_dismiss_markup(token: str) -> dict[str, Any]:
-        return {
-            "inline_keyboard": [
-                [
-                    {
-                        "text": "Dismiss",
-                        "callback_data": f"{CHAT_DISMISS_PREFIX}{token}",
-                    }
-                ]
-            ]
-        }
-
-    def _settle_exchange_locked(
-        self,
-        *,
-        update_id: int,
-        trigger: str,
-        extra_message_ids: Any = None,
-        now_epoch: float | None = None,
-    ) -> dict[str, Any]:
-        """Delete tracked chat exchanges and replace any Settled summary."""
-        now_epoch = self._now() if now_epoch is None else float(now_epoch)
-        exchange = [
-            entry
-            for entry in self.state.exchange_messages()
-            if isinstance(entry, dict)
-            and isinstance(entry.get("message_id"), int)
-            and not isinstance(entry.get("message_id"), bool)
-            and entry.get("message_id") > 0
-        ]
-        nothing_to_settle = not exchange
-        candidates: dict[int, float | None] = {}
-        for entry in exchange:
-            message_id = entry["message_id"]
-            raw_sent_at = entry.get("sent_at")
-            sent_at = (
-                float(raw_sent_at)
-                if isinstance(raw_sent_at, (int, float))
-                and not isinstance(raw_sent_at, bool)
-                else None
-            )
-            candidates.setdefault(message_id, sent_at)
-        extra_valid: list[int] = []
-        if isinstance(extra_message_ids, int) and not isinstance(
-            extra_message_ids, bool
-        ):
-            extra_values = [extra_message_ids]
-        else:
-            try:
-                extra_values = list(extra_message_ids or [])
-            except TypeError:
-                extra_values = []
-        for value in extra_values:
-            if (
-                isinstance(value, int)
-                and not isinstance(value, bool)
-                and value > 0
-            ):
-                extra_valid.append(value)
-                candidates.setdefault(value, now_epoch)
-        old_settled_deleted = 0
-        old_settled_missing = 0
-        old_settled_failed = 0
-        if not nothing_to_settle:
-            settled_entries = self.state.settled_messages()
-            old_settled_ids = [
-                entry["message_id"]
-                for entry in settled_entries
-                if isinstance(entry, dict)
-                and isinstance(entry.get("message_id"), int)
-                and not isinstance(entry.get("message_id"), bool)
-                and entry.get("message_id") > 0
-            ]
-            if old_settled_ids:
-                for _, outcome, _error in self._delete_for_clear(
-                    old_settled_ids
-                ):
-                    if outcome == "deleted":
-                        old_settled_deleted += 1
-                    elif outcome == "missing":
-                        old_settled_missing += 1
-                    else:
-                        old_settled_failed += 1
-                self.state.remove_sent_messages(old_settled_ids)
-            if settled_entries:
-                self.state.clear_settled_messages()
-
-        skipped = 0
-        to_delete: list[int] = []
-        queued: set[int] = set()
-        for message_id, sent_at in candidates.items():
-            if message_id in queued:
-                continue
-            if sent_at is not None:
-                age = now_epoch - sent_at
-                if age < 0 or age > CLEAR_DELETE_WINDOW_SECONDS:
-                    skipped += 1
-                    continue
-            queued.add(message_id)
-            to_delete.append(message_id)
-        deleted = 0
-        missing = 0
-        failed = 0
-        last_error_code: int | None = None
-        last_error_description: str | None = None
-        outcome_by_id: dict[int, str] = {}
-        if to_delete:
-            for message_id, outcome, error in self._delete_for_clear(
-                to_delete
-            ):
-                outcome_by_id[message_id] = outcome
-                if outcome == "deleted":
-                    deleted += 1
-                elif outcome == "missing":
-                    missing += 1
-                    if error is not None:
-                        last_error_code = error.code
-                        last_error_description = (
-                            error.description or ""
-                        )[:160]
-                else:
-                    failed += 1
-                    if error is not None:
-                        last_error_code = error.code
-                        last_error_description = (
-                            error.description or ""
-                        )[:160]
-        self.state.clear_exchange_messages()
-        if candidates:
-            self.state.remove_sent_messages(list(candidates.keys()))
-
-        summary_message_id: int | None = None
-        summary_token: str | None = None
-        if not nothing_to_settle:
-            summary_token = secrets.token_hex(8)
-            reply_markup = self._settled_dismiss_markup(summary_token)
-            skipped_total = skipped + missing
-            noun = "message" if deleted == 1 else "messages"
-            parts = [f"<b>Settled</b> · Cleared {deleted} {noun}"]
-            if skipped_total:
-                parts.append(f"{skipped_total} skipped (>48h/missing)")
-            if failed:
-                parts.append(f"{failed} failed")
-            html_text = " · ".join(parts)
-            summary_error_logged = False
-            try:
-                summary_ids = self.telegram.send_html_message(
-                    html_text,
-                    chat_id=self.config.owner_id,
-                    disable_notification=True,
-                    reply_markup=reply_markup,
-                )
-            except TelegramError as error:
-                summary_ids = []
-                summary_error_logged = True
-                self._log(
-                    "settle_summary_error",
-                    update_id=update_id,
-                    trigger=trigger,
-                    status_code=error.code,
-                    error=(error.description or type(error).__name__)[
-                        :160
-                    ],
-                )
-            if summary_ids:
-                summary_message_id = summary_ids[0]
-                self._record_sent_ids(summary_ids, sent_at=now_epoch)
-                self.state.add_settled_message(
-                    summary_message_id,
-                    summary_token,
-                    sent_at=now_epoch,
-                )
-            else:
-                summary_token = None
-                if not summary_error_logged:
-                    self._log(
-                        "settle_summary_error",
-                        update_id=update_id,
-                        trigger=trigger,
-                        status_code=None,
-                        error="sendMessage returned no message_id",
-                    )
-
-        result = {
-            "update_id": update_id,
-            "trigger": trigger,
-            "exchange_count": len(exchange),
-            "deleted": deleted,
-            "skipped": skipped,
-            "missing": missing,
-            "failed": failed,
-            "old_settled_deleted": old_settled_deleted + old_settled_missing,
-            "old_settled_failed": old_settled_failed,
-            "summary_message_id": summary_message_id,
-            "summary_token": summary_token,
-            "nothing_to_settle": nothing_to_settle,
-            "extra_deleted": sum(
-                1
-                for message_id in extra_valid
-                if outcome_by_id.get(message_id) == "deleted"
-            ),
-            "last_error_code": last_error_code,
-            "last_error_description": last_error_description,
-        }
-        self._log(
-            "settle_noop" if nothing_to_settle else "settle_completed",
-            **{k: v for k, v in result.items() if k != "summary_token"},
-        )
-        return result
-
-    def _handle_settle(
-        self, update_id: int, message: dict[str, Any]
-    ) -> str:
-        """Intercept /settle locally, clear exchanges, and post Settled."""
-        started = self._clock()
-        command_id = message.get("message_id")
-        extra = (
-            [command_id]
-            if isinstance(command_id, int)
-            and not isinstance(command_id, bool)
-            and command_id > 0
-            else None
-        )
-        with self._dashboard_lock:
-            self.state.set_telegram_offset(update_id + 1)
-            result = self._settle_exchange_locked(
-                update_id=update_id,
-                trigger="command",
-                extra_message_ids=extra,
-            )
-        self._log(
-            "settle_command",
-            update_id=update_id,
-            deleted=result.get("deleted", 0),
-            skipped=result.get("skipped", 0),
-            missing=result.get("missing", 0),
-            failed=result.get("failed", 0),
-            command_deleted=bool(result.get("extra_deleted", 0)),
-            nothing_to_settle=result.get("nothing_to_settle", False),
-            summary_message_id=result.get("summary_message_id"),
-            latency_ms=round((self._clock() - started) * 1000),
-        )
-        return "settled"
-
     def _handle_status(
         self, update_id: int, message: dict[str, Any]
     ) -> str:
@@ -6104,115 +5824,16 @@ class Bridge:
                 latency_ms=round((self._clock() - started) * 1000),
             )
             return "callback"
-        if data == CHAT_SETTLE_CALLBACK:
-            has_exchange = bool(self.state.exchange_messages())
-            answer_text = "Settled" if has_exchange else "Nothing to settle"
+        if data == "chat:settle" or data.startswith("chat:d:"):
             answered = self._answer_callback_query(
-                callback_id, answer_text, update_id=update_id
+                callback_id, "Removed", update_id=update_id
             )
-            with self._dashboard_lock:
-                self.state.set_telegram_offset(update_id + 1)
-                extra = (
-                    [callback_message_id]
-                    if has_exchange and callback_message_id is not None
-                    else None
-                )
-                result = self._settle_exchange_locked(
-                    update_id=update_id,
-                    trigger="callback",
-                    extra_message_ids=extra,
-                )
+            self.state.set_telegram_offset(update_id + 1)
             self._log(
                 "callback_query",
                 update_id=update_id,
-                action="settle",
+                action="removed_chat_action",
                 answered=answered,
-                exchange_count=result.get("exchange_count", 0),
-                deleted=result.get("deleted", 0),
-                skipped=result.get("skipped", 0),
-                missing=result.get("missing", 0),
-                failed=result.get("failed", 0),
-                summary_message_id=result.get("summary_message_id"),
-                nothing_to_settle=result.get("nothing_to_settle", False),
-                latency_ms=round((self._clock() - started) * 1000),
-            )
-            return "callback"
-        if data.startswith(CHAT_DISMISS_PREFIX):
-            token = data[len(CHAT_DISMISS_PREFIX) :]
-            matched_entry: dict[str, Any] | None = None
-            for entry in self.state.settled_messages():
-                if not isinstance(entry, dict):
-                    continue
-                if token and entry.get("token") == token:
-                    matched_entry = entry
-                    break
-                if (
-                    matched_entry is None
-                    and callback_message_id is not None
-                    and entry.get("message_id") == callback_message_id
-                ):
-                    matched_entry = entry
-            if matched_entry is None:
-                answered = self._answer_callback_query(
-                    callback_id, "Already dismissed", update_id=update_id
-                )
-                self.state.set_telegram_offset(update_id + 1)
-                self._log(
-                    "callback_query",
-                    update_id=update_id,
-                    action="dismiss_settled",
-                    matched=False,
-                    answered=answered,
-                    latency_ms=round(
-                        (self._clock() - started) * 1000
-                    ),
-                )
-                return "callback"
-            message_id = matched_entry.get("message_id")
-            answered = self._answer_callback_query(
-                callback_id, "Dismissed", update_id=update_id
-            )
-            outcome = "deleted"
-            status_code: int | None = None
-            error_desc: str | None = None
-            with self._dashboard_lock:
-                self.state.set_telegram_offset(update_id + 1)
-                if (
-                    isinstance(message_id, int)
-                    and not isinstance(message_id, bool)
-                    and message_id > 0
-                ):
-                    try:
-                        self.telegram.delete_message(
-                            message_id, chat_id=self.config.owner_id
-                        )
-                    except TelegramError as error:
-                        status_code = error.code
-                        error_desc = (error.description or "")[:160]
-                        if _is_delete_target_benign(error):
-                            outcome = "missing"
-                        else:
-                            outcome = "failed"
-                            self._log(
-                                "settled_dismiss_error",
-                                update_id=update_id,
-                                message_id=message_id,
-                                status_code=status_code,
-                                error=error_desc,
-                            )
-                    self.state.remove_settled_messages([message_id])
-                    self.state.remove_sent_messages([message_id])
-            self._log(
-                "callback_query",
-                update_id=update_id,
-                action="dismiss_settled",
-                matched=True,
-                message_id=message_id,
-                outcome=outcome,
-                status_code=status_code,
-                error=error_desc,
-                answered=answered,
-                latency_ms=round((self._clock() - started) * 1000),
             )
             return "callback"
         answered = self._answer_callback_query(
@@ -6274,8 +5895,6 @@ class Bridge:
                 return self._handle_start(update_id, message)
             if is_clear_command(text):
                 return self._handle_clear(update_id, message)
-            if is_settle_command(text):
-                return self._handle_settle(update_id, message)
             if is_status_command(text):
                 return self._handle_status(update_id, message)
             self._record_incoming_exchange(message)
@@ -6985,8 +6604,6 @@ class Bridge:
                     ids = self.telegram.send_message(
                         text,
                         chat_id=self.config.owner_id,
-                        reply_markup=self._settle_button_markup(),
-                        reply_markup_last=True,
                     )
                 except TelegramError as error:
                     if error.permanent:
@@ -7378,6 +6995,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         raise
     register_bot_commands(telegram, log_fn=log_event)
+    try:
+        bridge.retire_settled_messages_on_startup()
+    except Exception as error:
+        log_event(
+            "settled_retire_error",
+            error=type(error).__name__,
+        )
     if not config.dashboard_enabled:
         try:
             bridge.retire_dashboard_on_startup()

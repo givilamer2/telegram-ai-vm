@@ -254,20 +254,24 @@ Staff T3 Code thread:
   or subagent chatter), seeds the cursor to the current latest thread item on
   first start or thread repoint, chunks replies for Telegram's 4096-character
   limit, renders Markdown entities with plain-text fallback, and retries
-  transient Telegram 429/5xx responses. The last chunk of each forwarded reply
-  carries an inline `Settle` button (`callback_data=chat:settle`). Routine
+  transient Telegram 429/5xx responses. Replies are sent as plain messages
+  with no inline buttons; legacy dead `chat:settle` / `chat:d:*` callback taps
+  are answered with a short "Removed" toast without forwarding to T3. Routine
   all-green status replies are suppressed locally instead of forwarded.
   Incoming owner chat `message_id`s and bridged bot reply `message_id`s are
-  tracked with timestamps in a dedicated `exchange_messages` state list,
+  tracked with timestamps in `exchange_messages` so `/clear` can delete both,
   separate from on-demand `/status` `card_messages` and standalone owner
   cards/media queued through `owner-card-outbox.json`.
 - **On-demand `/status`:** the persistent/pinned live dashboard is retired.
   On startup the bridge idempotently unpins and deletes any legacy
   `dashboard_message_id` / `card_messages`, clears that state, and suppresses
-  old alert bursts while leaving standalone `sent_messages` untouched. The
-  local `/status` command (exact match with optional `@botname`, never
-  forwarded to T3, never flips `active_channel`) deletes the owner's command
-  message (when `<48h`) and the previous `/status` batch (ignoring benign 400s),
+  old alert bursts while leaving standalone `sent_messages` untouched. Any
+  legacy leftover `Settled` chat cards from the removed settle flow are also
+  deleted once on startup (benign 400s ignored), removed from `sent_messages`,
+  and cleared from state. The local `/status` command (exact match with
+  optional `@botname`, never forwarded to T3, never flips `active_channel`)
+  deletes the owner's command message (when `<48h`) and the previous `/status`
+  batch (ignoring benign 400s),
   best-effort syncs the tracker with a bounded timeout (falling back to cached
   `attention.json`), and sends a fresh unpinned card set: a compact status card
   with the **GCP Credit Burn** block and `Refresh` callback (`att:r`), one
@@ -282,46 +286,32 @@ Staff T3 Code thread:
   status card count. Callbacks never forward to T3 and never flip
   `active_channel`.
 - **BotFather commands:** on startup the bridge best-effort registers
-  `setMyCommands` (`status`, `settle`, `clear`, `start`) for the Telegram
+  `setMyCommands` (`status`, `clear`, `start`) for the Telegram
   command menu; failures are non-fatal and logged cleanly.
 - **`/clear`:** intercepted locally in the bridge and never forwarded to T3 or
   logged as message text. It deletes tracked `/status` cards, tracked bot
-  messages, tracked incoming owner chat messages, and `Settled` summaries sent
-  within Telegram's 48-hour window (bounded parallel; benign 400 errors such as
-  `message can't be deleted` / `message to delete not found` are pruned and
-  older messages are skipped), attempts to delete the command message itself,
-  clears card, exchange, settled, and sent-message state, and sends one concise
-  clear notice. With the dashboard disabled it never re-sends dashboard or
-  `/status` cards. Messages older than 48h are skipped (Telegram cannot delete
-  them).
+  messages, and tracked incoming owner chat messages sent within Telegram's
+  48-hour window (bounded parallel; benign 400 errors such as `message can't be
+  deleted` / `message to delete not found` are pruned and older messages are
+  skipped), attempts to delete the command message itself, clears card,
+  exchange, and sent-message state, and sends one concise clear notice. With
+  the dashboard disabled it never re-sends dashboard or `/status` cards.
+  Messages older than 48h are skipped (Telegram cannot delete them).
 - **`/start`:** intercepted locally (including `@botname` and deep-link
   arguments, case-insensitive), never forwarded to T3, never changes
   `active_channel`; it deletes the command message and old tracked `/status`
   card messages best-effort, clears card state, and sends concise bot help /
   command hints (the legacy opt-in dashboard flag still refreshes cards).
-- **`/settle`, `Settle`, and `Dismiss`:** `/settle` (exact local command with
-  optional `@botname`) and owner-DM `Settle` callbacks delete all tracked
-  `exchange_messages` (both bot replies and incoming owner messages within
-  48h, ignoring benign 400 `>48h`/missing errors without aborting), leave active
-  `/status` cards (`card_messages`) and standalone owner cards/media untouched,
-  delete any prior active `Settled` summary, and send one compact
-  `<b>Settled</b> · Cleared N messages` summary with an inline `Dismiss`
-  button (`callback_data=chat:d:<token>`). A zero-message settle answers with
-  a short `Nothing to settle` toast and sends no summary. The `Dismiss`
-  callback (owner private DM only) deletes that `Settled` message cleanly,
-  removes it from `settled_messages` and `sent_messages`, and answers the
-  callback; settle/dismiss callbacks never forward to T3 and never flip
-  `active_channel`.
 - **State:** `telegram_offset`, `outbound_thread_id`, `outbound_cursor`,
   `seen_item_ids`, `card_messages` (`message_id`, `content_hash`, `sent_at`,
   `kind`, `token`/`item_id`), `exchange_messages` (`message_id`, `sent_at`,
-  `direction`), `settled_messages` (`message_id`, `token`, `sent_at`),
-  `callback_tokens`, `dismissals`, legacy
+  `direction`), `callback_tokens`, `dismissals`, legacy
   `dashboard_message_id`/`dashboard_last_hash` (cleared on startup), and
   bounded `sent_messages` (`message_id` + timestamp, last 200) are stored atomically
   in `state/t3-chat-bridge.json` (mode 0600) on `/var/lib/telegram-assistant`
   (uid 994). Legacy state files missing the newer keys load cleanly with
-  empty `exchange_messages`/`settled_messages` collections. Health status is
+  empty `exchange_messages` collections; legacy `settled_messages` entries are
+  loaded only for the idempotent startup cleanup and then cleared. Health status is
   written to `/tmp/t3-chat-bridge-health.json` for probes.
 - **Repoint:** update `T3_MCP_URL` and `T3_THREAD_ID` in the `oracle-vm`
   Deployment; the changed thread id triggers a fresh cursor seed without
