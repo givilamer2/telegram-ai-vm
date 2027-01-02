@@ -324,6 +324,48 @@ class GcpCreditsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "total_remaining"):
             gcp_credits.fetch_credits(lambda: {"ok": True})
 
+    def test_login_attention_item_uses_real_console_or_generic_fallback(self):
+        fake_billing = "demo-billing"
+        accounts = [
+            {
+                "id": "secondary",
+                "label": "Second account",
+                "error": "Google session is not signed in",
+                "console_url": (
+                    f"https://console.cloud.google.com/billing/"
+                    f"{fake_billing}/credits"
+                ),
+            },
+            {
+                "id": "tertiary",
+                "label": "Third",
+                "error": "Google session expired",
+                "console_url": "",
+            },
+            {
+                "id": "fourth",
+                "label": "Fourth",
+                "error": "Google login expired",
+                "console_url": "https://tracker.jiaqiz.duckdns.org/",
+            },
+        ]
+        items = gcp_credits._login_attention_items(accounts)
+        by_id = {item["id"]: item for item in items}
+        self.assertEqual(
+            by_id["gcp-credits-login-secondary"]["url"],
+            f"https://console.cloud.google.com/billing/{fake_billing}/credits",
+        )
+        self.assertEqual(
+            by_id["gcp-credits-login-tertiary"]["url"],
+            "https://console.cloud.google.com/billing",
+        )
+        self.assertEqual(
+            by_id["gcp-credits-login-fourth"]["url"],
+            "https://console.cloud.google.com/billing",
+        )
+        for item in items:
+            self.assertNotIn("tracker.jiaqiz.duckdns.org", item["url"])
+
     def test_multi_account_combines_totals_and_formats_reports(self):
         now = datetime(2026, 12, 27, 8, tzinfo=timezone.utc)  # 09:00 Oslo
         targets = [
@@ -567,12 +609,12 @@ class GcpCreditsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "session expired"):
             gcp_credits.fetch_local_credits(url)
 
-    def test_dashboard_burn_collecting_under_24h(self):
+    def test_dashboard_burn_collecting_under_one_hour(self):
         now = datetime(2027, 1, 1, tzinfo=timezone.utc)
         expiry = (now + timedelta(days=20)).isoformat()
         state = {"accounts": [account_entry(total=100.0, expiry=expiry)]}
         snapshots = [
-            snapshot_entry(now - timedelta(hours=12), 105.0),
+            snapshot_entry(now - timedelta(minutes=45), 101.0),
             snapshot_entry(now, 100.0),
         ]
         lines = gcp_credits.credit_burn_lines(
@@ -586,10 +628,63 @@ class GcpCreditsTests(unittest.TestCase):
         self.assertNotIn("runs out", line)
         self.assertNotIn("lasts past expiry", line)
         self.assertNotIn("/day", line)
+        self.assertNotIn("est)", line)
+
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=[snapshot_entry(now, 100.0)]
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("collecting", lines[0])
 
         lines = gcp_credits.credit_burn_lines(state, now=now, snapshots=[])
         self.assertEqual(len(lines), 1)
         self.assertIn("collecting", lines[0])
+
+    def test_dashboard_burn_short_window_1h_to_24h_shows_estimate(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        state = {"accounts": [account_entry(total=100.0, expiry=expiry)]}
+        snapshots = [
+            snapshot_entry(now - timedelta(hours=12), 105.0),
+            snapshot_entry(now, 100.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn("GCP: SGD 100.00", line)
+        self.assertIn("SGD 10.00/day (12h est)", line)
+        self.assertIn("⚠ runs out 2027-01-11 (10d short)", line)
+        self.assertNotIn("collecting", line)
+
+        exactly_one_hour = [
+            snapshot_entry(now - timedelta(hours=1), 101.0),
+            snapshot_entry(now, 100.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=exactly_one_hour
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("SGD 24.00/day (1h est)", lines[0])
+        self.assertNotIn("collecting", lines[0])
+
+    def test_dashboard_burn_full_day_window_omits_estimate_qualifier(self):
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        expiry = (now + timedelta(days=20)).isoformat()
+        state = {"accounts": [account_entry(total=100.0, expiry=expiry)]}
+        snapshots = [
+            snapshot_entry(now - timedelta(hours=24), 110.0),
+            snapshot_entry(now, 100.0),
+        ]
+        lines = gcp_credits.credit_burn_lines(
+            state, now=now, snapshots=snapshots
+        )
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn("SGD 10.00/day", line)
+        self.assertNotIn("est)", line)
+        self.assertNotIn("collecting", line)
 
     def test_dashboard_burn_surplus_lasts_past_expiry(self):
         now = datetime(2027, 1, 1, tzinfo=timezone.utc)
@@ -607,6 +702,7 @@ class GcpCreditsTests(unittest.TestCase):
         self.assertIn("GCP: SGD 300.00", line)
         self.assertIn("exp 2027-01-21", line)
         self.assertIn("SGD 10.00/day", line)
+        self.assertNotIn("est)", line)
         self.assertIn("✓ lasts past expiry (+SGD 100.00 left)", line)
 
     def test_dashboard_burn_shortfall_runs_out_before_expiry(self):

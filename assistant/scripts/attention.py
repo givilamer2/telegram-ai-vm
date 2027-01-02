@@ -23,6 +23,7 @@ import re
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -57,6 +58,27 @@ MAX_STORED_TEXT_CHARS = 4000
 MAX_TTL_SECONDS = 365 * 24 * 3600
 DEFAULT_TRACKER_PUBLIC_URL = "https://tracker.jiaqiz.duckdns.org"
 DEFAULT_TRACKER_TIMEOUT = 15.0
+GENERIC_GCP_BILLING_URL = "https://console.cloud.google.com/billing"
+KNOWN_PORTAL_PUBLIC_URLS = {
+    "google": "https://bughunters.google.com/",
+    "google bbp": "https://bughunters.google.com/",
+    "google-bbp": "https://bughunters.google.com/",
+    "google_bbp": "https://bughunters.google.com/",
+    "bughunters": "https://bughunters.google.com/",
+    "microsoft": "https://www.microsoft.com/en-us/msrc/bounty",
+    "microsoft bbp / msrc": "https://www.microsoft.com/en-us/msrc/bounty",
+    "meta": "https://bugbounty.meta.com/",
+    "meta bbp": "https://bugbounty.meta.com/",
+    "hackerone": "https://hackerone.com/",
+    "hackerone trial pool": "https://hackerone.com/",
+    "hackerone_trial": "https://hackerone.com/",
+    "bugcrowd": "https://bugcrowd.com/",
+    "immunefi": "https://bugs.immunefi.com/",
+    "yandex": "https://yandex.com/bugbounty/",
+    "yandex bbp": "https://yandex.com/bugbounty/",
+    "zoho": "https://bugbounty.zoho.com/",
+    "zoho bugbase": "https://bugbounty.zoho.com/",
+}
 BOUNTY_APPROVAL_PREFIX = "bounty-approval-"
 CARD_STATUS_KEY = "status"
 CARD_BOUNTY_KEY = "bounty_approvals"
@@ -164,6 +186,10 @@ _ROUTINE_STATUS_PATTERNS = (
     re.compile(r"running\s+normally"),
 )
 _UPDATED_LINE_RE = re.compile(r"\bupdated\b[\s\S]*$", re.IGNORECASE)
+_PROACTIVE_JOB_FAILURE_RE = re.compile(
+    r"^(?:warning\s*[:—–-]\s*)?proactive\s+job\s+failed\s*:",
+    re.IGNORECASE,
+)
 _EMAIL_IN_TEXT_RE = re.compile(
     r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
 )
@@ -351,7 +377,11 @@ def is_routine_status_text(text: Any) -> bool:
     if not isinstance(text, str):
         return False
     cleaned = text.strip()
-    if not cleaned or "?" in cleaned:
+    if not cleaned:
+        return False
+    if is_proactive_job_failure_text(cleaned):
+        return True
+    if "?" in cleaned:
         return False
     if is_routine_quota_reset_text(cleaned):
         return True
@@ -386,6 +416,33 @@ def _item_routine_text(item: dict[str, Any]) -> str:
     if title and detail:
         return f"{title}\n{detail}"
     return title or detail
+
+
+def is_proactive_job_failure_text(text: Any) -> bool:
+    """Return True for internal proactive-job failure notices."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    first_line = stripped.splitlines()[0].strip()
+    return bool(_PROACTIVE_JOB_FAILURE_RE.match(first_line))
+
+
+def is_proactive_job_failure_item(item: Any) -> bool:
+    """Return True for stored/proactive-job failure attention items."""
+    if not isinstance(item, dict):
+        return False
+    item_id = str(item.get("id") or "").strip()
+    if item_id.startswith("proactive-job-"):
+        return True
+    source = str(item.get("source") or "").strip()
+    if source == "proactive:jobs":
+        return True
+    return bool(
+        is_proactive_job_failure_text(item.get("title"))
+        or is_proactive_job_failure_text(item.get("detail"))
+    )
 
 
 def is_routine_quota_reset_item(item: Any) -> bool:
@@ -551,11 +608,27 @@ def _prune_routine_quota_reset_locked(state: dict[str, Any]) -> int:
     return len(suppressed)
 
 
+def _prune_proactive_job_failures_locked(state: dict[str, Any]) -> int:
+    items = state.get("items")
+    if not isinstance(items, dict):
+        return 0
+    suppressed = [
+        item_id
+        for item_id, item in items.items()
+        if isinstance(item, dict) and is_proactive_job_failure_item(item)
+    ]
+    for item_id in suppressed:
+        items.pop(item_id, None)
+    return len(suppressed)
+
+
 def _prune_stale_locked(
     state: dict[str, Any], now_dt: datetime
 ) -> int:
-    return _prune_expired_locked(state, now_dt) + _prune_routine_quota_reset_locked(
-        state
+    return (
+        _prune_expired_locked(state, now_dt)
+        + _prune_routine_quota_reset_locked(state)
+        + _prune_proactive_job_failures_locked(state)
     )
 
 
@@ -731,6 +804,14 @@ def upsert_item(
             suppressed = dict(normalized)
             suppressed["suppressed"] = True
             suppressed["reason"] = "routine_status"
+            return suppressed
+        if is_proactive_job_failure_item(normalized):
+            if removed:
+                state["updated_at"] = _iso(now_dt)
+                _save_state(path, state)
+            suppressed = dict(normalized)
+            suppressed["suppressed"] = True
+            suppressed["reason"] = "internal_proactive_failure"
             return suppressed
         state["items"][normalized["id"]] = normalized
         state["updated_at"] = _iso(now_dt)
@@ -923,6 +1004,10 @@ def reconcile_source(
                 state["items"].pop(item_id, None)
                 suppressed_items += 1
                 continue
+            if is_proactive_job_failure_item(normalized):
+                state["items"].pop(item_id, None)
+                suppressed_items += 1
+                continue
             if first_seed:
                 fingerprint = item_fingerprint(normalized)
                 already_alerted = (
@@ -1002,6 +1087,8 @@ def pending_alert_items(
         if not isinstance(item, dict):
             continue
         if is_routine_quota_reset_item(item):
+            continue
+        if is_proactive_job_failure_item(item):
             continue
         if not _parse_bool(item.get("notify"), False):
             continue
@@ -1229,6 +1316,7 @@ def _render_item(
     title_limit: int,
     detail_limit: int,
     url_limit: int,
+    tracker_public_url: str | None = None,
 ) -> str:
     title = html.escape(
         _truncate_raw(item.get("title") or item.get("id") or "Item", title_limit),
@@ -1243,7 +1331,9 @@ def _render_item(
         parts.append(label)
     if detail:
         parts.append(detail)
-    url = normalize_url(item.get("url"))
+    url = resolve_item_target_url(
+        item, tracker_public_url=tracker_public_url
+    )
     if url and url_limit > 0 and len(url) <= url_limit:
         parts.append(
             f'<a href="{html.escape(url, quote=True)}">Open</a>'
@@ -1331,6 +1421,7 @@ def _compose_dashboard(
                 title_limit=title_limit,
                 detail_limit=detail_limit,
                 url_limit=url_limit,
+                tracker_public_url=tracker_public_url,
             )
             for item in other_items
         )
@@ -1349,6 +1440,7 @@ def _ordered_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if isinstance(item, dict)
         and item.get("id")
         and not is_routine_quota_reset_item(item)
+        and not is_proactive_job_failure_item(item)
     ]
     return sorted(valid, key=_sort_key)
 
@@ -1854,7 +1946,9 @@ def _render_bounty_card(
     }
 
 
-def _render_item_card(item: dict[str, Any]) -> dict[str, Any]:
+def _render_item_card(
+    item: dict[str, Any], *, tracker_public_url: str | None = None
+) -> dict[str, Any]:
     item_id = str(item.get("id") or "").strip()
     token = item_callback_token(item_id)
     title_raw = redact_card_text(
@@ -1885,7 +1979,9 @@ def _render_item_card(item: dict[str, Any]) -> dict[str, Any]:
             lines.append(html.escape(detail_raw, quote=False))
         html_text = "\n".join(lines)
     buttons: list[dict[str, str]] = []
-    url = normalize_url(item.get("url"))
+    url = resolve_item_target_url(
+        item, tracker_public_url=tracker_public_url
+    )
     if url:
         buttons.append(
             {
@@ -1944,7 +2040,13 @@ def render_dashboard_cards(
                 bounty_items, tracker_public_url=tracker_public_url
             )
         )
-    cards.extend(_render_item_card(item) for item in item_cards)
+    resolved_tracker_url = resolve_tracker_public_url(tracker_public_url)
+    cards.extend(
+        _render_item_card(
+            item, tracker_public_url=resolved_tracker_url
+        )
+        for item in item_cards
+    )
     return cards
 
 
@@ -1958,6 +2060,101 @@ _LOGIN_GATE_RE = re.compile(
 _VERIFY_GATE_RE = re.compile(
     r"\b(?:verify|verification)\b.*\b(?:id|identity)\b", re.IGNORECASE
 )
+
+
+def _url_host(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return (urllib.parse.urlparse(text).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def is_tracker_url(url: Any, tracker_public_url: Any = None) -> bool:
+    """Return True when ``url`` points at the tracker web UI."""
+    host = _url_host(url)
+    if not host:
+        return False
+    tracker_hosts = {
+        _url_host(DEFAULT_TRACKER_PUBLIC_URL),
+        _url_host(resolve_tracker_public_url(tracker_public_url)),
+    }
+    tracker_hosts.discard("")
+    return host in tracker_hosts
+
+
+def _portal_fallback_url(portal_id: Any = "", portal_name: Any = "") -> str:
+    keys: list[str] = []
+    for value in (portal_id, portal_name):
+        text = re.sub(r"\s+", " ", str(value or "")).strip().lower()
+        if not text:
+            continue
+        keys.extend(
+            [text, text.replace(" ", "-"), text.replace(" ", "_")]
+        )
+    for key in keys:
+        url = KNOWN_PORTAL_PUBLIC_URLS.get(key)
+        if url:
+            return url
+    return ""
+
+
+def resolve_portal_public_url(
+    portal: dict[str, Any] | None,
+    *,
+    portal_id: Any = "",
+    portal_name: Any = "",
+    tracker_public_url: Any = None,
+) -> str:
+    """Resolve a portal target, preferring metadata over tracker fallbacks."""
+    if isinstance(portal, dict):
+        for key in ("url", "login_url", "homepage", "target_url", "portal_url"):
+            candidate = normalize_url(portal.get(key))
+            if candidate and not is_tracker_url(candidate, tracker_public_url):
+                return candidate
+    return _portal_fallback_url(portal_id, portal_name)
+
+
+def resolve_item_target_url(
+    item: dict[str, Any],
+    *,
+    tracker_public_url: Any = None,
+) -> str:
+    """Return the real action URL for an attention card.
+
+    Login-gate cards must never fall back to the tracker UI: use the stored
+    real target URL, a known public portal URL, or the generic GCP billing
+    console for GCP sign-in items.
+    """
+    raw_url = normalize_url(item.get("url"))
+    item_id = str(item.get("id") or "").strip()
+    source = str(item.get("source") or "").strip()
+    is_login_gate = (
+        _is_login_gate_card(item)
+        or item_id.startswith(
+            ("portal-login-", "portal-verify-", "gcp-credits-login-")
+        )
+    )
+    if not is_login_gate:
+        return raw_url
+    if raw_url and not is_tracker_url(raw_url, tracker_public_url):
+        return raw_url
+    if (
+        item_id.startswith("gcp-credits-login-")
+        or source == "gcp_credits:login"
+        or source.startswith("gcp_credits:login")
+    ):
+        return GENERIC_GCP_BILLING_URL
+    portal_id = ""
+    for prefix in ("portal-login-", "portal-verify-"):
+        if item_id.startswith(prefix):
+            portal_id = item_id[len(prefix) :]
+            break
+    return _portal_fallback_url(
+        portal_id, str(item.get("portal") or "").strip()
+    )
 
 
 def _tracker_bug_ready(bug: dict[str, Any], portal: dict[str, Any] | None) -> bool:
@@ -2000,7 +2197,12 @@ def tracker_attention_items(
         portal_name = str(
             portal.get("name") or bug.get("portal") or ""
         ).strip()
-        portal_url = normalize_url(portal.get("url"))
+        portal_url = resolve_portal_public_url(
+            portal,
+            portal_id=portal.get("id") or bug.get("portal") or "",
+            portal_name=portal_name,
+            tracker_public_url=public_url,
+        )
         bug_url = (
             normalize_url(bug.get("portal_url"))
             or normalize_url(bug.get("review_url"))
@@ -2039,8 +2241,13 @@ def tracker_attention_items(
         reason = str(portal.get("reason") or "").strip()
         if not reason:
             continue
-        url = normalize_url(portal.get("url")) or f"{base}/"
         portal_name = str(portal.get("name") or portal_id).strip()
+        url = resolve_portal_public_url(
+            portal,
+            portal_id=portal_id,
+            portal_name=portal_name,
+            tracker_public_url=public_url,
+        )
         if _LOGIN_GATE_RE.search(reason):
             items.append(
                 {
@@ -2346,12 +2553,20 @@ def _cli_notify(args: argparse.Namespace) -> int:
     if (
         not args.force
         and severity not in URGENT_SEVERITIES
-        and is_routine_status_text(routine_probe)
+        and (
+            is_proactive_job_failure_text(routine_probe)
+            or is_routine_status_text(routine_probe)
+        )
     ):
         if args.json:
+            reason = (
+                "internal_proactive_failure"
+                if is_proactive_job_failure_text(routine_probe)
+                else "routine_status"
+            )
             print(
                 json.dumps(
-                    {"suppressed": True, "reason": "routine_status"},
+                    {"suppressed": True, "reason": reason},
                     sort_keys=True,
                 )
             )

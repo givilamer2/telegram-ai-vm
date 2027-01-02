@@ -1504,6 +1504,329 @@ class AttentionStoreTests(unittest.TestCase):
         )
         self.assertEqual(len(attention.active_items(state_dir=self.root)), 1)
 
+    def test_proactive_job_failure_items_suppressed_pruned_and_not_rendered(self):
+        now = datetime(2027, 1, 2, 8, 0, tzinfo=timezone.utc)
+        proactive_failure = {
+            "id": "proactive-job-github_issues",
+            "category": "Quota / Health Warnings",
+            "title": "Proactive job failed: github_issues",
+            "detail": (
+                'GitHub issue search returned HTTP 403: '
+                '{"documentation_url": "https://docs.github.com/rate-limits", '
+                '"message": "secondary rate limit"}'
+            ),
+            "url": "",
+            "severity": "warning",
+            "source": "proactive:jobs",
+            "notify": False,
+        }
+        warning_titled = {
+            "id": "external-warning",
+            "category": "Quota / Health Warnings",
+            "title": "Warning: Proactive job failed: calendar_sync",
+            "detail": "raw body",
+            "url": "",
+            "severity": "warning",
+            "source": "external",
+            "notify": False,
+        }
+        login_item = {
+            "id": "login-example",
+            "category": "Logins / Human Gates",
+            "title": "Sign in to Example BBP",
+            "detail": "Session expired",
+            "url": "https://example.com/login",
+            "severity": "urgent",
+            "source": "test",
+            "notify": True,
+        }
+        bounty_item = {
+            "id": "bounty-approval-1",
+            "category": "Approvals / Bounty",
+            "title": "Approval needed: Bounty #1",
+            "detail": "DemoPortal · $100 estimated",
+            "url": "https://example.com/bounty/1",
+            "severity": "urgent",
+            "source": "test",
+            "portal": "DemoPortal",
+            "notify": True,
+        }
+        state_path = self.root / "attention.json"
+        state_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "items": {
+                        item["id"]: item
+                        for item in (
+                            proactive_failure,
+                            warning_titled,
+                            login_item,
+                            bounty_item,
+                        )
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        active = attention.active_items(state_dir=self.root, now=now)
+        self.assertEqual(
+            {item["id"] for item in active},
+            {"login-example", "bounty-approval-1"},
+        )
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(persisted["items"]),
+            {"login-example", "bounty-approval-1"},
+        )
+
+        cards = attention.render_dashboard_cards(
+            [proactive_failure, warning_titled, login_item, bounty_item],
+            now=now,
+            tracker_public_url="https://tracker.example",
+        )
+        by_key = {card["key"]: card for card in cards}
+        self.assertNotIn("item:proactive-job-github_issues", by_key)
+        self.assertNotIn("item:external-warning", by_key)
+        self.assertIn("item:login-example", by_key)
+        self.assertIn("bounty_approvals", by_key)
+        self.assertIn("2 items", by_key["status"]["html"])
+        rendered = json.dumps(cards)
+        self.assertNotIn("Proactive job failed", rendered)
+        self.assertNotIn("documentation_url", rendered)
+        self.assertNotIn("raw body", rendered)
+
+        suppressed = attention.upsert_item(
+            proactive_failure,
+            state_dir=self.root,
+            now=now,
+            ttl=3600,
+        )
+        self.assertTrue(suppressed.get("suppressed"))
+        self.assertEqual(
+            suppressed.get("reason"), "internal_proactive_failure"
+        )
+        self.assertNotIn(
+            "proactive-job-github_issues",
+            json.loads(state_path.read_text(encoding="utf-8"))["items"],
+        )
+        stats = attention.reconcile_source(
+            "proactive:jobs",
+            [proactive_failure],
+            state_dir=self.root,
+            now=now,
+        )
+        self.assertEqual(stats["suppressed"], 1)
+        self.assertEqual(stats["count"], 0)
+        self.assertEqual(
+            {item["id"] for item in attention.active_items(state_dir=self.root, now=now)},
+            {"login-example", "bounty-approval-1"},
+        )
+        long_probe = (
+            "Warning: Proactive job failed: github_issues\n"
+            + "x" * 400
+            + "?"
+        )
+        self.assertTrue(attention.is_routine_status_text(long_probe))
+
+    def test_login_card_url_resolution_never_uses_tracker(self):
+        now = datetime(2027, 1, 2, 8, 0, tzinfo=timezone.utc)
+        tracker = "https://tracker.jiaqiz.duckdns.org"
+        fake_billing = "demo-billing"
+        real_console = (
+            f"https://console.cloud.google.com/billing/{fake_billing}/credits"
+        )
+        base_items = [
+            {
+                "id": "portal-login-google",
+                "category": "Logins / Human Gates",
+                "title": "Sign in to Google BBP",
+                "detail": "The saved login has expired.",
+                "url": f"{tracker}/",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "portal": "Google BBP",
+                "notify": True,
+            },
+            {
+                "id": "gcp-credits-login-secondary",
+                "category": "Logins / Human Gates",
+                "title": "GCP credits sign-in needed: Second account",
+                "detail": "Google session is not signed in",
+                "url": "",
+                "severity": "urgent",
+                "source": "gcp_credits:login",
+                "notify": True,
+            },
+            {
+                "id": "portal-login-example",
+                "category": "Logins / Human Gates",
+                "title": "Sign in to Example BBP",
+                "detail": "Session expired",
+                "url": "https://example.com/login?a=1&b=2",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "notify": True,
+            },
+            {
+                "id": "bounty-approval-1",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: Bounty #1",
+                "detail": "DemoPortal · $100 estimated",
+                "url": "https://example.com/bounty/1",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "portal": "DemoPortal",
+                "notify": True,
+            },
+        ]
+        cards = attention.render_dashboard_cards(
+            base_items, now=now, tracker_public_url=tracker
+        )
+        by_key = {card["key"]: card for card in cards}
+        google_buttons = by_key["item:portal-login-google"][
+            "reply_markup"
+        ]["inline_keyboard"][0]
+        self.assertEqual(
+            google_buttons[0],
+            {"text": "Sign in", "url": "https://bughunters.google.com/"},
+        )
+        gcp_buttons = by_key["item:gcp-credits-login-secondary"][
+            "reply_markup"
+        ]["inline_keyboard"][0]
+        self.assertEqual(
+            gcp_buttons[0],
+            {
+                "text": "Sign in",
+                "url": "https://console.cloud.google.com/billing",
+            },
+        )
+        example_buttons = by_key["item:portal-login-example"][
+            "reply_markup"
+        ]["inline_keyboard"][0]
+        self.assertEqual(
+            example_buttons[0],
+            {
+                "text": "Sign in",
+                "url": "https://example.com/login?a=1&b=2",
+            },
+        )
+        bounty_buttons = by_key["bounty_approvals"][
+            "reply_markup"
+        ]["inline_keyboard"][0]
+        self.assertEqual(
+            bounty_buttons[0],
+            {"text": "Open tracker", "url": tracker},
+        )
+
+        with_real_console = []
+        for item in base_items:
+            copy = dict(item)
+            if copy["id"] == "gcp-credits-login-secondary":
+                copy["url"] = real_console
+            if copy["id"] == "portal-login-google":
+                copy["url"] = "https://bugs.chromium.org/"
+            with_real_console.append(copy)
+        cards = attention.render_dashboard_cards(
+            with_real_console, now=now, tracker_public_url=tracker
+        )
+        by_key = {card["key"]: card for card in cards}
+        self.assertEqual(
+            by_key["item:gcp-credits-login-secondary"]["reply_markup"][
+                "inline_keyboard"
+            ][0][0],
+            {"text": "Sign in", "url": real_console},
+        )
+        self.assertEqual(
+            by_key["item:portal-login-google"]["reply_markup"][
+                "inline_keyboard"
+            ][0][0],
+            {"text": "Sign in", "url": "https://bugs.chromium.org/"},
+        )
+
+    def test_tracker_login_portal_urls_prefer_metadata_and_public_fallbacks(self):
+        board = {
+            "bugs": [],
+            "portals": [
+                {
+                    "id": "google",
+                    "name": "Google BBP",
+                    "open": True,
+                    "url": None,
+                    "reason": "The saved login has expired. Sign in again.",
+                },
+                {
+                    "id": "unknown",
+                    "name": "Unknown BBP",
+                    "open": True,
+                    "url": "",
+                    "reason": "Portal login expired",
+                },
+                {
+                    "id": "real",
+                    "name": "Real BBP",
+                    "open": True,
+                    "url": "https://real.example/",
+                    "reason": "Portal login expired",
+                },
+            ],
+        }
+        items = attention.tracker_attention_items(
+            board, public_url="https://tracker.example"
+        )
+        by_id = {item["id"]: item for item in items}
+        self.assertEqual(
+            by_id["portal-login-google"]["url"],
+            "https://bughunters.google.com/",
+        )
+        self.assertEqual(by_id["portal-login-unknown"]["url"], "")
+        self.assertEqual(
+            by_id["portal-login-real"]["url"], "https://real.example/"
+        )
+
+        tracker_metadata_board = {
+            "bugs": [],
+            "portals": [
+                {
+                    "id": "google",
+                    "name": "Google BBP",
+                    "open": True,
+                    "url": "https://tracker.jiaqiz.duckdns.org/",
+                    "reason": "The saved login has expired.",
+                }
+            ],
+        }
+        items = attention.tracker_attention_items(
+            tracker_metadata_board,
+            public_url="https://tracker.jiaqiz.duckdns.org",
+        )
+        self.assertEqual(
+            items[0]["url"], "https://bughunters.google.com/"
+        )
+
+    def test_cli_notify_suppresses_proactive_job_failure(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = attention.main(
+                [
+                    "notify",
+                    "--state-dir",
+                    str(self.root),
+                    "--json",
+                    (
+                        "Warning: Proactive job failed: github_issues\n"
+                        "GitHub issue search returned HTTP 403: secondary rate limit"
+                    ),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["suppressed"])
+        self.assertEqual(
+            payload["reason"], "internal_proactive_failure"
+        )
+        self.assertFalse((self.root / "attention.json").exists())
+
 
 class ProducerAttentionTests(unittest.TestCase):
     def setUp(self):

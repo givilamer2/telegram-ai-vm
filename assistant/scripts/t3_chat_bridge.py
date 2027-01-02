@@ -57,6 +57,7 @@ DEFAULT_STATE_FILE = (
 DEFAULT_HEALTH_FILE = "/tmp/t3-chat-bridge-health.json"
 DEFAULT_SECRETS_FILE = "/etc/telegram-assistant/secrets.env"
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
+OWNER_CARD_OUTBOX_FILE = "owner-card-outbox.json"
 
 TELEGRAM_MAX_UTF16 = 4096
 TELEGRAM_HTML_MAX_CHARS = 4000
@@ -2267,7 +2268,12 @@ class TelegramClient:
         self._sleep = sleep_fn
 
     def _call(
-        self, method: str, payload: dict[str, Any], timeout: float | None = None
+        self,
+        method: str,
+        payload: dict[str, Any],
+        timeout: float | None = None,
+        *,
+        status_out: dict[str, Any] | None = None,
     ) -> Any:
         url = f"{self.api_base}/bot{self.token}/{method}"
         data = json.dumps(payload).encode("utf-8")
@@ -2281,6 +2287,11 @@ class TelegramClient:
             with urllib.request.urlopen(
                 request, timeout=timeout or self.timeout
             ) as response:
+                http_status = int(
+                    getattr(response, "status", None)
+                    or response.getcode()
+                    or 200
+                )
                 raw = response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as error:
             raw_error = ""
@@ -2347,6 +2358,9 @@ class TelegramClient:
                     else None
                 ),
             )
+        if status_out is not None:
+            status_out["http_status"] = http_status
+            status_out["ok"] = bool(body.get("ok"))
         return body.get("result")
 
     def _sleep_before_retry(
@@ -2522,6 +2536,7 @@ class TelegramClient:
         disable_notification: bool = False,
         disable_web_page_preview: bool = True,
         reply_markup: dict[str, Any] | None = None,
+        status_out: dict[str, Any] | None = None,
     ) -> list[int]:
         """Send already-rendered Telegram HTML without Markdown conversion."""
         chat = str(chat_id or self.owner_id)
@@ -2539,6 +2554,7 @@ class TelegramClient:
                 disable_notification=disable_notification,
                 disable_web_page_preview=disable_web_page_preview,
                 reply_markup=reply_markup if index == 0 else None,
+                status_out=status_out,
             )
             if isinstance(result, dict) and isinstance(
                 result.get("message_id"), int
@@ -2709,6 +2725,7 @@ class TelegramClient:
         disable_notification: bool = False,
         disable_web_page_preview: bool = True,
         reply_markup: dict[str, Any] | None = None,
+        status_out: dict[str, Any] | None = None,
     ) -> Any:
         plain = False
         attempts = 0
@@ -2725,7 +2742,11 @@ class TelegramClient:
             if disable_notification:
                 payload["disable_notification"] = True
             try:
-                return self._call("sendMessage", payload)
+                if status_out is None:
+                    return self._call("sendMessage", payload)
+                return self._call(
+                    "sendMessage", payload, status_out=status_out
+                )
             except TelegramError as error:
                 if not plain and _is_html_parse_error(error):
                     plain = True
@@ -3184,6 +3205,9 @@ class Bridge:
             if config.attention_file is not None
             else state.path.parent / attention.STATE_FILE
         )
+        self._owner_card_outbox_path = (
+            self._attention_path.parent / OWNER_CARD_OUTBOX_FILE
+        )
         self._last_tracker_error: str | None = None
         self._last_tracker_summary: tuple[int, int, int, int] | None = None
         self._last_credit_error: str | None = None
@@ -3234,6 +3258,122 @@ class Bridge:
             message_ids,
             sent_at=self._now() if sent_at is None else sent_at,
         )
+
+    def process_owner_card_outbox(self) -> int:
+        """Send queued one-off owner cards and track them for /clear."""
+        path = self._owner_card_outbox_path
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError) as error:
+            self._log(
+                "owner_card_outbox_error",
+                error=type(error).__name__,
+            )
+            return 0
+        cards = raw.get("cards") if isinstance(raw, dict) else raw
+        if not isinstance(cards, list):
+            return 0
+        changed = False
+        sent_count = 0
+        now_epoch = self._now()
+        for entry in cards:
+            if not isinstance(entry, dict):
+                changed = True
+                continue
+            status = entry.get("status")
+            if status in {"sent", "failed", "error"}:
+                continue
+            html_text = str(entry.get("html") or "").strip()
+            key = (
+                str(entry.get("key") or entry.get("id") or "").strip()[:120]
+                or "owner-card"
+            )
+            if not html_text:
+                entry["status"] = "failed"
+                entry["last_error"] = "empty html"
+                changed = True
+                continue
+            reply_markup = entry.get("reply_markup")
+            if not isinstance(reply_markup, dict):
+                reply_markup = None
+            status_meta: dict[str, Any] = {}
+            try:
+                message_ids = self.telegram.send_html_message(
+                    html_text,
+                    chat_id=self.config.owner_id,
+                    disable_notification=bool(
+                        entry.get("disable_notification", False)
+                    ),
+                    disable_web_page_preview=bool(
+                        entry.get("disable_web_page_preview", True)
+                    ),
+                    reply_markup=reply_markup,
+                    status_out=status_meta,
+                )
+            except TelegramError as error:
+                entry["status"] = "failed"
+                entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                entry["last_error"] = (
+                    error.description or type(error).__name__
+                )[:160]
+                entry["last_status_code"] = error.code
+                changed = True
+                self._log(
+                    "owner_card_error",
+                    card_key=key,
+                    status_code=error.code,
+                    error=entry["last_error"],
+                    attempt=entry["attempts"],
+                )
+                continue
+            if not message_ids:
+                entry["status"] = "failed"
+                entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                entry["last_error"] = "sendMessage returned no message_id"
+                entry["last_status_code"] = status_meta.get("http_status")
+                changed = True
+                self._log(
+                    "owner_card_error",
+                    card_key=key,
+                    status_code=status_meta.get("http_status"),
+                    error=entry["last_error"],
+                    attempt=entry["attempts"],
+                )
+                continue
+            self._record_sent_ids(message_ids, sent_at=now_epoch)
+            entry.update(
+                {
+                    "status": "sent",
+                    "message_id": message_ids[0],
+                    "message_ids": message_ids,
+                    "sent_at": now_epoch,
+                    "http_status": status_meta.get("http_status"),
+                    "ok": status_meta.get("ok"),
+                }
+            )
+            entry.pop("last_error", None)
+            changed = True
+            sent_count += 1
+            self._log(
+                "owner_card_sent",
+                card_key=key,
+                http_status=status_meta.get("http_status"),
+                ok=status_meta.get("ok"),
+                status_code=status_meta.get("http_status"),
+                message_id=message_ids[0],
+                message_count=len(message_ids),
+            )
+        if changed:
+            try:
+                atomic_write_json(path, {"version": 1, "cards": cards})
+            except OSError as error:
+                self._log(
+                    "owner_card_outbox_write_error",
+                    error=type(error).__name__,
+                )
+        return sent_count
 
     # -- live attention dashboard ---------------------------------------
 
@@ -5595,7 +5735,13 @@ def main(argv: list[str] | None = None) -> int:
         dashboard.start()
     try:
         while not stop_event.wait(1.0):
-            pass
+            try:
+                bridge.process_owner_card_outbox()
+            except Exception as error:
+                log_event(
+                    "owner_card_outbox_error",
+                    error=type(error).__name__,
+                )
     finally:
         stop_event.set()
         inbound.join(timeout=5)

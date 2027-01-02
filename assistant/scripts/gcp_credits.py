@@ -47,7 +47,7 @@ STATE_FILE = "gcp-credits.json"
 HISTORY_FILE = "gcp-credits-history.json"
 SNAPSHOTS_FILE = "gcp-credits-snapshots.json"
 BURN_WINDOW_DAYS = 7
-BURN_MIN_SPAN_HOURS = 24
+BURN_MIN_SPAN_HOURS = 1
 CREDIT_BURN_MAX_ACCOUNTS = 4
 DEFAULT_BILLING_ACCOUNT = "01B052-8966BC-5C53DA"
 DEFAULT_PROJECT = "robust-helix-466315-c6"
@@ -83,13 +83,17 @@ def _login_attention_items(accounts: list[dict]) -> list[dict]:
         ).strip() or f"account-{index + 1}"
         label = _account_label(account, index)
         link = str(account.get("console_url") or "").strip()
+        if not link.startswith(("http://", "https://")) or attention.is_tracker_url(
+            link
+        ):
+            link = attention.GENERIC_GCP_BILLING_URL
         items.append(
             {
                 "id": f"gcp-credits-login-{account_id}",
                 "category": "Logins / Human Gates",
                 "title": f"GCP credits sign-in needed: {label}",
                 "detail": error,
-                "url": link if link.startswith(("http://", "https://")) else "",
+                "url": link,
                 "severity": "urgent",
                 "source": GCP_LOGIN_ATTENTION_SOURCE,
                 "notify": True,
@@ -929,6 +933,15 @@ def _format_credit_amount(amount: float, currency: str = "") -> str:
     return f"{code} {text}" if code else text
 
 
+def _format_burn_span_hint(span_days: float) -> str:
+    hours = max(0.0, float(span_days or 0.0) * 24.0)
+    if hours >= 24.0:
+        return ""
+    if abs(hours - round(hours)) < 0.05:
+        return f"{int(round(hours))}h est"
+    return f"{math.floor(hours * 10) / 10:.1f}h est"
+
+
 def _burn_points_for_account(
     samples: list[dict],
     account_id: str,
@@ -1134,7 +1147,11 @@ def _credit_burn_line(
         return " · ".join(parts)
 
     burn = float(estimate["daily_burn"] or 0.0)
-    parts.append(f"{_format_credit_amount(burn, currency)}/day")
+    rate_label = f"{_format_credit_amount(burn, currency)}/day"
+    span_hint = _format_burn_span_hint(float(estimate.get("span_days") or 0.0))
+    if span_hint:
+        rate_label += f" ({span_hint})"
+    parts.append(rate_label)
     if expiry is None:
         return " · ".join(parts)
     if burn <= 0.0:

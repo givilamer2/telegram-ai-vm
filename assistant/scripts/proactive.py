@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
-import traceback
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,7 +41,7 @@ JOBS = [
     ("aurora", 1800),
     ("watches", 900),
     ("gcp_credits", 3600),
-    ("github_issues", 900),
+    ("github_issues", 1800),
     ("horizon_news", 300),
 ]
 
@@ -100,6 +101,49 @@ def load_job_status() -> dict:
     return jobs if isinstance(jobs, dict) else {}
 
 
+def _single_line(value, limit: int = 240) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _job_error_details(error: Exception) -> dict:
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(error, "http_status", None)
+    if status is None and isinstance(error, urllib.error.HTTPError):
+        status = error.code
+    retry_after = getattr(error, "retry_after_seconds", None)
+    backoff = getattr(error, "backoff_seconds", None)
+    cooldown_until = getattr(error, "cooldown_until", None)
+    return {
+        "error": _single_line(str(error)),
+        "http_status": status,
+        "retry_after_seconds": retry_after,
+        "backoff_seconds": backoff,
+        "cooldown_until": cooldown_until,
+    }
+
+
+def log_job_failure(
+    name: str, *, duration_ms: float, error: Exception
+) -> None:
+    details = _job_error_details(error)
+    payload = {
+        "event": "proactive_job_failed",
+        "job": name,
+        "error_type": type(error).__name__,
+        "error": details["error"],
+        "http_status": details["http_status"],
+        "retry_after_seconds": details["retry_after_seconds"],
+        "backoff_seconds": details["backoff_seconds"],
+        "cooldown_until": details["cooldown_until"],
+        "duration_ms": int(round(duration_ms)),
+    }
+    log(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
 def record_job_status(
     name: str,
     *,
@@ -117,7 +161,16 @@ def record_job_status(
     if result is not None:
         entry["result"] = result
     if error is not None:
-        entry["error"] = str(error)[:500]
+        details = _job_error_details(error)
+        entry["error"] = details["error"]
+        if details["http_status"] is not None:
+            entry["http_status"] = details["http_status"]
+        if details["retry_after_seconds"] is not None:
+            entry["retry_after_seconds"] = details["retry_after_seconds"]
+        if details["backoff_seconds"] is not None:
+            entry["backoff_seconds"] = details["backoff_seconds"]
+        if details["cooldown_until"]:
+            entry["cooldown_until"] = details["cooldown_until"]
     jobs[name] = entry
     try:
         atomic_write_json(
@@ -130,26 +183,11 @@ def record_job_status(
         return
     try:
         item_id = f"proactive-job-{name}"
-        if error is None:
-            attention.resolve_item(item_id, state_dir=STATE_DIR, now=stamp)
-        else:
-            attention.upsert_item(
-                {
-                    "id": item_id,
-                    "category": "Quota / Health Warnings",
-                    "title": f"Proactive job failed: {name}",
-                    "detail": str(error)[:400],
-                    "url": "",
-                    "severity": "warning",
-                    "source": PROACTIVE_ATTENTION_SOURCE,
-                    "notify": False,
-                },
-                state_dir=STATE_DIR,
-                now=stamp,
-                ttl=24 * 3600,
-            )
+        attention.resolve_item(item_id, state_dir=STATE_DIR, now=stamp)
     except Exception as attention_error:
         log(f"cannot update job attention for {name}: {attention_error}")
+    if error is not None:
+        log_job_failure(name, duration_ms=duration_ms, error=error)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -186,7 +224,12 @@ def main(argv: list[str] | None = None) -> int:
                         duration_ms=(time.monotonic() - started) * 1000,
                         error=error,
                     )
-                log(f"job {name} failed: {error}")
+                else:
+                    log_job_failure(
+                        name,
+                        duration_ms=(time.monotonic() - started) * 1000,
+                        error=error,
+                    )
                 results[name] = {"error": str(error)}
         print(json.dumps(results, sort_keys=True))
         return 0
@@ -225,7 +268,6 @@ def main(argv: list[str] | None = None) -> int:
                     duration_ms=(time.monotonic() - started) * 1000,
                     error=error,
                 )
-                log(f"job {name} failed:\n{traceback.format_exc()}")
             next_run[name] = time.monotonic() + max(30, intervals[name])
         time.sleep(10)
 

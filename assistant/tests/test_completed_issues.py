@@ -1,9 +1,13 @@
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -150,6 +154,335 @@ class CompletedIssuesTests(unittest.TestCase):
             dry_run=True,
         )
         self.assertFalse((self.root / "completed-issues.json").exists())
+
+    def test_http_search_parses_secondary_rate_limit_headers(self):
+        now = datetime(2027, 1, 2, 7, 0, tzinfo=timezone.utc)
+        reset_at = int(now.timestamp()) + 300
+        body = json.dumps(
+            {
+                "documentation_url": "https://docs.github.com/rate-limits",
+                "message": (
+                    "You have exceeded a secondary rate limit. "
+                    "Please wait a few minutes before you try again."
+                ),
+            }
+        ).encode()
+        error = urllib.error.HTTPError(
+            completed_issues.SEARCH_URL,
+            403,
+            "Forbidden",
+            {
+                "Retry-After": "120",
+                "X-RateLimit-Reset": str(reset_at),
+            },
+            io.BytesIO(body),
+        )
+        with mock.patch.object(
+            completed_issues.urllib.request,
+            "urlopen",
+            side_effect=error,
+        ):
+            with self.assertRaises(
+                completed_issues.GitHubIssueSearchError
+            ) as ctx:
+                completed_issues._http_search(
+                    "author:givilamer2 is:issue", "test-token", now=now
+                )
+        exc = ctx.exception
+        self.assertEqual(exc.status_code, 403)
+        self.assertTrue(exc.rate_limited)
+        self.assertTrue(exc.retryable)
+        self.assertEqual(exc.retry_after_seconds, 120.0)
+        self.assertEqual(exc.rate_limit_reset_seconds, 300.0)
+        self.assertIn("secondary rate limit", str(exc))
+        self.assertNotIn("documentation_url", str(exc))
+        self.assertNotIn("free-pro-team", str(exc))
+
+    def test_http_search_sends_if_none_match_and_handles_304(self):
+        now = datetime(2027, 1, 2, 7, 0, tzinfo=timezone.utc)
+        captured = {}
+
+        class FakeResponse:
+            status = 200
+            headers = {"ETag": '"v2"'}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"total_count": 0, "items": []}).encode()
+
+        def fake_urlopen(request, timeout=0):
+            captured["headers"] = dict(request.header_items())
+            return FakeResponse()
+
+        with mock.patch.object(
+            completed_issues.urllib.request,
+            "urlopen",
+            side_effect=fake_urlopen,
+        ):
+            payload, meta = completed_issues._http_search(
+                "q", "test-token", etag='"v1"', now=now
+            )
+        self.assertEqual(captured["headers"].get("If-none-match"), '"v1"')
+        self.assertEqual(payload["total_count"], 0)
+        self.assertEqual(meta["etag"], '"v2"')
+        self.assertFalse(meta["not_modified"])
+
+        not_modified = urllib.error.HTTPError(
+            completed_issues.SEARCH_URL,
+            304,
+            "Not Modified",
+            {"ETag": '"v1"'},
+            io.BytesIO(b""),
+        )
+        with mock.patch.object(
+            completed_issues.urllib.request,
+            "urlopen",
+            side_effect=not_modified,
+        ):
+            payload, meta = completed_issues._http_search(
+                "q", "test-token", etag='"v1"', now=now
+            )
+        self.assertIsNone(payload)
+        self.assertTrue(meta["not_modified"])
+        self.assertEqual(meta["status_code"], 304)
+        self.assertEqual(meta["etag"], '"v1"')
+
+    def test_run_once_persists_rate_limit_cooldown_across_restarts(self):
+        now = datetime(2027, 1, 2, 7, 0, tzinfo=timezone.utc)
+        first = completed_issues.GitHubIssueSearchError(
+            "GitHub issue search returned HTTP 403: secondary rate limit",
+            status_code=403,
+            retry_after_seconds=120.0,
+            rate_limit_reset_seconds=300.0,
+            rate_limited=True,
+            retryable=True,
+        )
+        calls = []
+
+        def fake_search(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise first
+
+        env = {
+            "GITHUB_ISSUES_SEARCH_SPACING_SECONDS": "0",
+            "GITHUB_ISSUES_MIN_REFRESH_SECONDS": "0",
+        }
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            completed_issues, "github_token", return_value="test-token"
+        ), mock.patch.object(
+            completed_issues, "_http_search", side_effect=fake_search
+        ), mock.patch.object(
+            completed_issues.random, "uniform", return_value=1.0
+        ):
+            with self.assertRaises(completed_issues.GitHubIssueSearchError):
+                completed_issues.run_once(
+                    now=now, state_dir=self.root
+                )
+            self.assertEqual(len(calls), 1)
+            search_state = completed_issues.load_search_state(self.root)
+            self.assertEqual(search_state["consecutive_failures"], 1)
+            self.assertEqual(search_state["last_status_code"], 403)
+            self.assertEqual(search_state["last_retry_after_seconds"], 120.0)
+            self.assertEqual(
+                completed_issues.parse_datetime(
+                    search_state["cooldown_until"]
+                ),
+                now.replace(tzinfo=timezone.utc)
+                + completed_issues.timedelta(seconds=300),
+            )
+            # A restarted worker inside the cooldown must not hit GitHub.
+            with self.assertRaises(
+                completed_issues.GitHubIssueSearchError
+            ) as ctx:
+                completed_issues.run_once(
+                    now=now + completed_issues.timedelta(seconds=60),
+                    state_dir=self.root,
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertIn("cooling down", str(ctx.exception))
+            self.assertEqual(ctx.exception.backoff_seconds, 240.0)
+            self.assertEqual(ctx.exception.status_code, 403)
+            # After the cooldown we try again; a headerless failure backs
+            # off exponentially beyond the first attempt.
+            second = completed_issues.GitHubIssueSearchError(
+                "GitHub issue search returned HTTP 429: too many requests",
+                status_code=429,
+                rate_limited=True,
+                retryable=True,
+            )
+            calls.clear()
+            with mock.patch.object(
+                completed_issues,
+                "_http_search",
+                side_effect=lambda *a, **k: (_ for _ in ()).throw(
+                    second
+                ),
+            ):
+                retry_time = now + completed_issues.timedelta(seconds=301)
+                with self.assertRaises(
+                    completed_issues.GitHubIssueSearchError
+                ):
+                    completed_issues.run_once(
+                        now=retry_time, state_dir=self.root
+                    )
+                state_after = completed_issues.load_search_state(self.root)
+                self.assertEqual(state_after["consecutive_failures"], 2)
+                self.assertEqual(state_after["last_backoff_seconds"], 120.0)
+                self.assertEqual(
+                    completed_issues.parse_datetime(
+                        state_after["cooldown_until"]
+                    ),
+                    retry_time
+                    + completed_issues.timedelta(seconds=120),
+                )
+
+    def test_run_once_honors_retry_after_header_cooldown(self):
+        now = datetime(2027, 1, 2, 7, 0, tzinfo=timezone.utc)
+        error = completed_issues.GitHubIssueSearchError(
+            "GitHub issue search returned HTTP 403: secondary rate limit",
+            status_code=403,
+            retry_after_seconds=120.0,
+            rate_limited=True,
+            retryable=True,
+        )
+        env = {
+            "GITHUB_ISSUES_SEARCH_SPACING_SECONDS": "0",
+            "GITHUB_ISSUES_MIN_REFRESH_SECONDS": "0",
+        }
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            completed_issues, "github_token", return_value="test-token"
+        ), mock.patch.object(
+            completed_issues,
+            "_http_search",
+            side_effect=lambda *args, **kwargs: (_ for _ in ()).throw(error),
+        ), mock.patch.object(
+            completed_issues.random, "uniform", return_value=1.0
+        ):
+            with self.assertRaises(completed_issues.GitHubIssueSearchError):
+                completed_issues.run_once(now=now, state_dir=self.root)
+        search_state = completed_issues.load_search_state(self.root)
+        self.assertEqual(
+            completed_issues.parse_datetime(search_state["cooldown_until"]),
+            now + completed_issues.timedelta(seconds=120),
+        )
+
+    def test_run_once_reuses_etag_cache_on_304(self):
+        now = datetime(2027, 1, 2, 7, 0, tzinfo=timezone.utc)
+        since = now - completed_issues.timedelta(days=30)
+        query = completed_issues.build_query("givilamer2", since)
+        cache_key = completed_issues._search_cache_key(query, 1)
+        cached_payload = {
+            "total_count": 1,
+            "items": [search_item(42, "2027-01-02T06:00:00Z", title="Cached")],
+        }
+        completed_issues.save_search_cache(
+            self.root,
+            {cache_key: {"etag": '"etag-1"', "payload": cached_payload}},
+        )
+        calls = []
+
+        def fake_http(query_arg, token, page=1, **kwargs):
+            calls.append(
+                {
+                    "page": page,
+                    "etag": kwargs.get("etag"),
+                }
+            )
+            return None, {
+                "status_code": 304,
+                "ok": True,
+                "etag": '"etag-1"',
+                "not_modified": True,
+            }
+
+        env = {
+            "GITHUB_ISSUES_SEARCH_SPACING_SECONDS": "0",
+            "GITHUB_ISSUES_MIN_REFRESH_SECONDS": "0",
+        }
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            completed_issues, "github_token", return_value="test-token"
+        ), mock.patch.object(
+            completed_issues, "_http_search", side_effect=fake_http
+        ):
+            state = completed_issues.run_once(
+                now=now, state_dir=self.root
+            )
+        self.assertEqual(calls, [{"page": 1, "etag": '"etag-1"'}])
+        self.assertEqual([issue["number"] for issue in state["issues"]], [42])
+        self.assertEqual(state["issues"][0]["title"], "Cached")
+        search_state = completed_issues.load_search_state(self.root)
+        self.assertEqual(search_state["consecutive_failures"], 0)
+        self.assertIsNone(search_state["cooldown_until"])
+
+    def test_run_once_spaces_pages_and_skips_recent_cached_refresh(self):
+        now = datetime(2027, 1, 2, 7, 0, tzinfo=timezone.utc)
+        first_page = [
+            search_item(index, "2027-01-02T06:00:00Z")
+            for index in range(1, 101)
+        ]
+        second_page = [
+            search_item(101, "2027-01-02T06:30:00Z", title="Second page")
+        ]
+        pages = []
+
+        def fake_http(query, token, page=1, **kwargs):
+            pages.append(page)
+            payload = {
+                "total_count": 101,
+                "items": first_page if page == 1 else second_page,
+            }
+            return payload, {
+                "status_code": 200,
+                "ok": True,
+                "etag": f'"etag-{page}"',
+                "not_modified": False,
+            }
+
+        env = {
+            "GITHUB_ISSUES_SEARCH_SPACING_SECONDS": "1.5",
+            "GITHUB_ISSUES_MIN_REFRESH_SECONDS": "0",
+        }
+        slept = []
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            completed_issues, "github_token", return_value="test-token"
+        ), mock.patch.object(
+            completed_issues, "_http_search", side_effect=fake_http
+        ):
+            state = completed_issues.run_once(
+                now=now,
+                state_dir=self.root,
+                sleep_fn=slept.append,
+            )
+        self.assertEqual(pages, [1, 2])
+        self.assertEqual(slept, [1.5])
+        self.assertEqual(len(state["issues"]), 101)
+
+        # A recent cached result prevents an immediate restart burst.
+        pages.clear()
+        env["GITHUB_ISSUES_SEARCH_SPACING_SECONDS"] = "0"
+        env["GITHUB_ISSUES_MIN_REFRESH_SECONDS"] = "1800"
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            completed_issues, "github_token", return_value="test-token"
+        ), mock.patch.object(
+            completed_issues, "_http_search", side_effect=fake_http
+        ):
+            cached_result = completed_issues.run_once(
+                now=now + completed_issues.timedelta(minutes=5),
+                state_dir=self.root,
+            )
+            self.assertEqual(pages, [])
+            self.assertEqual(cached_result["checked_at"], state["checked_at"])
+            completed_issues.run_once(
+                now=now + completed_issues.timedelta(minutes=5),
+                state_dir=self.root,
+                force=True,
+            )
+            self.assertEqual(pages, [1, 2])
 
 
 if __name__ == "__main__":
