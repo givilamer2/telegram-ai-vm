@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +31,14 @@ class FakeTelegram:
         self.edits = []
         self.pinned = []
         self.pin_attempts = []
+        self.unpinned = []
+        self.unpin_attempts = []
+        self.commands = []
+        self.set_commands_attempts = []
+        self.get_my_commands_result = []
+        self.unpin_error = None
+        self.unpin_errors = {}
+        self.set_commands_error = None
         self.delete_attempts = []
         self.deleted = []
         self.answered = []
@@ -244,6 +253,34 @@ class FakeTelegram:
         )
         return True
 
+    def unpin_chat_message(self, message_id, *, chat_id=None):
+        self.calls.append(("unpinChatMessage", str(chat_id), message_id))
+        self.unpin_attempts.append(
+            {"chat_id": str(chat_id), "message_id": message_id}
+        )
+        error = self.unpin_errors.get(message_id, self.unpin_error)
+        if callable(error):
+            error = error(message_id)
+        if error is not None:
+            raise error
+        self.unpinned.append(
+            {"chat_id": str(chat_id), "message_id": message_id}
+        )
+        return True
+
+    def set_my_commands(self, commands):
+        normalized = [dict(entry) for entry in commands]
+        self.calls.append(("setMyCommands", normalized))
+        self.set_commands_attempts.append(normalized)
+        if self.set_commands_error is not None:
+            raise self.set_commands_error
+        self.commands = normalized
+        return True
+
+    def get_my_commands(self):
+        self.calls.append(("getMyCommands",))
+        return [dict(entry) for entry in self.get_my_commands_result]
+
 
 class FakeMCP:
     def __init__(self):
@@ -357,15 +394,25 @@ class FakeMCP:
         raise AssertionError(f"unexpected read arguments {arguments}")
 
 
-def owner_update(update_id, text, *, chat_type="private", user_id=OWNER_ID):
+def owner_update(
+    update_id,
+    text,
+    *,
+    chat_type="private",
+    user_id=OWNER_ID,
+    date=None,
+):
+    message = {
+        "message_id": update_id + 1,
+        "from": {"id": int(user_id), "is_bot": False},
+        "chat": {"id": int(user_id), "type": chat_type},
+        "text": text,
+    }
+    if date is not None:
+        message["date"] = date
     return {
         "update_id": update_id,
-        "message": {
-            "message_id": update_id + 1,
-            "from": {"id": int(user_id), "is_bot": False},
-            "chat": {"id": int(user_id), "type": chat_type},
-            "text": text,
-        },
+        "message": message,
     }
 
 
@@ -2545,6 +2592,9 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
             "max_attempts": 2,
             "backoff_base": 0.0,
             "max_backoff": 0.0,
+            "dashboard_enabled": True,
+            "dashboard_pin": True,
+            "dashboard_alerts": True,
         }
         config_kwargs.update(overrides)
         config = bridge.BridgeConfig(**config_kwargs)
@@ -5417,6 +5467,1314 @@ class AttentionDashboardBridgeTests(unittest.TestCase):
 
     def event_names(self):
         return [entry["event"] for entry in self.logs]
+
+
+class OnDemandStatusBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.state_file = self.root / "state" / "t3-chat-bridge.json"
+        self.attention_file = self.root / "state" / "attention.json"
+        self.health_file = self.root / "health.json"
+        self.logs = []
+        self.telegram = FakeTelegram()
+        self.mcp = FakeMCP()
+        self.now_epoch = [1_700_000_000.0]
+        self.bridge = self.make_bridge()
+
+    def make_bridge(self, *, state=None, **overrides):
+        config_kwargs = {
+            "telegram_token": BOT_TOKEN,
+            "owner_id": OWNER_ID,
+            "mcp_url": "http://127.0.0.1:3773/mcp",
+            "mcp_token": MCP_TOKEN,
+            "thread_id": THREAD_ID,
+            "state_file": self.state_file,
+            "attention_file": self.attention_file,
+            "health_file": self.health_file,
+            "poll_interval": 0.01,
+            "long_poll_timeout": 0,
+            "max_attempts": 2,
+            "backoff_base": 0.0,
+            "max_backoff": 0.0,
+        }
+        config_kwargs.update(overrides)
+        config = bridge.BridgeConfig(**config_kwargs)
+        return bridge.Bridge(
+            config,
+            state or bridge.StateStore(self.state_file),
+            self.telegram,
+            self.mcp,
+            clock=lambda: 100.0,
+            time_fn=lambda: self.now_epoch[0],
+            sleep_fn=lambda _: None,
+            log_fn=lambda event, **fields: self.logs.append(
+                {"event": event, **fields}
+            ),
+        )
+
+    def add_item(self, item_id, **fields):
+        item = {
+            "id": item_id,
+            "category": "Decisions / Blockers",
+            "title": "Waiting on you: Build",
+            "detail": "Thread blocked",
+            "severity": "urgent",
+            "source": "test",
+            "notify": False,
+        }
+        item.update(fields)
+        return attention.upsert_item(
+            item, state_file=self.attention_file
+        )
+
+    def write_credit_state(self):
+        now = datetime.now(timezone.utc)
+        state_dir = self.state_file.parent
+        state_dir.mkdir(parents=True, exist_ok=True)
+        billing_code = "DEMO-BILLING-REFERENCE-0123456789ABCDEF"
+        state_payload = {
+            "accounts": [
+                {
+                    "id": "primary",
+                    "label": "Primary",
+                    "currency": "SGD",
+                    "total_remaining": 300.0,
+                    "error": None,
+                    "billing_account": billing_code,
+                    "project": "demo-project",
+                    "console_url": (
+                        "https://console.cloud.google.com/billing/"
+                        f"{billing_code}/credits"
+                    ),
+                    "credits": [
+                        {
+                            "display_name": "GCP Free Credit",
+                            "remaining": 300.0,
+                            "value": 300.0,
+                            "currency": "SGD",
+                            "end_time": (
+                                now + timedelta(days=20)
+                            ).isoformat(),
+                            "active": True,
+                        }
+                    ],
+                }
+            ]
+        }
+        (state_dir / "gcp-credits.json").write_text(
+            json.dumps(state_payload), encoding="utf-8"
+        )
+        snapshots_payload = {
+            "version": 1,
+            "samples": [
+                {
+                    "at": (now - timedelta(days=2)).isoformat(),
+                    "account_id": "primary",
+                    "currency": "SGD",
+                    "total_remaining": 320.0,
+                },
+                {
+                    "at": now.isoformat(),
+                    "account_id": "primary",
+                    "currency": "SGD",
+                    "total_remaining": 300.0,
+                },
+            ],
+        }
+        (state_dir / "gcp-credits-snapshots.json").write_text(
+            json.dumps(snapshots_payload), encoding="utf-8"
+        )
+
+    def event_names(self):
+        return [entry["event"] for entry in self.logs]
+
+    def test_dashboard_config_defaults_off_and_env_opt_in(self):
+        self.assertFalse(self.bridge.config.dashboard_enabled)
+        self.assertFalse(self.bridge.config.dashboard_pin)
+        secrets = self.root / "secrets.env"
+        secrets.write_text(
+            "TELEGRAM_BOT_TOKEN=test-token\n"
+            "T3_MCP_TOKEN=test-mcp\n"
+            "OWNER_ID=424242\n"
+            "T3_MCP_URL=https://example.com/mcp\n"
+            "T3_THREAD_ID=thread:test\n",
+            encoding="utf-8",
+        )
+        base_env = {
+            "ASSISTANT_SECRETS_FILE": str(secrets),
+            "ASSISTANT_STATE_DIR": str(self.root / "cfg-state"),
+        }
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            default_config = bridge.BridgeConfig.from_env()
+        self.assertFalse(default_config.dashboard_enabled)
+        self.assertFalse(default_config.dashboard_pin)
+        with mock.patch.dict(
+            os.environ,
+            {
+                **base_env,
+                "T3_BRIDGE_DASHBOARD_ENABLED": "true",
+                "T3_BRIDGE_DASHBOARD_PIN": "true",
+            },
+            clear=True,
+        ):
+            opted_in = bridge.BridgeConfig.from_env()
+        self.assertTrue(opted_in.dashboard_enabled)
+        self.assertTrue(opted_in.dashboard_pin)
+
+    def test_startup_cleanup_unpins_deletes_legacy_cards_without_alert_burst(
+        self,
+    ):
+        now = self.now_epoch[0]
+        store = bridge.StateStore(self.state_file)
+        store.set_active_channel("telegram")
+        store.set_telegram_offset(42)
+        preserved_ids = [
+            2322,
+            2323,
+            2331,
+            2332,
+            2333,
+            2334,
+            2335,
+            2336,
+            2337,
+            2342,
+            2343,
+            2344,
+            2345,
+            2346,
+        ]
+        store.record_sent_messages(
+            [2305, 2307, 2308, 2309, *preserved_ids], sent_at=now - 60
+        )
+        store.set_dashboard_message(2305, "oldhash")
+        hash_value = "a" * 64
+        store.set_card_message(
+            "status",
+            message_id=2305,
+            content_hash=hash_value,
+            sent_at=now - 60,
+            kind="status",
+        )
+        store.set_card_message(
+            "bounty_approvals",
+            message_id=2307,
+            content_hash=hash_value,
+            sent_at=now - 60,
+            kind="bounty_approvals",
+        )
+        for item_id, message_id in (
+            ("portal-login-google", 2308),
+            ("gcp-credits-login-secondary", 2309),
+        ):
+            store.set_card_message(
+                f"item:{item_id}",
+                message_id=message_id,
+                content_hash=hash_value,
+                sent_at=now - 60,
+                kind="item",
+                item_id=item_id,
+            )
+        self.add_item("new-urgent", notify=True, severity="urgent")
+        self.bridge = self.make_bridge(
+            state=bridge.StateStore(self.state_file)
+        )
+        self.telegram.unpin_errors[2307] = bridge.TelegramError(
+            "unpinChatMessage",
+            code=400,
+            description="Bad Request: message is not pinned",
+        )
+        self.telegram.delete_errors[2308] = bridge.TelegramError(
+            "deleteMessage",
+            code=400,
+            description="Bad Request: message to delete not found",
+        )
+        self.assertEqual(self.bridge.sync_dashboard(), "disabled")
+        stop_event = threading.Event()
+        self.bridge.run_dashboard(stop_event)
+        self.assertEqual(self.telegram.html_sent, [])
+        self.assertEqual(self.telegram.pin_attempts, [])
+        self.assertEqual(self.telegram.delete_attempts, [])
+        self.assertEqual(
+            self.bridge.retire_dashboard_on_startup(), "retired"
+        )
+        self.assertEqual(
+            [e["message_id"] for e in self.telegram.unpin_attempts],
+            [2305, 2307, 2309, 2308],
+        )
+        self.assertEqual(
+            [e["message_id"] for e in self.telegram.delete_attempts],
+            [2305, 2307, 2309, 2308],
+        )
+        self.assertEqual(
+            [e["message_id"] for e in self.telegram.unpinned],
+            [2305, 2309, 2308],
+        )
+        self.assertEqual(
+            [e["message_id"] for e in self.telegram.deleted],
+            [2305, 2307, 2309],
+        )
+        retired_logs = {
+            entry["message_id"]: entry
+            for entry in self.logs
+            if entry["event"] == "dashboard_card_retired"
+        }
+        self.assertEqual(set(retired_logs), {2305, 2307, 2308, 2309})
+        self.assertEqual(
+            retired_logs[2307]["unpin_outcome"], "already_unpinned"
+        )
+        self.assertEqual(
+            retired_logs[2308]["delete_outcome"], "already_deleted"
+        )
+        summary = next(
+            entry
+            for entry in self.logs
+            if entry["event"] == "dashboard_retired"
+        )
+        self.assertEqual(summary["alerts_suppressed"], 1)
+        self.assertEqual(self.bridge.state.card_messages(), {})
+        self.assertIsNone(
+            self.bridge.state.dashboard_state()["message_id"]
+        )
+        self.assertIsNone(
+            self.bridge.state.dashboard_state()["last_hash"]
+        )
+        self.assertEqual(
+            [e["message_id"] for e in self.bridge.state.sent_messages()],
+            preserved_ids,
+        )
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
+        self.assertEqual(self.telegram.html_sent, [])
+        self.assertNotIn("attention_alert_sent", self.event_names())
+        self.assertEqual(
+            self.bridge.sync_attention_alerts(sync_tracker=False),
+            "unchanged",
+        )
+        self.assertEqual(self.telegram.html_sent, [])
+        item = attention.get_item(
+            "new-urgent", state_file=self.attention_file
+        )
+        self.assertEqual(
+            item["alerted_fingerprint"],
+            attention.item_fingerprint(item),
+        )
+
+        self.now_epoch[0] = now + 30
+        self.add_item(
+            "new-after-retire",
+            notify=True,
+            severity="urgent",
+            title="Genuine new decision",
+        )
+        self.assertEqual(
+            self.bridge.sync_attention_alerts(sync_tracker=False),
+            "alerted",
+        )
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        alert = self.telegram.html_sent[0]
+        self.assertFalse(alert["disable_notification"])
+        self.assertIn("Genuine new decision", alert["html"])
+        self.assertIsNone(alert["reply_markup"])
+        self.assertEqual(self.bridge.state.active_channel(), "telegram")
+        self.assertIn("attention_alert_sent", self.event_names())
+
+        calls_before = len(self.telegram.calls)
+        attempts_before = len(self.telegram.delete_attempts)
+        unpin_before = len(self.telegram.unpin_attempts)
+        self.assertEqual(
+            self.bridge.retire_dashboard_on_startup(), "noop"
+        )
+        self.assertEqual(len(self.telegram.calls), calls_before)
+        self.assertEqual(
+            len(self.telegram.delete_attempts), attempts_before
+        )
+        self.assertEqual(
+            len(self.telegram.unpin_attempts), unpin_before
+        )
+
+    def test_register_bot_commands_registers_and_is_non_fatal(self):
+        logs = []
+        self.assertTrue(
+            bridge.register_bot_commands(
+                self.telegram,
+                log_fn=lambda event, **fields: logs.append(
+                    {"event": event, **fields}
+                ),
+            )
+        )
+        expected = [
+            {
+                "command": "status",
+                "description": "Show items needing your attention",
+            },
+            {
+                "command": "settle",
+                "description": "Clear settled chat into one summary",
+            },
+            {
+                "command": "clear",
+                "description": "Delete tracked messages and reset chat",
+            },
+            {
+                "command": "start",
+                "description": "Show bot help / quick status",
+            },
+        ]
+        self.assertEqual(self.telegram.commands, expected)
+        registered = next(
+            entry
+            for entry in logs
+            if entry["event"] == "telegram_commands_registered"
+        )
+        self.assertEqual(
+            registered["commands"],
+            ["status", "settle", "clear", "start"],
+        )
+        serialized = json.dumps(logs)
+        self.assertNotIn(BOT_TOKEN, serialized)
+        self.assertNotIn(MCP_TOKEN, serialized)
+        self.telegram.get_my_commands_result = expected
+        self.assertEqual(self.telegram.get_my_commands(), expected)
+
+        self.telegram.set_commands_error = bridge.TelegramError(
+            "setMyCommands", code=500, description="temporary failure"
+        )
+        failed_logs = []
+        self.assertFalse(
+            bridge.register_bot_commands(
+                self.telegram,
+                log_fn=lambda event, **fields: failed_logs.append(
+                    {"event": event, **fields}
+                ),
+            )
+        )
+        error_log = next(
+            entry
+            for entry in failed_logs
+            if entry["event"] == "telegram_commands_error"
+        )
+        self.assertEqual(error_log["status_code"], 500)
+        self.assertNotIn(BOT_TOKEN, json.dumps(failed_logs))
+
+    def test_telegram_client_unpin_and_command_api_methods(self):
+        client = bridge.TelegramClient(
+            BOT_TOKEN,
+            owner_id=OWNER_ID,
+            sleep_fn=lambda _: None,
+            max_attempts=2,
+            backoff_base=0,
+        )
+        calls = []
+
+        def fake_call(method, payload, timeout=None):
+            calls.append((method, dict(payload)))
+            if method == "unpinChatMessage":
+                return True
+            if method == "setMyCommands":
+                return True
+            if method == "getMyCommands":
+                return [dict(entry) for entry in bridge.BOT_COMMANDS]
+            raise AssertionError(method)
+
+        client._call = fake_call
+        self.assertTrue(client.unpin_chat_message(2305))
+        self.assertEqual(
+            calls[-1],
+            (
+                "unpinChatMessage",
+                {"chat_id": OWNER_ID, "message_id": 2305},
+            ),
+        )
+        self.assertTrue(client.set_my_commands(list(bridge.BOT_COMMANDS)))
+        self.assertEqual(calls[-1][0], "setMyCommands")
+        self.assertEqual(
+            calls[-1][1]["commands"],
+            [dict(entry) for entry in bridge.BOT_COMMANDS],
+        )
+        self.assertEqual(
+            client.get_my_commands(),
+            [dict(entry) for entry in bridge.BOT_COMMANDS],
+        )
+        self.assertEqual(calls[-1][0], "getMyCommands")
+
+    def test_status_command_intercepted_sends_unpinned_cards_and_replaces_batch(
+        self,
+    ):
+        self.write_credit_state()
+        b = self.make_bridge(
+            tracker_public_url="https://tracker.example"
+        )
+        b.state.set_active_channel("t3")
+        b.state.set_telegram_offset(100)
+        for suffix, portal in (("1", "Beta"), ("2", "Alpha")):
+            attention.upsert_item(
+                {
+                    "id": f"bounty-approval-{suffix}",
+                    "category": "Approvals / Bounty",
+                    "title": f"Approval needed: Bounty #{suffix}",
+                    "detail": "$100 estimated",
+                    "url": f"https://example.com/bounty/{suffix}",
+                    "severity": "urgent",
+                    "source": "bug_tracker",
+                    "notify": False,
+                    "portal": portal,
+                },
+                state_file=self.attention_file,
+            )
+        attention.upsert_item(
+            {
+                "id": "portal-login-google",
+                "category": "Logins / Human Gates",
+                "title": "Sign in to Google BBP",
+                "detail": "Session expired",
+                "url": "https://tracker.example/portal/google",
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "notify": False,
+                "portal": "Google BBP",
+            },
+            state_file=self.attention_file,
+        )
+        attention.upsert_item(
+            {
+                "id": "blocker-one",
+                "category": "Decisions / Blockers",
+                "title": "Waiting on you: Build",
+                "detail": "Thread blocked",
+                "url": "https://example.com/blocker",
+                "severity": "warning",
+                "source": "test",
+                "notify": False,
+            },
+            state_file=self.attention_file,
+        )
+        attention.upsert_item(
+            {
+                "id": "notify-one",
+                "category": "Updates",
+                "title": "Deploy notice",
+                "detail": "Check logs for details",
+                "url": "",
+                "severity": "normal",
+                "source": "assistant-notify",
+                "notify": False,
+            },
+            state_file=self.attention_file,
+        )
+        result = b.process_update(
+            owner_update(100, "/status@test_bot")
+        )
+        self.assertEqual(result, "status")
+        self.assertEqual(b.state.telegram_offset(), 101)
+        self.assertEqual(b.state.active_channel(), "t3")
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(self.telegram.pinned, [])
+        self.assertEqual(self.telegram.pin_attempts, [])
+        self.assertEqual(len(self.telegram.html_sent), 5)
+        self.assertTrue(
+            all(e["disable_notification"] for e in self.telegram.html_sent)
+        )
+        cards = b.state.card_messages()
+        self.assertEqual(
+            list(cards),
+            [
+                "status",
+                "bounty_approvals",
+                "item:portal-login-google",
+                "item:blocker-one",
+                "item:notify-one",
+            ],
+        )
+        self.assertIn(101, [e["message_id"] for e in self.telegram.deleted])
+        by_id = {
+            entry["message_id"]: entry for entry in self.telegram.html_sent
+        }
+        status_card = by_id[cards["status"]["message_id"]]
+        self.assertIn("Needs your attention", status_card["html"])
+        self.assertIn("5 items", status_card["html"])
+        self.assertIn("GCP Credit Burn", status_card["html"])
+        self.assertIn("GCP: SGD 300.00", status_card["html"])
+        self.assertEqual(
+            status_card["reply_markup"]["inline_keyboard"][0],
+            [
+                {
+                    "text": "Refresh",
+                    "callback_data": attention.CARD_REFRESH_CALLBACK,
+                }
+            ],
+        )
+        bounty_card = by_id[cards["bounty_approvals"]["message_id"]]
+        self.assertEqual(
+            bounty_card["html"],
+            "<b>2 bounty approvals ready</b>\nAlpha 1 · Beta 1",
+        )
+        self.assertEqual(
+            bounty_card["reply_markup"]["inline_keyboard"][0],
+            [
+                {
+                    "text": "Open tracker",
+                    "url": "https://tracker.example",
+                }
+            ],
+        )
+        self.assertLessEqual(
+            attention.utf16_len(bounty_card["html"]),
+            attention.DASHBOARD_MAX_CHARS,
+        )
+        login_card = by_id[cards["item:portal-login-google"]["message_id"]]
+        login_buttons = login_card["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(
+            login_buttons[0],
+            {"text": "Sign in", "url": "https://bughunters.google.com/"},
+        )
+        self.assertNotEqual(
+            login_buttons[0]["url"], "https://tracker.example/portal/google"
+        )
+        self.assertEqual(login_buttons[1]["text"], "Done")
+        self.assertTrue(
+            login_buttons[1]["callback_data"].startswith(
+                attention.CARD_DISMISS_PREFIX
+            )
+        )
+        self.assertLessEqual(
+            attention.callback_data_bytes(login_buttons[1]["callback_data"]),
+            64,
+        )
+        blocker_buttons = by_id[cards["item:blocker-one"]["message_id"]][
+            "reply_markup"
+        ]["inline_keyboard"][0]
+        self.assertEqual(
+            blocker_buttons[0],
+            {"text": "Open", "url": "https://example.com/blocker"},
+        )
+        self.assertEqual(blocker_buttons[1]["text"], "Done")
+        notify_buttons = by_id[cards["item:notify-one"]["message_id"]][
+            "reply_markup"
+        ]["inline_keyboard"][0]
+        self.assertEqual(
+            [entry["text"] for entry in notify_buttons], ["Dismiss"]
+        )
+        sent_ids = {
+            entry["message_id"] for entry in b.state.sent_messages()
+        }
+        self.assertTrue(
+            {entry["message_id"] for entry in cards.values()}.issubset(
+                sent_ids
+            )
+        )
+        self.assertIsNone(b.state.dashboard_state()["message_id"])
+        self.assertIsNone(b.state.dashboard_state()["last_hash"])
+        health = json.loads(self.health_file.read_text())
+        self.assertEqual(health["dashboard_card_count"], 5)
+        self.assertEqual(health["dashboard_item_count"], 5)
+        status_log = next(
+            entry for entry in self.logs if entry["event"] == "status_command"
+        )
+        self.assertTrue(status_log["command_deleted"])
+        self.assertEqual(status_log["card_count"], 5)
+        self.assertEqual(status_log["item_count"], 5)
+
+        old_ids = {entry["message_id"] for entry in cards.values()}
+        benign_id = cards["bounty_approvals"]["message_id"]
+        self.telegram.delete_errors[benign_id] = bridge.TelegramError(
+            "deleteMessage",
+            code=400,
+            description="Bad Request: message to delete not found",
+        )
+        attention.resolve_item(
+            "notify-one", state_file=self.attention_file
+        )
+        self.assertEqual(
+            b.process_update(owner_update(101, "/status")), "status"
+        )
+        attempted = {
+            entry["message_id"]
+            for entry in self.telegram.delete_attempts
+        }
+        self.assertTrue(old_ids.issubset(attempted))
+        self.assertIn(102, attempted)
+        new_cards = b.state.card_messages()
+        new_ids = {entry["message_id"] for entry in new_cards.values()}
+        self.assertTrue(new_ids.isdisjoint(old_ids))
+        self.assertEqual(len(self.telegram.html_sent), 9)
+        self.assertEqual(len(new_cards), 4)
+        new_status = next(
+            entry
+            for entry in self.telegram.html_sent[-4:]
+            if "Needs your attention" in entry["html"]
+        )
+        self.assertIn("4 items", new_status["html"])
+        self.assertNotIn(
+            "Deploy notice", "".join(
+                entry["html"] for entry in self.telegram.html_sent[-4:]
+            )
+        )
+        new_sent_ids = {
+            entry["message_id"] for entry in b.state.sent_messages()
+        }
+        self.assertEqual(new_sent_ids, new_ids)
+        second_log = [
+            entry
+            for entry in self.logs
+            if entry["event"] == "status_command"
+        ][-1]
+        self.assertEqual(second_log["previous_cards_deleted"], 4)
+        self.assertEqual(second_log["previous_cards_missing"], 1)
+        self.assertEqual(second_log["previous_cards_failed"], 0)
+        self.assertTrue(second_log["command_deleted"])
+        self.assertEqual(self.telegram.pinned, [])
+
+        attempts_before = len(self.telegram.delete_attempts)
+        old_command_date = int(
+            self.now_epoch[0] - 49 * 3600
+        )
+        self.assertEqual(
+            b.process_update(
+                owner_update(102, "/status", date=old_command_date)
+            ),
+            "status",
+        )
+        new_attempts = [
+            entry["message_id"]
+            for entry in self.telegram.delete_attempts[attempts_before:]
+        ]
+        self.assertNotIn(103, new_attempts)
+        third_log = [
+            entry
+            for entry in self.logs
+            if entry["event"] == "status_command"
+        ][-1]
+        self.assertTrue(third_log["command_skipped_old"])
+        self.assertFalse(third_log["command_deleted"])
+
+    def test_status_zero_items_and_tracker_failure_falls_back_to_cache(
+        self,
+    ):
+        self.write_credit_state()
+        b = self.make_bridge(
+            tracker_url="https://tracker.example/api/board",
+            tracker_public_url="https://tracker.example",
+        )
+        b.state.set_active_channel("t3")
+        b.state.set_telegram_offset(150)
+        with mock.patch.object(
+            attention,
+            "fetch_tracker_board",
+            return_value={"portals": [], "bugs": []},
+        ):
+            self.assertEqual(
+                b.process_update(owner_update(150, "/status")), "status"
+            )
+        self.assertEqual(len(self.telegram.html_sent), 1)
+        quiet = self.telegram.html_sent[0]
+        self.assertIn(attention.QUIET_MESSAGE, quiet["html"])
+        self.assertIn("GCP Credit Burn", quiet["html"])
+        self.assertIn("GCP: SGD 300.00", quiet["html"])
+        self.assertEqual(
+            quiet["reply_markup"]["inline_keyboard"][0][0]["text"],
+            "Refresh",
+        )
+        self.assertEqual(self.telegram.pinned, [])
+
+        self.add_item(
+            "blocker-cached",
+            title="Cached blocker",
+            url="https://example.com/cached",
+        )
+        with mock.patch.object(
+            attention,
+            "fetch_tracker_board",
+            side_effect=RuntimeError("tracker timed out"),
+        ) as fetch:
+            self.assertEqual(
+                b.process_update(owner_update(151, "/status")), "status"
+            )
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.kwargs["timeout"], 5.0)
+        rendered = "".join(
+            entry["html"] for entry in self.telegram.html_sent[-2:]
+        )
+        self.assertIn("Cached blocker", rendered)
+        self.assertIn("1 item", rendered)
+        self.assertIn("tracker_sync_error", self.event_names())
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(b.state.active_channel(), "t3")
+        self.assertEqual(self.telegram.pinned, [])
+
+    def test_status_refresh_callback_updates_batch_without_duplicates(self):
+        b = self.make_bridge(
+            tracker_url="https://tracker.example/api/board",
+            tracker_public_url="https://tracker.example",
+        )
+        self.add_item(
+            "blocker-one",
+            url="https://example.com/blocker",
+        )
+        board_one = {
+            "portals": [
+                {
+                    "id": "p1",
+                    "name": "DemoPortal",
+                    "open": True,
+                    "url": "https://portal.example/",
+                    "reason": "",
+                }
+            ],
+            "bugs": [
+                {
+                    "id": 1,
+                    "title": "XSS in login",
+                    "stage": "approve",
+                    "program": "Demo",
+                    "portal": "p1",
+                    "verification_url": "https://example.com/verify/1",
+                }
+            ],
+        }
+        board_two = {
+            "portals": board_one["portals"],
+            "bugs": board_one["bugs"]
+            + [
+                {
+                    "id": 2,
+                    "title": "SQL injection",
+                    "stage": "approve",
+                    "program": "Demo",
+                    "portal": "p1",
+                    "verification_url": "https://example.com/verify/2",
+                }
+            ],
+        }
+        b.state.set_active_channel("t3")
+        b.state.set_telegram_offset(200)
+        with mock.patch.object(
+            attention, "fetch_tracker_board", return_value=board_one
+        ) as fetch:
+            self.assertEqual(
+                b.process_update(owner_update(200, "/status")), "status"
+            )
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(self.telegram.html_sent), 3)
+        original = b.state.card_messages()
+        self.assertEqual(
+            list(original),
+            ["status", "bounty_approvals", "item:blocker-one"],
+        )
+        original_ids = {
+            key: entry["message_id"] for key, entry in original.items()
+        }
+        attention.resolve_item(
+            "blocker-one", state_file=self.attention_file
+        )
+        with mock.patch.object(
+            attention, "fetch_tracker_board", return_value=board_two
+        ) as fetch:
+            result = b.process_update(
+                callback_update(
+                    201,
+                    attention.CARD_REFRESH_CALLBACK,
+                    message_id=original_ids["status"],
+                )
+            )
+        self.assertEqual(result, "callback")
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(
+            self.telegram.answered[-1]["text"], "Refreshed"
+        )
+        self.assertEqual(b.state.telegram_offset(), 202)
+        self.assertEqual(b.state.active_channel(), "t3")
+        self.assertEqual(self.mcp.calls, [])
+        updated = b.state.card_messages()
+        self.assertEqual(list(updated), ["status", "bounty_approvals"])
+        self.assertEqual(
+            updated["status"]["message_id"], original_ids["status"]
+        )
+        self.assertEqual(
+            updated["bounty_approvals"]["message_id"],
+            original_ids["bounty_approvals"],
+        )
+        self.assertIn(
+            original_ids["item:blocker-one"],
+            [e["message_id"] for e in self.telegram.deleted],
+        )
+        status_edits = [
+            edit
+            for edit in self.telegram.edits
+            if edit["message_id"] == original_ids["status"]
+        ]
+        self.assertTrue(status_edits)
+        self.assertIn("2 items", status_edits[-1]["html"])
+        bounty_edits = [
+            edit
+            for edit in self.telegram.edits
+            if edit["message_id"]
+            == original_ids["bounty_approvals"]
+        ]
+        self.assertTrue(
+            any(
+                "2 bounty approvals ready" in edit["html"]
+                for edit in bounty_edits
+            )
+        )
+        self.assertEqual(len(self.telegram.html_sent), 3)
+        self.assertNotIn(
+            original_ids["item:blocker-one"],
+            [e["message_id"] for e in b.state.sent_messages()],
+        )
+        refresh_log = next(
+            entry
+            for entry in self.logs
+            if entry["event"] == "callback_query"
+            and entry.get("action") == "refresh"
+        )
+        self.assertEqual(refresh_log["dashboard_action"], "edited")
+
+        edits_before = len(self.telegram.edits)
+        with mock.patch.object(
+            attention, "fetch_tracker_board", return_value=board_two
+        ) as fetch:
+            self.assertEqual(
+                b.process_update(
+                    callback_update(
+                        202,
+                        attention.CARD_REFRESH_CALLBACK,
+                        message_id=original_ids["status"],
+                    )
+                ),
+                "callback",
+            )
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(self.telegram.html_sent), 3)
+        self.assertEqual(
+            list(b.state.card_messages()), ["status", "bounty_approvals"]
+        )
+        self.assertEqual(
+            len(self.telegram.edits) - edits_before, 1
+        )
+        self.assertEqual(
+            self.telegram.edits[-1]["message_id"],
+            original_ids["status"],
+        )
+        self.assertEqual(self.telegram.pinned, [])
+
+    def test_status_done_callback_deletes_card_updates_status_and_fingerprint(
+        self,
+    ):
+        self.add_item(
+            "portal-login-google",
+            category="Logins / Human Gates",
+            title="Sign in to Google BBP",
+            detail="Session expired",
+            url="https://tracker.example/portal/google",
+            severity="urgent",
+            source="bug_tracker",
+            portal="Google BBP",
+        )
+        self.add_item(
+            "blocker-one",
+            title="Waiting on you: Build",
+            url="https://example.com/blocker",
+        )
+        b = self.make_bridge(
+            tracker_public_url="https://tracker.example"
+        )
+        b.state.set_active_channel("t3")
+        b.state.set_telegram_offset(300)
+        self.assertEqual(
+            b.process_update(owner_update(300, "/status")), "status"
+        )
+        cards = b.state.card_messages()
+        self.assertEqual(
+            list(cards),
+            [
+                "status",
+                "item:portal-login-google",
+                "item:blocker-one",
+            ],
+        )
+        login_message_id = cards["item:portal-login-google"]["message_id"]
+        callback_data = attention.item_done_callback_data(
+            "portal-login-google"
+        )
+        result = b.process_update(
+            callback_update(
+                301,
+                callback_data,
+                message_id=login_message_id,
+            )
+        )
+        self.assertEqual(result, "callback")
+        self.assertEqual(
+            self.telegram.answered[-1]["text"], "Done — removed"
+        )
+        self.assertEqual(b.state.telegram_offset(), 302)
+        self.assertEqual(b.state.active_channel(), "t3")
+        self.assertEqual(self.mcp.calls, [])
+        self.assertIn(
+            login_message_id,
+            [e["message_id"] for e in self.telegram.deleted],
+        )
+        self.assertEqual(
+            list(b.state.card_messages()),
+            ["status", "item:blocker-one"],
+        )
+        status_edit = next(
+            edit
+            for edit in reversed(self.telegram.edits)
+            if edit["message_id"] == cards["status"]["message_id"]
+        )
+        self.assertIn("1 item", status_edit["html"])
+        dismissal = b.state.dismissals()["portal-login-google"]
+        self.assertTrue(dismissal["fingerprint"])
+        self.assertTrue(dismissal["item_created_at"])
+        self.assertIsNotNone(
+            attention.get_item(
+                "portal-login-google", state_file=self.attention_file
+            )
+        )
+        self.assertNotIn(
+            login_message_id,
+            [e["message_id"] for e in b.state.sent_messages()],
+        )
+
+        self.assertEqual(
+            b.process_update(owner_update(302, "/status")), "status"
+        )
+        rerun = b.state.card_messages()
+        self.assertEqual(
+            list(rerun), ["status", "item:blocker-one"]
+        )
+        rerun_html = "".join(
+            entry["html"] for entry in self.telegram.html_sent[-2:]
+        )
+        self.assertIn("1 item", rerun_html)
+        self.assertNotIn("Sign in to Google BBP", rerun_html)
+        self.assertIn(
+            "portal-login-google", b.state.dismissals()
+        )
+
+        attention.upsert_item(
+            {
+                "id": "portal-login-google",
+                "detail": "Session expired again",
+            },
+            state_file=self.attention_file,
+        )
+        self.assertEqual(
+            b.process_update(owner_update(303, "/status")), "status"
+        )
+        self.assertNotIn(
+            "portal-login-google", b.state.dismissals()
+        )
+        restored = b.state.card_messages()
+        self.assertIn(
+            "item:portal-login-google", restored
+        )
+        restored_html = "".join(
+            entry["html"] for entry in self.telegram.html_sent[-3:]
+        )
+        self.assertIn("Session expired again", restored_html)
+        self.assertIn("2 items", restored_html)
+
+    def test_status_dismiss_notify_item_resolves_immediately(self):
+        attention.upsert_item(
+            {
+                "id": "notify-abc123def456",
+                "category": "Updates",
+                "title": "Deploy notice",
+                "detail": "Check logs for details",
+                "url": "",
+                "severity": "normal",
+                "source": "assistant-notify",
+                "notify": False,
+            },
+            state_file=self.attention_file,
+        )
+        b = self.make_bridge()
+        b.state.set_active_channel("t3")
+        b.state.set_telegram_offset(350)
+        self.assertEqual(
+            b.process_update(owner_update(350, "/status")), "status"
+        )
+        card = b.state.card_messages()["item:notify-abc123def456"]
+        self.assertEqual(
+            b.process_update(
+                callback_update(
+                    351,
+                    attention.item_done_callback_data(
+                        "notify-abc123def456"
+                    ),
+                    message_id=card["message_id"],
+                )
+            ),
+            "callback",
+        )
+        self.assertIsNone(
+            attention.get_item(
+                "notify-abc123def456", state_file=self.attention_file
+            )
+        )
+        self.assertEqual(b.state.dismissals(), {})
+        self.assertEqual(list(b.state.card_messages()), ["status"])
+        self.assertIn("All clear", self.telegram.edits[-1]["html"])
+
+    def test_clear_deletes_status_cards_and_never_resends_cards(self):
+        now = self.now_epoch[0]
+        self.add_item(
+            "portal-login-example",
+            category="Logins / Human Gates",
+            title="Sign in to Example BBP",
+            detail="Session expired",
+            url="https://example.com/login",
+            severity="urgent",
+            source="bug_tracker",
+        )
+        b = self.make_bridge()
+        b.state.set_active_channel("t3")
+        b.state.set_telegram_offset(400)
+        self.assertEqual(
+            b.process_update(owner_update(400, "/status")), "status"
+        )
+        status_card_ids = {
+            entry["message_id"]
+            for entry in b.state.card_messages().values()
+        }
+        b.state.record_exchange_messages(
+            [501], direction="in", sent_at=now - 30
+        )
+        b.state.record_exchange_messages(
+            [502], direction="out", sent_at=now - 20
+        )
+        b.state.record_sent_messages([502], sent_at=now - 20)
+        b.state.record_sent_messages([503], sent_at=now - 15)
+        b.state.add_settled_message(
+            503, "settledtoken1234", sent_at=now - 15
+        )
+        benign_id = next(iter(status_card_ids))
+        self.telegram.delete_errors[benign_id] = bridge.TelegramError(
+            "deleteMessage",
+            code=400,
+            description="Bad Request: message to delete not found",
+        )
+        html_before_clear = len(self.telegram.html_sent)
+        self.assertEqual(
+            b.process_update(owner_update(401, "/clear")), "cleared"
+        )
+        attempted = {
+            entry["message_id"]
+            for entry in self.telegram.delete_attempts
+        }
+        self.assertTrue(status_card_ids.issubset(attempted))
+        for message_id in (501, 502, 503, 402):
+            self.assertIn(message_id, attempted)
+        self.assertEqual(b.state.card_messages(), {})
+        self.assertIsNone(b.state.dashboard_state()["message_id"])
+        exchange_ids = {
+            entry["message_id"]
+            for entry in b.state.exchange_messages()
+        }
+        self.assertNotIn(501, exchange_ids)
+        self.assertNotIn(502, exchange_ids)
+        self.assertEqual(b.state.settled_messages(), [])
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(b.state.active_channel(), "t3")
+        self.assertEqual(
+            len(self.telegram.html_sent), html_before_clear + 1
+        )
+        notice = self.telegram.html_sent[-1]
+        self.assertIn("Cleared", notice["html"])
+        self.assertNotIn("dashboard refreshed", notice["html"])
+        self.assertNotIn("Needs your attention", notice["html"])
+        self.assertNotIn("Refresh", notice["html"])
+        self.assertIsNone(notice["reply_markup"])
+        self.assertFalse(
+            any(
+                "Needs your attention" in entry["html"]
+                for entry in self.telegram.html_sent[html_before_clear:]
+            )
+        )
+        self.assertTrue(
+            all(
+                entry["message_id"] == notice["message_id"]
+                for entry in b.state.sent_messages()
+            )
+        )
+        clear_log = next(
+            entry
+            for entry in self.logs
+            if entry["event"] == "clear_command"
+        )
+        self.assertEqual(clear_log["cards_cleared"], 2)
+        self.assertEqual(clear_log["exchange_cleared"], 2)
+        self.assertEqual(clear_log["settled_cleared"], 1)
+        self.assertTrue(clear_log["command_deleted"])
+
+    def test_settle_leaves_active_status_cards_untouched(self):
+        now = self.now_epoch[0]
+        self.add_item(
+            "blocker-settle",
+            title="Waiting on you: Build",
+            url="https://example.com/blocker",
+        )
+        b = self.make_bridge()
+        b.state.set_active_channel("t3")
+        b.state.set_telegram_offset(500)
+        self.assertEqual(
+            b.process_update(owner_update(500, "/status")), "status"
+        )
+        cards_before = b.state.card_messages()
+        card_ids = {
+            entry["message_id"] for entry in cards_before.values()
+        }
+        b.state.record_exchange_messages(
+            [601], direction="in", sent_at=now - 20
+        )
+        b.state.record_exchange_messages(
+            [602], direction="out", sent_at=now - 10
+        )
+        b.state.record_sent_messages([602], sent_at=now - 10)
+        self.assertEqual(
+            b.process_update(owner_update(501, "/settle")), "settled"
+        )
+        self.assertEqual(b.state.telegram_offset(), 502)
+        self.assertEqual(b.state.active_channel(), "t3")
+        self.assertEqual(self.mcp.calls, [])
+        self.assertEqual(b.state.card_messages(), cards_before)
+        attempted = {
+            entry["message_id"]
+            for entry in self.telegram.delete_attempts
+        }
+        self.assertTrue(card_ids.isdisjoint(attempted))
+        for message_id in (601, 602, 502):
+            self.assertIn(message_id, attempted)
+        self.assertEqual(b.state.exchange_messages(), [])
+        summary = self.telegram.html_sent[-1]
+        self.assertIn("<b>Settled</b>", summary["html"])
+        sent_ids = {
+            entry["message_id"] for entry in b.state.sent_messages()
+        }
+        self.assertTrue(card_ids.issubset(sent_ids))
+        self.assertIn(summary["message_id"], sent_ids)
+        self.assertNotIn(601, sent_ids)
+        self.assertNotIn(602, sent_ids)
+        self.assertNotIn(502, sent_ids)
+
+    def test_status_suppresses_quota_reset_and_proactive_failure_items(self):
+        self.add_item(
+            "blocker-only",
+            title="Real blocker",
+            url="https://example.com/real",
+        )
+        quota = attention.upsert_item(
+            {
+                "id": "notify-quota-dead",
+                "category": "Updates",
+                "title": "♻️ Quota reset — provider-a / 5h: 100% → 14.2%",
+                "detail": "Next reset: 2027-01-02 09:15 UTC",
+                "severity": "normal",
+                "source": "assistant-notify",
+                "notify": True,
+            },
+            state_file=self.attention_file,
+        )
+        self.assertTrue(quota.get("suppressed"))
+        proactive = attention.upsert_item(
+            {
+                "id": "proactive-job-github-issues",
+                "category": "Quota / Health Warnings",
+                "title": "Proactive job failed: github_issues (HTTP 403)",
+                "detail": "raw JSON error body",
+                "severity": "urgent",
+                "source": "proactive:jobs",
+                "notify": True,
+            },
+            state_file=self.attention_file,
+        )
+        self.assertTrue(proactive.get("suppressed"))
+        b = self.make_bridge()
+        b.state.set_active_channel("t3")
+        b.state.set_telegram_offset(600)
+        self.assertEqual(
+            b.process_update(owner_update(600, "/status")), "status"
+        )
+        self.assertEqual(
+            list(b.state.card_messages()),
+            ["status", "item:blocker-only"],
+        )
+        rendered = "".join(
+            entry["html"] for entry in self.telegram.html_sent
+        )
+        self.assertIn("1 item", rendered)
+        self.assertIn("Real blocker", rendered)
+        self.assertNotIn("Quota reset", rendered)
+        self.assertNotIn("proactive-job", rendered)
+        self.assertNotIn("403", rendered)
+
+    def test_start_disabled_clears_status_cards_and_shows_help(self):
+        self.add_item(
+            "blocker-start",
+            title="Waiting on you: Build",
+            url="https://example.com/blocker",
+        )
+        b = self.make_bridge()
+        b.state.set_active_channel("t3")
+        b.state.set_telegram_offset(650)
+        self.assertEqual(
+            b.process_update(owner_update(650, "/status")), "status"
+        )
+        old_ids = {
+            entry["message_id"]
+            for entry in b.state.card_messages().values()
+        }
+        html_before = len(self.telegram.html_sent)
+        self.assertEqual(
+            b.process_update(owner_update(651, "/start")), "started"
+        )
+        self.assertEqual(b.state.active_channel(), "t3")
+        self.assertEqual(self.mcp.calls, [])
+        self.assertTrue(
+            old_ids.issubset(
+                {
+                    entry["message_id"]
+                    for entry in self.telegram.deleted
+                }
+            )
+        )
+        self.assertEqual(b.state.card_messages(), {})
+        self.assertIsNone(b.state.dashboard_state()["message_id"])
+        self.assertEqual(self.telegram.pinned, [])
+        self.assertEqual(len(self.telegram.html_sent), html_before + 1)
+        help_message = self.telegram.html_sent[-1]
+        self.assertIn("/status", help_message["html"])
+        self.assertIn("/settle", help_message["html"])
+        self.assertIn("/clear", help_message["html"])
+        self.assertIn("/start", help_message["html"])
+        self.assertIsNone(help_message["reply_markup"])
+        self.assertEqual(
+            self.telegram.answered, []
+        )
+        start_log = next(
+            entry
+            for entry in self.logs
+            if entry["event"] == "start_command"
+        )
+        self.assertEqual(start_log["dashboard_action"], "help")
+
+    def test_non_exact_status_text_is_forwarded(self):
+        self.bridge.state.set_telegram_offset(700)
+        self.assertEqual(
+            self.bridge.process_update(
+                owner_update(700, "/status extra")
+            ),
+            "forwarded",
+        )
+        self.assertEqual(
+            self.mcp.calls[0][1]["message"], "/status extra"
+        )
+        self.assertEqual(self.telegram.delete_attempts, [])
+        self.assertEqual(self.telegram.html_sent, [])
 
 
 if __name__ == "__main__":

@@ -1925,6 +1925,14 @@ def _render_bounty_card(
         text = header + "\n" + condensed if condensed else header
     else:
         text = header
+    if utf16_len(text) > DASHBOARD_MAX_CHARS:
+        condensed = _condense_bounty_breakdown(
+            counts,
+            max_chars=max(
+                0, DASHBOARD_MAX_CHARS - utf16_len(header) - 1
+            ),
+        )
+        text = header + "\n" + condensed if condensed else header
     tracker_url = normalize_url(
         resolve_tracker_public_url(tracker_public_url)
     )
