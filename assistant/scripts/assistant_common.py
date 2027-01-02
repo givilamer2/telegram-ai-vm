@@ -7,6 +7,7 @@ calendar dependencies. Nothing here should ever log a secret.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import random
 import re
@@ -169,17 +170,22 @@ def sqlite_connect(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def notify(text: str, *, priority: str = "normal", dry_run: bool = False) -> bool:
-    """Send a Telegram message through ZeroClaw's channel sender.
+def notify_mode() -> str:
+    """Return ``attention`` (default) or legacy ``direct`` delivery mode."""
+    mode = (os.environ.get("ASSISTANT_NOTIFY_MODE") or "").strip().lower()
+    if mode:
+        return "direct" if mode in {"direct", "legacy", "telegram"} else "attention"
+    if os.environ.get("ASSISTANT_NOTIFY_DIRECT", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return "direct"
+    return "attention"
 
-    Notifications are always immediate; there are no quiet hours.
-    """
-    message = (text or "").strip()
-    if not message:
-        return False
-    if dry_run:
-        print(f"[dry-run notify:{priority}] {message}")
-        return True
+
+def _direct_notify(message: str) -> bool:
     for attempt in range(3):
         try:
             result = subprocess.run(
@@ -200,6 +206,106 @@ def notify(text: str, *, priority: str = "normal", dry_run: bool = False) -> boo
             )
         time.sleep(1.5 * (attempt + 1))
     return False
+
+
+def notify(
+    text: str,
+    *,
+    priority: str = "normal",
+    dry_run: bool = False,
+    category: str | None = None,
+    title: str | None = None,
+    detail: str | None = None,
+    item_id: str | None = None,
+    url: str | None = None,
+    source: str | None = None,
+    expires_at: str | None = None,
+    push: bool | None = None,
+    ttl: float | int | None = None,
+    resolve: bool = False,
+    clear: bool = False,
+    state_dir: Path | str | None = None,
+    mode: str | None = None,
+) -> bool:
+    """Record a notification for the attention dashboard (default).
+
+    Routine/all-green chatter is suppressed, normal items appear only on the
+    live dashboard, and urgent/critical items with ``push`` enabled are
+    delivered once by ``t3_chat_bridge``.  Legacy immediate Telegram delivery
+    remains available with ``ASSISTANT_NOTIFY_MODE=direct`` (or ``--direct``).
+    """
+    message = (text or "").strip()
+    if not message:
+        return False
+    selected_mode = (mode or notify_mode()).strip().lower()
+    if selected_mode in {"direct", "legacy", "telegram"}:
+        if dry_run:
+            print(f"[dry-run notify:{priority}] {message}")
+            return True
+        return _direct_notify(message)
+
+    from attention import (  # lazy import avoids a module cycle
+        URGENT_SEVERITIES,
+        clear_items,
+        is_routine_status_text,
+        normalize_severity,
+        resolve_item,
+        upsert_item,
+    )
+
+    severity = normalize_severity(priority)
+    if dry_run:
+        print(f"[dry-run notify:{priority}] {message}")
+        return True
+    source_name = source or "notify"
+    target_id = item_id or (
+        "notify-"
+        + hashlib.sha256(f"{source_name}:{message}".encode("utf-8")).hexdigest()[:12]
+    )
+    try:
+        if clear:
+            clear_items(source=source, state_dir=state_dir)
+            return True
+        if resolve:
+            return resolve_item(target_id, state_dir=state_dir)
+        if severity not in URGENT_SEVERITIES and is_routine_status_text(message):
+            return True
+        if title is None:
+            lines = [line.strip() for line in message.splitlines() if line.strip()]
+            title_value = lines[0] if lines else target_id
+            detail_value = "\n".join(lines[1:]) if len(lines) > 1 else ""
+        else:
+            title_value = title
+            detail_value = ""
+        item = {
+            "id": target_id,
+            "category": category or "Updates",
+            "title": title_value,
+            "detail": detail if detail is not None else detail_value,
+            "url": url or "",
+            "severity": severity,
+            "source": source_name,
+            "notify": (
+                bool(push)
+                if push is not None
+                else severity in URGENT_SEVERITIES
+            ),
+        }
+        if expires_at is not None:
+            item["expires_at"] = expires_at
+        upsert_item(
+            item,
+            state_dir=state_dir,
+            ttl=(
+                ttl
+                if expires_at is None and ttl is not None
+                else (86400 if expires_at is None else None)
+            ),
+        )
+        return True
+    except Exception as error:  # keep callers resilient to state I/O errors
+        log(f"notify attention store failed: {error}")
+        return False
 
 
 def split_csv(value: str) -> list[str]:

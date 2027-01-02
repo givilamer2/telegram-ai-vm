@@ -10,6 +10,7 @@ and GCP deploy jobs remain disabled in this repository.
 | Host | Process | Purpose |
 |---|---|---|
 | Oracle VM | `telegram-assistant` pod (`proactive`) | T3 sentinel/outbox, calendar sync/alerts, aurora, watches, GCP credit alerts; no Telegram listener or agent |
+| Oracle VM | `telegram-assistant` pod (`t3-chat-bridge`) | Owner DM bridge to the Chief of Staff thread + live Telegram attention dashboard; tracks sent message ids for local `/clear` |
 | Oracle VM | `telegram-assistant` pod (`gcp-credits` sidecar) | Headless Chromium + signed-in Cloud Console session for the primary account; serves `GET /credits` on pod loopback `127.0.0.1:9320` |
 | Oracle VM | `telegram-assistant` pod (`gcp-credits-secondary` sidecar) | Headless Chromium + signed-in Cloud Console session for the second account; serves `GET /credits` on pod loopback `127.0.0.1:9322` |
 | Oracle VM | `telegram-assistant` pod (`web`) | Public dark status dashboard + admin-only schedule controls on port `8080` (`/`, `/healthz`, `/api/status`, `/manage`); no secrets mounted |
@@ -185,10 +186,52 @@ keeps `enabled = false`, so ZeroClaw never starts a Telegram listener, never
 polls `getUpdates`, and never replies to inbound messages. There is no
 interactive agent, stream proxy, or reaction watcher in the pod.
 
-Outbound alerts are still sent by `assistant-notify` through
-`zeroclaw channel send` (using the configured `telegram.home` block and the
-official Bot API). `proactive` runs the deterministic T3 outbox sentinel,
-calendar sync/alerts, aurora checks, watches, and the GCP credit watch.
+`proactive` runs the deterministic T3 outbox sentinel, calendar sync/alerts,
+aurora checks, watches, and the GCP credit watch. Instead of firing a stream
+of one-off Telegram messages, those jobs write durable items to
+`state/attention.json`; the `t3-chat-bridge` sidecar renders one live dashboard
+message that is edited in place (silently pinned) and sends only urgent,
+actionable alerts once. Routine "all clear" chatter and background reports are
+suppressed by default.
+
+Attention items are grouped into `Approvals / Bounty` (tracker approvals and
+submitted bug bounties), `Logins / Human Gates` (portal sign-in/verify gates
+and GCP account session errors), `Decisions / Blockers` (waiting/blocked/failed
+T3 threads and pending questions), `Quota / Health Warnings` (low GCP credits,
+healthcheck failures, proactive job failures), `Reminders / Calendar`, and
+`Updates` (watch matches, aurora windows, opt-in daily reports). Resolved items
+disappear on the next reconciliation/edit; an urgent item is pushed at most once
+per fingerprint across refreshes and restarts.
+
+`assistant-notify` now records an attention item through `scripts/attention.py`
+(`state/attention.json`, locked and atomic 0600). Legacy direct delivery via
+`zeroclaw channel send` remains available with `ASSISTANT_NOTIFY_MODE=direct`,
+`ASSISTANT_NOTIFY_DIRECT=1`, or `assistant-notify --direct`. The
+`attention.py` CLI also supports `upsert`, `resolve`, `clear`, `list`,
+`render`, and `notify`; `notify` defaults non-urgent items to a 24h TTL and
+suppresses routine all-green text unless `--force` is passed.
+
+Key bridge/dashboard environment flags:
+
+- `T3_CHAT_BRIDGE_DASHBOARD=0` disables the dashboard thread (default `1`).
+- `T3_CHAT_BRIDGE_DASHBOARD_PIN=0` skips pinning the dashboard (default `1`).
+- `T3_CHAT_BRIDGE_ATTENTION_ALERTS=0` disables urgent alert pushes (default `1`).
+- `T3_CHAT_BRIDGE_DASHBOARD_INTERVAL` sets the dashboard refresh interval
+  (default `5` seconds).
+- `ATTENTION_TRACKER_URL` points at the tracker `/api/board` JSON endpoint
+  (for example `http://bug-tracker.bug-tracker.svc.cluster.local/api/board`);
+  when set, the bridge reconciles tracker approvals and login/verify gates into
+  the attention store. `ATTENTION_TRACKER_PUBLIC_URL` overrides the public
+  tracker link (default `https://tracker.jiaqiz.duckdns.org`).
+- `T3_CHAT_BRIDGE_ATTENTION_FILE` / `ATTENTION_STATE_FILE` override the shared
+  store path (default: sibling `attention.json` of the bridge state file).
+- `HORIZON_NEWS_TELEGRAM=1` opts back into the old direct Horizon briefing
+  message; default is dashboard/web only (`/news`).
+- `GCP_CREDITS_DAILY_REPORT=1` opts back into the legacy daily credit report;
+  default is suppressed (low-balance and login items still appear).
+- `T3_THREAD_NOTIFICATIONS=1` remains the legacy immediate thread callback
+  switch for non-bridge callers; the attention store is reconciled from thread
+  snapshots regardless.
 
 The legacy `telegram_stream_proxy.py` and `telegram_reactions.py` scripts remain
 for reference but are not part of the active relay deployment.
@@ -209,9 +252,23 @@ Staff T3 Code thread:
   or subagent chatter), seeds the cursor to the current latest thread item on
   first start or thread repoint, chunks replies for Telegram's 4096-character
   limit, renders Markdown entities with plain-text fallback, and retries
-  transient Telegram 429/5xx responses.
-- **State:** `telegram_offset`, `outbound_thread_id`, `outbound_cursor`, and
-  `seen_item_ids` are stored atomically in
+  transient Telegram 429/5xx responses. Routine all-green status replies are
+  suppressed locally instead of forwarded.
+- **Live dashboard:** one silent, optionally pinned message shows current
+  attention items and is edited in place with `editMessageText`; unchanged
+  content (hash includes item text/severity/url, excluding timestamps) makes
+  zero Telegram API calls. If the dashboard message was deleted or is no longer
+  editable, the bridge recreates and re-pins it; `message is not modified` is
+  treated as success.
+- **`/clear`:** intercepted locally in the bridge and never forwarded to T3 or
+  logged as message text. It deletes tracked bot messages sent within
+  Telegram's 48-hour window, attempts to delete the command message itself,
+  tolerates individual delete errors, clears dashboard state, and posts a fresh
+  silent pinned dashboard. Messages older than 48h are skipped (Telegram cannot
+  delete them).
+- **State:** `telegram_offset`, `outbound_thread_id`, `outbound_cursor`,
+  `seen_item_ids`, `dashboard_message_id`/`dashboard_last_hash`, and bounded
+  `sent_messages` (`message_id` + timestamp, last 200) are stored atomically in
   `state/t3-chat-bridge.json` on `/var/lib/telegram-assistant` (uid 994).
   Health status is written to `/tmp/t3-chat-bridge-health.json` for probes.
 - **Repoint:** update `T3_MCP_URL` and `T3_THREAD_ID` in the `oracle-vm`
@@ -264,17 +321,18 @@ per-account error until the profile is signed in again. Tune with
 service environment. The `assistant-gcp-credits` wrapper inside the pod prints
 the primary sidecar JSON.
 
-At the first check at or after **09:00 Europe/Oslo**, once per local day, it
-also sends a daily report with the current balance, each credit's remaining
-value, and the **previous day's drain** (current total compared with the
-history sample nearest 24 hours earlier). The first daily report is sent once
-24h of history exists, so after a fresh install it starts the next morning.
-Tune the hour with `GCP_CREDITS_REPORT_HOUR` and keep more history with
-`GCP_CREDITS_HISTORY_DAYS`.
+At the first check at or after **09:00 Europe/Oslo**, once per local day, it can
+send a daily report with the current balance, each credit's remaining value,
+and the **previous day's drain** (current total compared with the history sample
+nearest 24 hours earlier). Routine daily reports are suppressed by default in
+the attention-dashboard mode; set `GCP_CREDITS_DAILY_REPORT=1` to opt back into
+the legacy report. Tune the hour with `GCP_CREDITS_REPORT_HOUR` and keep more
+history with `GCP_CREDITS_HISTORY_DAYS`.
 
 If the Google session expires, that account's check fails and logs in the
-`proactive` container without sending a false warning. Sign the persistent
-Chrome profile (`/var/lib/gcp-credits/profile` or
+`proactive` container without sending a false low-balance warning; the bridge
+shows a `Logins / Human Gates` sign-in item until the account recovers. Sign the
+persistent Chrome profile (`/var/lib/gcp-credits/profile` or
 `/var/lib/gcp-credits/profile-second` on Oracle) back into Google Cloud to
 restore it.
 
@@ -310,10 +368,13 @@ account's private repositories. Tune with `GITHUB_ISSUES_DAYS`,
 
 `horizon_news.py` runs inside `proactive` every five minutes and looks for the
 latest English digest in `HORIZON_SUMMARY_DIR` (default
-`/var/lib/horizon/summaries`). Once per digest date it sends one Telegram message
-with the linked headlines and a footer line `See more...` pointing at
-`HORIZON_SITE_URL` (default `https://telegram.jiaqiz.duckdns.org/news`). The
-message is rendered with the open-source
+`/var/lib/horizon/summaries`). By default it does not send a Telegram message
+(the digest is available at `/news`); set `HORIZON_NEWS_TELEGRAM=1` to opt back
+into the legacy briefing. When enabled, it sends one Telegram message once per
+digest date with the linked headlines and a footer line `See more...` pointing
+at `HORIZON_SITE_URL` (default
+`https://telegram.jiaqiz.duckdns.org/news`). The message is rendered with the
+open-source
 [`telegramify-markdown`](https://github.com/sudoskys/telegramify-markdown)
 library, which emits plain text plus Telegram `MessageEntity` offsets instead of
 fragile `parse_mode` escaping. Sent dates are tracked in
@@ -395,6 +456,8 @@ Common failures:
 - T3 query key: forced command only.
 - MCP token: orchestration scopes, 90-day expiry.
 - Secrets: `/etc/telegram-assistant/secrets.env`, mode 0600.
+- Attention store: `state/attention.json` and its lock are mode 0600, written
+  atomically under an advisory file lock.
 - Rendered `config.toml` also contains the tokens; mode 0600, excluded from
   backups.
 - The shell policy allows read-only diagnostics and cleanup commands, but the

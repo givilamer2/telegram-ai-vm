@@ -1,9 +1,11 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -97,6 +99,9 @@ class HorizonNewsTests(unittest.TestCase):
         self.assertLess(len(message["items"]), 200)
         self.assertIn("See more...", message["text"])
 
+    @mock.patch.dict(
+        os.environ, {"HORIZON_NEWS_TELEGRAM": "1"}
+    )
     def test_run_once_sends_once_and_records_state(self):
         self.write_digest()
         sent = []

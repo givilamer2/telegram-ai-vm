@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -17,18 +18,20 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import attention  # noqa: E402
 from assistant_common import (  # noqa: E402
     STATE_DIR,
     TIMEZONE,
     http_get,
     load_json,
     log,
-    notify,
     sqlite_connect,
     utc_now,
 )
 
 TAG_RE = re.compile(r"<[^>]+>")
+WATCH_ATTENTION_SOURCE = "watch"
+DEFAULT_WATCH_ITEM_TTL_SECONDS = 72 * 3600
 
 
 def strip_html(value: str) -> str:
@@ -293,7 +296,7 @@ def run_once(
     specs: list[dict] | None = None,
     now: datetime | None = None,
     fetch_fn=http_get,
-    notify_fn=notify,
+    notify_fn=None,
     dry_run: bool = False,
 ) -> dict:
     current = now or utc_now()
@@ -301,6 +304,15 @@ def run_once(
         current = current.replace(tzinfo=timezone.utc)
     connection = open_db(STATE_DIR / "watch.db")
     stats = {"specs": 0, "items": 0, "sent": 0, "errors": 0, "skipped_t3": 0}
+    try:
+        item_ttl = float(
+            os.environ.get(
+                "WATCH_ITEM_TTL_SECONDS",
+                str(DEFAULT_WATCH_ITEM_TTL_SECONDS),
+            )
+        )
+    except ValueError:
+        item_ttl = float(DEFAULT_WATCH_ITEM_TTL_SECONDS)
     for spec in specs if specs is not None else load_specs():
         spec_id = str(spec.get("id") or "").strip()
         if not spec_id or spec.get("enabled") is False:
@@ -345,11 +357,48 @@ def run_once(
             if cooldown:
                 continue
             message = render_message(str(spec.get("message") or "{title}\n{link}"), item, spec)
+            item_link = str(item.get("link") or "").strip()
+            attention_item = {
+                "id": f"watch-{spec_id}-{item_id(key)}",
+                "category": "Updates",
+                "title": str(
+                    item.get("title")
+                    or spec.get("name")
+                    or spec_id
+                ).strip()
+                or spec_id,
+                "detail": message,
+                "url": (
+                    item_link
+                    if item_link.startswith(("http://", "https://"))
+                    else ""
+                ),
+                "severity": "normal",
+                "source": WATCH_ATTENTION_SOURCE,
+                "notify": False,
+            }
             if dry_run:
                 print(f"[dry-run watch:{spec_id}] {message}")
                 ok = True
             else:
-                ok = notify_fn(message, priority="normal")
+                store_ok = True
+                try:
+                    attention.upsert_item(
+                        attention_item,
+                        state_dir=STATE_DIR,
+                        now=current,
+                        ttl=item_ttl,
+                    )
+                except Exception as error:
+                    log(f"watch attention upsert failed for {spec_id}: {error}")
+                    store_ok = False
+                if notify_fn is not None:
+                    callback_ok = bool(
+                        notify_fn(message, priority="normal")
+                    )
+                    ok = store_ok and callback_ok
+                else:
+                    ok = store_ok
             if ok:
                 stats["sent"] += 1
                 connection.execute(

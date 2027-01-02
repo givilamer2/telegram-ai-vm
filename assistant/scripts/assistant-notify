@@ -1,6 +1,38 @@
 #!/bin/sh
-# Send one Telegram message through the running ZeroClaw config.
+# Record a notification for the live Telegram attention dashboard.
+#
+# Legacy direct sending through ZeroClaw remains available with
+# ASSISTANT_NOTIFY_MODE=direct, ASSISTANT_NOTIFY_DIRECT=1, or --direct.
 set -eu
+
+MODE=${ASSISTANT_NOTIFY_MODE:-}
+DIRECT=0
+if [ "${ASSISTANT_NOTIFY_DIRECT:-0}" = "1" ] || [ "$MODE" = "direct" ] || \
+  [ "$MODE" = "legacy" ] || [ "$MODE" = "telegram" ]; then
+  DIRECT=1
+fi
+if [ "${1:-}" = "--direct" ]; then
+  DIRECT=1
+  shift
+fi
+
+if [ "$DIRECT" = "0" ]; then
+  SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  ATTENTION_PY=${ASSISTANT_ATTENTION_PY:-}
+  if [ -z "$ATTENTION_PY" ]; then
+    if [ -r "$SCRIPT_DIR/attention.py" ]; then
+      ATTENTION_PY="$SCRIPT_DIR/attention.py"
+    else
+      ATTENTION_PY=/opt/telegram-assistant/scripts/attention.py
+    fi
+  fi
+  if [ ! -r "$ATTENTION_PY" ]; then
+    echo "assistant-notify: attention helper not found: $ATTENTION_PY" >&2
+    exit 1
+  fi
+  PYTHON=${ASSISTANT_PYTHON:-python3}
+  exec "$PYTHON" "$ATTENTION_PY" notify "$@"
+fi
 
 SECRETS=${ASSISTANT_SECRETS_FILE:-/etc/telegram-assistant/secrets.env}
 if [ -r "$SECRETS" ]; then

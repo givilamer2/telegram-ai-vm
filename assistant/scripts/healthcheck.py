@@ -16,15 +16,17 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import attention  # noqa: E402
 from assistant_common import (  # noqa: E402
     CONFIG_DIR,
     STATE_DIR,
     atomic_write_json,
     load_json,
     log,
-    notify,
     utc_now,
 )
+
+HEALTH_ATTENTION_ID = "assistant-health"
 
 
 def port_open(host: str, port: int, timeout: float = 3) -> bool:
@@ -77,10 +79,23 @@ def alert_once(failures: list[dict]) -> None:
     now = utc_now()
     if previous and now - previous < timedelta(hours=1):
         return
-    text = "Assistant health check failed:\n" + "\n".join(
+    detail = "\n".join(
         f"- {item['name']}: {item['detail']}" for item in failures
     )
-    notify(text, priority="urgent")
+    attention.upsert_item(
+        {
+            "id": HEALTH_ATTENTION_ID,
+            "category": "Quota / Health Warnings",
+            "title": "Assistant health check failed",
+            "detail": detail,
+            "url": "",
+            "severity": "urgent",
+            "source": "healthcheck",
+            "notify": True,
+        },
+        state_dir=STATE_DIR,
+        now=now,
+    )
     atomic_write_json(path, {"at": now.isoformat()})
 
 
@@ -98,6 +113,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{'ok ' if item['ok'] else 'err'} {item['name']:<14} {item['detail']}")
     if failures and args.notify:
         alert_once(failures)
+    elif not failures:
+        try:
+            attention.resolve_item(
+                HEALTH_ATTENTION_ID,
+                state_dir=STATE_DIR,
+            )
+            (STATE_DIR / "health-last-alert.json").unlink(missing_ok=True)
+        except Exception as error:
+            log(f"health attention resolve failed: {error}")
     return 1 if failures else 0
 
 

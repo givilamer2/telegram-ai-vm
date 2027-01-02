@@ -1,0 +1,1568 @@
+#!/usr/bin/env python3
+"""Durable attention-item store and live Telegram dashboard renderer.
+
+The owner wants Telegram to behave like a live dashboard: only items that
+currently need owner attention are shown, grouped by category and edited in
+place on a single pinned message.  This module owns the shared JSON state
+``STATE_DIR/attention.json`` (task #21), its CLI, a small tracker collector,
+and the Telegram HTML renderer used by ``t3_chat_bridge.py``.
+
+Every mutation takes an advisory file lock and atomically replaces the JSON
+file (mode 0600).  The module is stdlib-only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import sys
+import threading
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from assistant_common import (  # noqa: E402
+    STATE_DIR,
+    atomic_write_json,
+    log,
+    parse_datetime,
+    utc_now,
+)
+
+STATE_FILE = "attention.json"
+STATE_VERSION = 1
+TELEGRAM_MAX_CHARS = 4096
+DASHBOARD_MAX_CHARS = 4000
+TIMESTAMP_RESERVE = 64
+DASHBOARD_HEADER = "Needs your attention"
+QUIET_MESSAGE = "All clear — nothing needs your attention."
+MAX_TITLE_CHARS = 140
+MAX_DETAIL_CHARS = 240
+MAX_URL_CHARS = 400
+MAX_STORED_TEXT_CHARS = 4000
+MAX_TTL_SECONDS = 365 * 24 * 3600
+DEFAULT_TRACKER_PUBLIC_URL = "https://tracker.jiaqiz.duckdns.org"
+
+CATEGORY_ORDER = (
+    "Approvals / Bounty",
+    "Logins / Human Gates",
+    "Decisions / Blockers",
+    "Quota / Health Warnings",
+    "Reminders / Calendar",
+    "Updates",
+)
+
+_CATEGORY_ALIASES = {
+    "approval": "Approvals / Bounty",
+    "approvals": "Approvals / Bounty",
+    "approvals / bounty": "Approvals / Bounty",
+    "approvals/bounty": "Approvals / Bounty",
+    "bounty": "Approvals / Bounty",
+    "login": "Logins / Human Gates",
+    "logins": "Logins / Human Gates",
+    "logins / human gates": "Logins / Human Gates",
+    "logins/human gates": "Logins / Human Gates",
+    "human gate": "Logins / Human Gates",
+    "human gates": "Logins / Human Gates",
+    "portal": "Logins / Human Gates",
+    "auth": "Logins / Human Gates",
+    "decision": "Decisions / Blockers",
+    "decisions": "Decisions / Blockers",
+    "decisions / blockers": "Decisions / Blockers",
+    "decisions/blockers": "Decisions / Blockers",
+    "blocker": "Decisions / Blockers",
+    "blockers": "Decisions / Blockers",
+    "quota": "Quota / Health Warnings",
+    "quotas": "Quota / Health Warnings",
+    "quota / health warnings": "Quota / Health Warnings",
+    "quota/health warnings": "Quota / Health Warnings",
+    "health": "Quota / Health Warnings",
+    "health warning": "Quota / Health Warnings",
+    "health warnings": "Quota / Health Warnings",
+    "warning": "Quota / Health Warnings",
+    "warnings": "Quota / Health Warnings",
+    "calendar": "Reminders / Calendar",
+    "reminder": "Reminders / Calendar",
+    "reminders": "Reminders / Calendar",
+    "reminders / calendar": "Reminders / Calendar",
+    "reminders/calendar": "Reminders / Calendar",
+    "other": "Updates",
+    "update": "Updates",
+    "updates": "Updates",
+    "watch": "Updates",
+    "watches": "Updates",
+}
+
+_SEVERITY_ALIASES = {
+    "critical": "critical",
+    "crit": "critical",
+    "p0": "critical",
+    "urgent": "urgent",
+    "high": "urgent",
+    "error": "urgent",
+    "p1": "urgent",
+    "warning": "warning",
+    "warn": "warning",
+    "medium": "warning",
+    "p2": "warning",
+    "normal": "normal",
+    "p3": "normal",
+    "info": "info",
+    "informational": "info",
+    "low": "info",
+}
+URGENT_SEVERITIES = frozenset({"critical", "urgent"})
+_SEVERITY_RANK = {"critical": 0, "urgent": 1, "warning": 2, "normal": 3, "info": 4}
+_SEVERITY_LABELS = {
+    "critical": "Critical",
+    "urgent": "Urgent",
+    "warning": "Warning",
+    "normal": "",
+    "info": "",
+}
+
+_ROUTINE_STATUS_PATTERNS = (
+    re.compile(r"all\s+(?:clear|green|good|healthy)"),
+    re.compile(
+        r"all\s+systems\s+(?:clear|green|good|healthy|ok|normal|operational)"
+    ),
+    re.compile(r"everything(?:'s|\s+is)?\s+(?:clear|green|good|healthy|ok)"),
+    re.compile(r"(?:system|systems|service|services)\s+(?:are\s+)?(?:ok|normal|healthy|operational|up)"),
+    re.compile(r"nothing\s+needs\s+(?:your\s+)?attention"),
+    re.compile(r"no\s+(?:action|attention)\s+(?:needed|required)"),
+    re.compile(r"(?:status|update)\s*[:\-]?\s*(?:ok|green|healthy|all\s+clear|normal)"),
+    re.compile(r"nothing\s+to\s+report"),
+    re.compile(r"no\s+issues?(?:\s+found)?"),
+    re.compile(r"running\s+normally"),
+)
+_UPDATED_LINE_RE = re.compile(r"\bupdated\b[\s\S]*$", re.IGNORECASE)
+
+
+def default_state_dir() -> Path:
+    env = os.environ.get("ASSISTANT_STATE_DIR")
+    if env:
+        return Path(env)
+    return Path(STATE_DIR)
+
+
+def store_path(
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+) -> Path:
+    if state_file is not None:
+        return Path(state_file)
+    env_file = os.environ.get("ATTENTION_STATE_FILE")
+    if env_file and state_dir is None:
+        return Path(env_file)
+    base = Path(state_dir) if state_dir is not None else default_state_dir()
+    return base / STATE_FILE
+
+
+def _as_datetime(value: Any = None) -> datetime:
+    if value is None:
+        return utc_now()
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return datetime.fromtimestamp(float(value), timezone.utc)
+    parsed = parse_datetime(str(value))
+    return parsed.astimezone(timezone.utc) if parsed is not None else utc_now()
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def normalize_category(value: Any) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not text:
+        return "Updates"
+    key = text.lower()
+    return _CATEGORY_ALIASES.get(key, text[:60])
+
+
+def normalize_severity(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return "normal"
+    return _SEVERITY_ALIASES.get(text, "normal")
+
+
+def normalize_url(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    if not lowered.startswith(("http://", "https://")):
+        return ""
+    if any(ch.isspace() for ch in text):
+        return ""
+    return text
+
+
+def _coerce_expires_at(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return _iso(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _iso(datetime.fromtimestamp(float(value), timezone.utc))
+    parsed = parse_datetime(str(value))
+    if parsed is None:
+        raise ValueError(f"invalid expires_at: {value!r}")
+    return _iso(parsed)
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on", "urgent", "critical"}:
+        return True
+    if text in {"0", "false", "no", "off", "normal", "info"}:
+        return False
+    return default
+
+
+def is_routine_status_text(text: Any) -> bool:
+    """Return True for short non-actionable all-clear/status chatter."""
+    if not isinstance(text, str):
+        return False
+    cleaned = text.strip()
+    if not cleaned or len(cleaned) > 300 or "?" in cleaned:
+        return False
+    lowered = _UPDATED_LINE_RE.sub("", cleaned).strip()
+    lowered = lowered.strip(" \t\r\n.—–-:;,.!")
+    if not lowered:
+        return False
+    normalized = re.sub(r"\s+", " ", lowered).strip().lower()
+    if any(
+        pattern.fullmatch(normalized)
+        for pattern in _ROUTINE_STATUS_PATTERNS
+    ):
+        return True
+    parts = [
+        re.sub(r"\s+", " ", part).strip()
+        for part in re.split(r"[—–;,.]\s*|\s{2,}", normalized)
+        if part.strip()
+    ]
+    if not parts:
+        return False
+    return all(
+        any(pattern.fullmatch(part) for pattern in _ROUTINE_STATUS_PATTERNS)
+        for part in parts
+    )
+
+
+def _empty_state() -> dict[str, Any]:
+    return {"version": STATE_VERSION, "updated_at": None, "items": {}}
+
+
+@contextmanager
+def _file_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _normalize_loaded_item(key: str, raw: dict[str, Any]) -> dict[str, Any] | None:
+    item_id = str(raw.get("id") or key or "").strip()
+    if not item_id:
+        return None
+    severity = normalize_severity(raw.get("severity"))
+    expires_at = raw.get("expires_at")
+    if expires_at is not None:
+        try:
+            expires_at = _coerce_expires_at(expires_at)
+        except ValueError:
+            expires_at = None
+    notify_value = raw.get("notify")
+    if notify_value is None:
+        notify_value = severity in URGENT_SEVERITIES
+    return {
+        "id": item_id,
+        "category": normalize_category(raw.get("category")),
+        "title": str(raw.get("title") or item_id).strip()[:MAX_STORED_TEXT_CHARS],
+        "detail": str(raw.get("detail") or "").strip()[:MAX_STORED_TEXT_CHARS],
+        "url": normalize_url(raw.get("url")),
+        "severity": severity,
+        "source": str(raw.get("source") or "external").strip()[:120],
+        "updated_at": str(raw.get("updated_at") or "") or None,
+        "expires_at": expires_at,
+        "notify": _parse_bool(notify_value, severity in URGENT_SEVERITIES),
+        "created_at": str(raw.get("created_at") or "") or None,
+        "alerted_at": str(raw.get("alerted_at") or "") or None,
+        "alerted_fingerprint": str(raw.get("alerted_fingerprint") or "") or None,
+    }
+
+
+def _load_state(path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return _empty_state()
+    except (OSError, ValueError) as error:
+        log(f"attention: cannot read {path}: {error}")
+        return _empty_state()
+    if not isinstance(raw, dict):
+        return _empty_state()
+    raw_items = raw.get("items")
+    items: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_items, dict):
+        for key, value in raw_items.items():
+            if not isinstance(value, dict):
+                continue
+            item = _normalize_loaded_item(str(key), value)
+            if item is not None:
+                items[item["id"]] = item
+    elif isinstance(raw_items, list):
+        for value in raw_items:
+            if not isinstance(value, dict):
+                continue
+            item = _normalize_loaded_item(str(value.get("id") or ""), value)
+            if item is not None:
+                items[item["id"]] = item
+    return {
+        "version": STATE_VERSION,
+        "updated_at": (
+            raw.get("updated_at")
+            if isinstance(raw.get("updated_at"), str)
+            else None
+        ),
+        "items": items,
+    }
+
+
+def _save_state(path: Path, state: dict[str, Any]) -> None:
+    atomic_write_json(path, state)
+
+
+def _is_expired(item: dict[str, Any], now_dt: datetime) -> bool:
+    expires = parse_datetime(item.get("expires_at"))
+    if expires is None:
+        return False
+    return expires.astimezone(timezone.utc) <= now_dt
+
+
+def _prune_expired_locked(
+    state: dict[str, Any], now_dt: datetime
+) -> int:
+    items = state.get("items")
+    if not isinstance(items, dict):
+        return 0
+    expired = [
+        item_id
+        for item_id, item in items.items()
+        if isinstance(item, dict) and _is_expired(item, now_dt)
+    ]
+    for item_id in expired:
+        items.pop(item_id, None)
+    return len(expired)
+
+
+def _normalize_item(
+    data: dict[str, Any],
+    *,
+    existing: dict[str, Any] | None,
+    now_dt: datetime,
+    ttl: float | int | None = None,
+) -> dict[str, Any]:
+    item_id = str(data.get("id") or "").strip()
+    if not item_id:
+        raise ValueError("attention item id is required")
+    if len(item_id) > 200:
+        raise ValueError("attention item id is too long")
+    severity = normalize_severity(
+        data.get("severity")
+        if "severity" in data
+        else (existing or {}).get("severity", "normal")
+    )
+    if "notify" in data and data.get("notify") is not None:
+        notify_flag = _parse_bool(data.get("notify"), severity in URGENT_SEVERITIES)
+    elif existing is not None:
+        notify_flag = _parse_bool(
+            existing.get("notify"), severity in URGENT_SEVERITIES
+        )
+    else:
+        notify_flag = severity in URGENT_SEVERITIES
+
+    if "expires_at" in data and data.get("expires_at") not in (None, ""):
+        expires_at = _coerce_expires_at(data.get("expires_at"))
+    elif ttl is not None:
+        seconds = max(1.0, min(float(ttl), float(MAX_TTL_SECONDS)))
+        expires_at = _iso(now_dt + timedelta(seconds=seconds))
+    elif "expires_at" in data:
+        expires_at = None
+    elif existing is not None:
+        expires_at = existing.get("expires_at")
+    else:
+        expires_at = None
+
+    detail = str(
+        data.get("detail")
+        if "detail" in data
+        else (existing or {}).get("detail", "")
+    ).strip()[:MAX_STORED_TEXT_CHARS]
+    title = str(
+        data.get("title")
+        if "title" in data
+        else (existing or {}).get("title", "")
+    ).strip()
+    if not title:
+        first_line = next(
+            (line.strip() for line in detail.splitlines() if line.strip()), ""
+        )
+        title = first_line or item_id
+    title = title[:MAX_STORED_TEXT_CHARS]
+    url = normalize_url(
+        data.get("url")
+        if "url" in data
+        else (existing or {}).get("url", "")
+    )
+    category = normalize_category(
+        data.get("category")
+        if "category" in data
+        else (existing or {}).get("category", "Updates")
+    )
+    source = str(
+        data.get("source")
+        if "source" in data
+        else (existing or {}).get("source", "external")
+    ).strip()[:120] or "external"
+    return {
+        "id": item_id,
+        "category": category,
+        "title": title,
+        "detail": detail,
+        "url": url,
+        "severity": severity,
+        "source": source,
+        "updated_at": _iso(now_dt),
+        "expires_at": expires_at,
+        "notify": notify_flag,
+        "created_at": (
+            existing.get("created_at")
+            if existing is not None and existing.get("created_at")
+            else _iso(now_dt)
+        ),
+        "alerted_at": (
+            existing.get("alerted_at") if existing is not None else None
+        ),
+        "alerted_fingerprint": (
+            existing.get("alerted_fingerprint")
+            if existing is not None
+            else None
+        ),
+    }
+
+
+def _content_key(item: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        normalize_category(item.get("category")),
+        str(item.get("title") or ""),
+        str(item.get("detail") or ""),
+        normalize_url(item.get("url")),
+        normalize_severity(item.get("severity")),
+        str(item.get("source") or ""),
+        item.get("expires_at"),
+        bool(item.get("notify")),
+    )
+
+
+def item_fingerprint(item: dict[str, Any]) -> str:
+    """Stable alert dedupe fingerprint for an attention item.
+
+    Volatile fields such as ``detail`` (for example a changing credit balance),
+    ``updated_at`` and ``expires_at`` are intentionally excluded so refreshing
+    an active item never causes a duplicate urgent alert.
+    """
+    payload = {
+        "id": str(item.get("id") or ""),
+        "category": normalize_category(item.get("category")),
+        "title": str(item.get("title") or "").strip(),
+        "url": normalize_url(item.get("url")),
+        "severity": normalize_severity(item.get("severity")),
+        "notify": bool(item.get("notify")),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
+
+
+def upsert_item(
+    item: dict[str, Any] | None = None,
+    *,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    now: Any = None,
+    ttl: float | int | None = None,
+    **fields: Any,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    if item is not None:
+        if not isinstance(item, dict):
+            raise TypeError("attention item must be a dict")
+        data.update(item)
+    data.update(fields)
+    path = store_path(state_dir, state_file)
+    now_dt = _as_datetime(now)
+    with _file_lock(path):
+        state = _load_state(path)
+        _prune_expired_locked(state, now_dt)
+        item_id = str(data.get("id") or "").strip()
+        existing = state["items"].get(item_id) if item_id else None
+        normalized = _normalize_item(
+            data, existing=existing, now_dt=now_dt, ttl=ttl
+        )
+        state["items"][normalized["id"]] = normalized
+        state["updated_at"] = _iso(now_dt)
+        _save_state(path, state)
+    return normalized
+
+
+publish_item = upsert_item
+add_item = upsert_item
+
+
+def get_item(
+    item_id: str,
+    *,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    now: Any = None,
+) -> dict[str, Any] | None:
+    path = store_path(state_dir, state_file)
+    now_dt = _as_datetime(now)
+    with _file_lock(path):
+        state = _load_state(path)
+        removed = _prune_expired_locked(state, now_dt)
+        if removed:
+            state["updated_at"] = _iso(now_dt)
+            _save_state(path, state)
+        item = state["items"].get(str(item_id))
+        return dict(item) if item is not None else None
+
+
+def _sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
+    category = normalize_category(item.get("category"))
+    try:
+        order = CATEGORY_ORDER.index(category)
+    except ValueError:
+        order = len(CATEGORY_ORDER)
+    severity = normalize_severity(item.get("severity"))
+    return (
+        order,
+        category.lower(),
+        _SEVERITY_RANK.get(severity, 9),
+        str(item.get("title") or "").lower(),
+        str(item.get("id") or ""),
+    )
+
+
+def active_items(
+    *,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    now: Any = None,
+) -> list[dict[str, Any]]:
+    path = store_path(state_dir, state_file)
+    now_dt = _as_datetime(now)
+    with _file_lock(path):
+        state = _load_state(path)
+        removed = _prune_expired_locked(state, now_dt)
+        if removed:
+            state["updated_at"] = _iso(now_dt)
+            _save_state(path, state)
+        items = [dict(item) for item in state["items"].values()]
+    items.sort(key=_sort_key)
+    return items
+
+
+def resolve_item(
+    item_id: str,
+    *,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    now: Any = None,
+) -> bool:
+    target = str(item_id or "").strip()
+    if not target:
+        return False
+    path = store_path(state_dir, state_file)
+    now_dt = _as_datetime(now)
+    with _file_lock(path):
+        state = _load_state(path)
+        removed = _prune_expired_locked(state, now_dt)
+        removed_item = state["items"].pop(target, None) is not None
+        if removed_item or removed:
+            state["updated_at"] = _iso(now_dt)
+            _save_state(path, state)
+    return removed_item
+
+
+remove_item = resolve_item
+
+
+def clear_items(
+    *,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    source: str | None = None,
+    category: str | None = None,
+    prefix: str | None = None,
+    item_id: str | None = None,
+    now: Any = None,
+) -> int:
+    path = store_path(state_dir, state_file)
+    now_dt = _as_datetime(now)
+    source_filter = str(source).strip() if source else ""
+    category_filter = normalize_category(category) if category else ""
+    prefix_filter = str(prefix or "")
+    id_filter = str(item_id or "")
+    with _file_lock(path):
+        state = _load_state(path)
+        _prune_expired_locked(state, now_dt)
+        to_remove: list[str] = []
+        for key, item in state["items"].items():
+            item_source = str(item.get("source") or "")
+            if id_filter and item["id"] != id_filter:
+                continue
+            if source_filter and not (
+                item_source == source_filter
+                or item_source.startswith(source_filter.rstrip(":") + ":")
+            ):
+                continue
+            if category_filter and normalize_category(item.get("category")) != category_filter:
+                continue
+            if prefix_filter and not item["id"].startswith(prefix_filter):
+                continue
+            to_remove.append(key)
+        for key in to_remove:
+            state["items"].pop(key, None)
+        if to_remove or state.get("updated_at") is None:
+            state["updated_at"] = _iso(now_dt)
+            _save_state(path, state)
+    return len(to_remove)
+
+
+def reconcile_source(
+    source: str,
+    items: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    now: Any = None,
+) -> dict[str, int]:
+    """Make active items for ``source`` match ``items`` exactly."""
+    source_name = str(source or "").strip()
+    if not source_name:
+        raise ValueError("source is required for reconcile")
+    path = store_path(state_dir, state_file)
+    now_dt = _as_datetime(now)
+    prepared: dict[str, dict[str, Any]] = {}
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        data = dict(raw)
+        data.setdefault("source", source_name)
+        item_id = str(data.get("id") or "").strip()
+        if not item_id:
+            continue
+        prepared[item_id] = data
+    with _file_lock(path):
+        state = _load_state(path)
+        _prune_expired_locked(state, now_dt)
+        existing_source = {
+            item_id: item
+            for item_id, item in state["items"].items()
+            if str(item.get("source") or "") == source_name
+        }
+        removed_ids = [
+            item_id
+            for item_id in existing_source
+            if item_id not in prepared
+        ]
+        for item_id in removed_ids:
+            state["items"].pop(item_id, None)
+        added = 0
+        updated = 0
+        for item_id, data in prepared.items():
+            existing = state["items"].get(item_id)
+            normalized = _normalize_item(
+                data, existing=existing, now_dt=now_dt
+            )
+            if existing is None:
+                added += 1
+            elif _content_key(existing) != _content_key(normalized):
+                updated += 1
+            state["items"][item_id] = normalized
+        state["updated_at"] = _iso(now_dt)
+        _save_state(path, state)
+        active_total = len(state["items"])
+    return {
+        "added": added,
+        "updated": updated,
+        "removed": len(removed_ids),
+        "count": len(prepared),
+        "active_total": active_total,
+    }
+
+
+def mark_alerted(
+    item_id: str,
+    fingerprint: str | None = None,
+    *,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    now: Any = None,
+) -> bool:
+    target = str(item_id or "").strip()
+    if not target:
+        return False
+    path = store_path(state_dir, state_file)
+    now_dt = _as_datetime(now)
+    with _file_lock(path):
+        state = _load_state(path)
+        _prune_expired_locked(state, now_dt)
+        item = state["items"].get(target)
+        if item is None:
+            return False
+        item["alerted_fingerprint"] = str(
+            fingerprint or item_fingerprint(item)
+        )
+        item["alerted_at"] = _iso(now_dt)
+        item["updated_at"] = _iso(now_dt)
+        state["updated_at"] = _iso(now_dt)
+        _save_state(path, state)
+    return True
+
+
+def pending_alert_items(
+    items: list[dict[str, Any]] | None = None,
+    *,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    now: Any = None,
+) -> list[dict[str, Any]]:
+    if items is None:
+        items = active_items(state_dir=state_dir, state_file=state_file, now=now)
+    pending = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if not _parse_bool(item.get("notify"), False):
+            continue
+        if normalize_severity(item.get("severity")) not in URGENT_SEVERITIES:
+            continue
+        if item.get("alerted_fingerprint") == item_fingerprint(item):
+            continue
+        pending.append(dict(item))
+    pending.sort(
+        key=lambda item: (
+            _SEVERITY_RANK.get(normalize_severity(item.get("severity")), 9),
+            _sort_key(item),
+        )
+    )
+    return pending
+
+
+def prune_expired(
+    *,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    now: Any = None,
+) -> int:
+    path = store_path(state_dir, state_file)
+    now_dt = _as_datetime(now)
+    with _file_lock(path):
+        state = _load_state(path)
+        removed = _prune_expired_locked(state, now_dt)
+        if removed:
+            state["updated_at"] = _iso(now_dt)
+            _save_state(path, state)
+    return removed
+
+
+# -- rendering ---------------------------------------------------------------
+
+
+def utf16_len(text: str) -> int:
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def html_to_plain_text(html_text: str) -> str:
+    without_tags = re.sub(
+        r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^>]*)?>", "", html_text or ""
+    )
+    return html.unescape(without_tags)
+
+
+def _truncate_raw(value: Any, limit: int) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _render_item(
+    item: dict[str, Any],
+    *,
+    title_limit: int,
+    detail_limit: int,
+    url_limit: int,
+) -> str:
+    title = html.escape(
+        _truncate_raw(item.get("title") or item.get("id") or "Item", title_limit),
+        quote=False,
+    )
+    severity = normalize_severity(item.get("severity"))
+    label = _SEVERITY_LABELS.get(severity, "")
+    detail_raw = _truncate_raw(item.get("detail"), detail_limit) if detail_limit > 0 else ""
+    detail = html.escape(detail_raw, quote=False) if detail_raw else ""
+    parts: list[str] = []
+    if label:
+        parts.append(label)
+    if detail:
+        parts.append(detail)
+    url = normalize_url(item.get("url"))
+    if url and url_limit > 0 and len(url) <= url_limit:
+        parts.append(
+            f'<a href="{html.escape(url, quote=True)}">Open</a>'
+        )
+    line = f"• <b>{title}</b>"
+    if parts:
+        line += "\n  " + " · ".join(parts)
+    return line
+
+
+def _compose_dashboard(
+    ordered_items: list[dict[str, Any]],
+    *,
+    title_limit: int,
+    detail_limit: int,
+    url_limit: int,
+    marker: str = "",
+) -> str:
+    if not ordered_items:
+        return QUIET_MESSAGE if not marker else marker
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in ordered_items:
+        category = normalize_category(item.get("category"))
+        groups.setdefault(category, []).append(item)
+    blocks = [
+        f"<b>{DASHBOARD_HEADER}</b> · {len(ordered_items)} item"
+        f"{'s' if len(ordered_items) != 1 else ''}"
+    ]
+    for category, group_items in groups.items():
+        lines = [
+            f"<b>{html.escape(category, quote=False)} ({len(group_items)})</b>"
+        ]
+        lines.extend(
+            _render_item(
+                item,
+                title_limit=title_limit,
+                detail_limit=detail_limit,
+                url_limit=url_limit,
+            )
+            for item in group_items
+        )
+        blocks.append("\n".join(lines))
+    if marker:
+        blocks.append(html.escape(marker, quote=False))
+    return "\n\n".join(blocks)
+
+
+def _ordered_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    valid = [item for item in items if isinstance(item, dict) and item.get("id")]
+    return sorted(valid, key=_sort_key)
+
+
+def render_dashboard_body(
+    items: list[dict[str, Any]],
+    *,
+    max_chars: int = DASHBOARD_MAX_CHARS - TIMESTAMP_RESERVE,
+) -> str:
+    ordered = _ordered_items(items)
+    if not ordered:
+        return QUIET_MESSAGE
+    limits = (
+        (MAX_TITLE_CHARS, MAX_DETAIL_CHARS, MAX_URL_CHARS),
+        (120, 160, 320),
+        (90, 110, 220),
+        (70, 80, 140),
+        (50, 60, 100),
+    )
+    for title_limit, detail_limit, url_limit in limits:
+        body = _compose_dashboard(
+            ordered,
+            title_limit=title_limit,
+            detail_limit=detail_limit,
+            url_limit=url_limit,
+        )
+        if utf16_len(body) <= max_chars:
+            return body
+    total = len(ordered)
+    for keep in range(total - 1, 0, -1):
+        omitted = total - keep
+        marker = f"…and {omitted} more item{'s' if omitted != 1 else ''}"
+        body = _compose_dashboard(
+            ordered[:keep],
+            title_limit=50,
+            detail_limit=60,
+            url_limit=100,
+            marker=marker,
+        )
+        if utf16_len(body) <= max_chars:
+            return body
+    for title_limit, detail_limit, url_limit in (
+        (50, 60, 100),
+        (40, 40, 80),
+        (30, 20, 0),
+        (20, 0, 0),
+    ):
+        body = _compose_dashboard(
+            [ordered[0]],
+            title_limit=title_limit,
+            detail_limit=detail_limit,
+            url_limit=url_limit,
+        )
+        if utf16_len(body) <= max_chars:
+            return body
+    fallback = f"<b>{DASHBOARD_HEADER}</b> · {total} item{'s' if total != 1 else ''}"
+    return fallback[: max(1, max_chars)]
+
+
+def dashboard_content_hash(
+    items: list[dict[str, Any]],
+    *,
+    max_chars: int = DASHBOARD_MAX_CHARS,
+) -> str:
+    body = render_dashboard_body(
+        items, max_chars=max(32, max_chars - TIMESTAMP_RESERVE)
+    )
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+content_hash = dashboard_content_hash
+
+
+def format_updated_timestamp(now: Any = None) -> str:
+    moment = _as_datetime(now).astimezone(timezone.utc)
+    return f"Updated {moment:%Y-%m-%d %H:%M} UTC"
+
+
+def render_dashboard_html(
+    items: list[dict[str, Any]],
+    *,
+    now: Any = None,
+    max_chars: int = DASHBOARD_MAX_CHARS,
+) -> str:
+    body_limit = max(32, max_chars - TIMESTAMP_RESERVE)
+    body = render_dashboard_body(items, max_chars=body_limit)
+    stamp = html.escape(format_updated_timestamp(now), quote=False)
+    footer = f"<i>{stamp}</i>"
+    separator = "\n" if body == QUIET_MESSAGE else "\n\n"
+    rendered = body + separator + footer
+    if utf16_len(rendered) > max_chars:
+        body = render_dashboard_body(items, max_chars=max(32, body_limit - 32))
+        separator = "\n" if body == QUIET_MESSAGE else "\n\n"
+        rendered = body + separator + footer
+    return rendered
+
+
+def render_dashboard_text(
+    items: list[dict[str, Any]],
+    *,
+    now: Any = None,
+) -> str:
+    return html_to_plain_text(render_dashboard_html(items, now=now))
+
+
+def render_alert_html(item: dict[str, Any], *, max_chars: int = 1000) -> str:
+    severity = normalize_severity(item.get("severity"))
+    label = _SEVERITY_LABELS.get(severity, "Attention") or "Attention"
+    title = html.escape(
+        _truncate_raw(item.get("title") or "Needs attention", 180),
+        quote=False,
+    )
+    lines = [f"<b>{label}: {title}</b>"]
+    detail = _truncate_raw(item.get("detail"), 600)
+    if detail:
+        lines.append(html.escape(detail, quote=False))
+    url = normalize_url(item.get("url"))
+    if url and len(url) <= 800:
+        lines.append(f'<a href="{html.escape(url, quote=True)}">Open</a>')
+    rendered = "\n".join(lines)
+    if utf16_len(rendered) > max_chars:
+        lines = [
+            f"<b>{label}: "
+            f"{html.escape(_truncate_raw(item.get('title'), 120), quote=False)}</b>"
+        ]
+        rendered = "\n".join(lines)
+    return rendered
+
+
+# -- source-backed tracker collector ---------------------------------------
+
+
+_LOGIN_GATE_RE = re.compile(
+    r"\b(?:login|log\s+in|sign\s+in|signin|session|expired|re-?auth)\b",
+    re.IGNORECASE,
+)
+_VERIFY_GATE_RE = re.compile(
+    r"\b(?:verify|verification)\b.*\b(?:id|identity)\b", re.IGNORECASE
+)
+
+
+def tracker_attention_items(
+    board: dict[str, Any] | None,
+    *,
+    public_url: str = DEFAULT_TRACKER_PUBLIC_URL,
+) -> list[dict[str, Any]]:
+    """Translate a bug-tracker ``/api/board`` payload into attention items."""
+    if not isinstance(board, dict):
+        return []
+    base = str(public_url or DEFAULT_TRACKER_PUBLIC_URL).rstrip("/")
+    items: list[dict[str, Any]] = []
+
+    portals = {
+        str(portal.get("id")): portal
+        for portal in (board.get("portals") or [])
+        if isinstance(portal, dict) and portal.get("id")
+    }
+
+    for bug in board.get("bugs") or []:
+        if not isinstance(bug, dict) or bug.get("stage") != "approve":
+            continue
+        bug_id = bug.get("id")
+        if bug_id is None:
+            continue
+        portal = portals.get(str(bug.get("portal") or "")) or {}
+        portal_url = normalize_url(portal.get("url"))
+        bug_url = (
+            normalize_url(bug.get("portal_url"))
+            or normalize_url(bug.get("review_url"))
+            or normalize_url(bug.get("report_url"))
+            or portal_url
+            or f"{base}/#{bug_id}"
+        )
+        details: list[str] = []
+        program = str(bug.get("program") or "").strip()
+        if program:
+            details.append(program)
+        pay = bug.get("pay_usd")
+        if isinstance(pay, (int, float)) and pay > 0:
+            details.append(f"${pay:,.0f} estimated")
+        chance = bug.get("chance")
+        if isinstance(chance, (int, float)):
+            details.append(f"{chance:g}% chance")
+        if bug.get("weak"):
+            details.append("weak score")
+        title = _truncate_raw(bug.get("title") or f"Bounty #{bug_id}", 120)
+        items.append(
+            {
+                "id": f"bounty-approval-{bug_id}",
+                "category": "Approvals / Bounty",
+                "title": f"Approval needed: Bounty #{bug_id}",
+                "detail": " · ".join(details) or title,
+                "url": bug_url,
+                "severity": "urgent",
+                "source": "bug_tracker",
+                "notify": True,
+            }
+        )
+
+    for portal_id, portal in portals.items():
+        reason = str(portal.get("reason") or "").strip()
+        if not reason:
+            continue
+        url = normalize_url(portal.get("url")) or f"{base}/"
+        portal_name = str(portal.get("name") or portal_id).strip()
+        if _LOGIN_GATE_RE.search(reason):
+            items.append(
+                {
+                    "id": f"portal-login-{portal_id}",
+                    "category": "Logins / Human Gates",
+                    "title": f"Sign in to {portal_name}",
+                    "detail": reason,
+                    "url": url,
+                    "severity": "urgent",
+                    "source": "bug_tracker",
+                    "notify": True,
+                }
+            )
+        elif _VERIFY_GATE_RE.search(reason):
+            items.append(
+                {
+                    "id": f"portal-verify-{portal_id}",
+                    "category": "Logins / Human Gates",
+                    "title": f"Verify ID for {portal_name}",
+                    "detail": reason,
+                    "url": url,
+                    "severity": "urgent",
+                    "source": "bug_tracker",
+                    "notify": True,
+                }
+            )
+    return items
+
+
+def fetch_tracker_board(url: str, *, timeout: float = 15.0) -> dict[str, Any]:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "telegram-assistant/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise RuntimeError(f"tracker fetch failed: {error}") from error
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise RuntimeError("tracker returned invalid JSON") from error
+    if not isinstance(data, dict):
+        raise RuntimeError("tracker returned unexpected payload")
+    return data
+
+
+def sync_tracker_attention(
+    board_url: str,
+    *,
+    public_url: str = DEFAULT_TRACKER_PUBLIC_URL,
+    state_dir: Path | str | None = None,
+    state_file: Path | str | None = None,
+    now: Any = None,
+    board: dict[str, Any] | None = None,
+    timeout: float = 15.0,
+) -> dict[str, int]:
+    payload = (
+        board
+        if board is not None
+        else fetch_tracker_board(board_url, timeout=timeout)
+    )
+    items = tracker_attention_items(payload, public_url=public_url)
+    return reconcile_source(
+        "bug_tracker",
+        items,
+        state_dir=state_dir,
+        state_file=state_file,
+        now=now,
+    )
+
+
+class AttentionStore:
+    """Small thread-safe facade over the shared attention JSON file."""
+
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+        self._lock = threading.RLock()
+
+    def active_items(self, *, now: Any = None) -> list[dict[str, Any]]:
+        with self._lock:
+            return active_items(state_file=self.path, now=now)
+
+    def upsert(
+        self,
+        item: dict[str, Any] | None = None,
+        *,
+        now: Any = None,
+        ttl: float | int | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return upsert_item(
+                item,
+                state_file=self.path,
+                now=now,
+                ttl=ttl,
+                **fields,
+            )
+
+    def resolve(self, item_id: str, *, now: Any = None) -> bool:
+        with self._lock:
+            return resolve_item(item_id, state_file=self.path, now=now)
+
+    def clear(self, *, now: Any = None, **kwargs: Any) -> int:
+        with self._lock:
+            return clear_items(state_file=self.path, now=now, **kwargs)
+
+    def reconcile(
+        self,
+        source: str,
+        items: list[dict[str, Any]],
+        *,
+        now: Any = None,
+    ) -> dict[str, int]:
+        with self._lock:
+            return reconcile_source(
+                source, items, state_file=self.path, now=now
+            )
+
+    def pending_alerts(
+        self,
+        items: list[dict[str, Any]] | None = None,
+        *,
+        now: Any = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            return pending_alert_items(
+                items, state_file=self.path, now=now
+            )
+
+    def mark_alerted(
+        self,
+        item_id: str,
+        fingerprint: str | None = None,
+        *,
+        now: Any = None,
+    ) -> bool:
+        with self._lock:
+            return mark_alerted(
+                item_id,
+                fingerprint,
+                state_file=self.path,
+                now=now,
+            )
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "items": active_items(state_file=self.path),
+        }
+
+
+# -- CLI --------------------------------------------------------------------
+
+
+def _add_state_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--state-dir", default=None)
+    parser.add_argument("--state-file", default=None)
+    parser.add_argument("--json", action="store_true")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Manage the shared attention-item store."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    upsert = sub.add_parser("upsert", aliases=["add", "set"])
+    upsert.add_argument("--id", required=True)
+    upsert.add_argument("--category", default=None)
+    upsert.add_argument("--title", default=None)
+    upsert.add_argument("--detail", default=None)
+    upsert.add_argument("--url", default=None)
+    upsert.add_argument("--severity", "--priority", dest="severity", default=None)
+    upsert.add_argument("--source", default=None)
+    upsert.add_argument("--expires-at", default=None)
+    upsert.add_argument("--ttl", type=float, default=None)
+    upsert.add_argument("--notify", dest="notify", action="store_true", default=None)
+    upsert.add_argument("--no-notify", dest="notify", action="store_false")
+    upsert.add_argument("--now", default=None)
+    _add_state_args(upsert)
+
+    resolve = sub.add_parser("resolve")
+    resolve.add_argument("--id", required=True)
+    resolve.add_argument("--now", default=None)
+    _add_state_args(resolve)
+
+    clear = sub.add_parser("clear")
+    clear.add_argument("--id", default=None)
+    clear.add_argument("--source", default=None)
+    clear.add_argument("--category", default=None)
+    clear.add_argument("--prefix", default=None)
+    clear.add_argument("--all", dest="clear_all", action="store_true")
+    clear.add_argument("--now", default=None)
+    _add_state_args(clear)
+
+    list_parser = sub.add_parser("list")
+    list_parser.add_argument("--now", default=None)
+    _add_state_args(list_parser)
+
+    render = sub.add_parser("render")
+    render.add_argument("--now", default=None)
+    render.add_argument("--plain", action="store_true")
+    _add_state_args(render)
+
+    notify = sub.add_parser("notify")
+    notify.add_argument("text", nargs="*")
+    notify.add_argument("--priority", "--severity", dest="priority", default=None)
+    notify.add_argument("--category", default=None)
+    notify.add_argument("--title", default=None)
+    notify.add_argument("--detail", default=None)
+    notify.add_argument("--url", default=None)
+    notify.add_argument("--id", default=None)
+    notify.add_argument("--source", default=None)
+    notify.add_argument("--expires-at", default=None)
+    notify.add_argument("--ttl", type=float, default=None)
+    notify.add_argument("--notify", dest="notify", action="store_true", default=None)
+    notify.add_argument("--no-notify", dest="notify", action="store_false")
+    notify.add_argument("--resolve", action="store_true")
+    notify.add_argument("--clear", action="store_true")
+    notify.add_argument("--force", action="store_true")
+    notify.add_argument("--dry-run", action="store_true")
+    notify.add_argument("--now", default=None)
+    _add_state_args(notify)
+    return parser
+
+
+def _notify_item_id(source: str, text: str) -> str:
+    digest = hashlib.sha256(f"{source}:{text}".encode("utf-8")).hexdigest()[:12]
+    return f"notify-{digest}"
+
+
+def _cli_notify(args: argparse.Namespace) -> int:
+    text = " ".join(args.text).strip()
+    if not text and not sys.stdin.isatty():
+        try:
+            text = sys.stdin.read().strip()
+        except OSError:
+            text = ""
+    if not text and not args.title:
+        print("attention: notification text is required", file=sys.stderr)
+        return 2
+    priority = (
+        args.priority
+        or os.environ.get("ASSISTANT_NOTIFY_PRIORITY")
+        or "normal"
+    )
+    severity = normalize_severity(priority)
+    source = (
+        args.source
+        or os.environ.get("ASSISTANT_NOTIFY_SOURCE")
+        or "assistant-notify"
+    )
+    item_id = (
+        args.id
+        or os.environ.get("ASSISTANT_NOTIFY_ID")
+        or _notify_item_id(source, text or args.title or "")
+    )
+    if args.clear:
+        count = clear_items(
+            source=(
+                args.source
+                or os.environ.get("ASSISTANT_NOTIFY_SOURCE")
+                or "assistant-notify"
+            ),
+            category=args.category
+            or os.environ.get("ASSISTANT_NOTIFY_CATEGORY"),
+            item_id=args.id or os.environ.get("ASSISTANT_NOTIFY_ID"),
+            state_dir=args.state_dir,
+            state_file=args.state_file,
+            now=args.now,
+        )
+        if args.json:
+            print(json.dumps({"cleared": count}, sort_keys=True))
+        return 0
+    if args.resolve:
+        resolved = resolve_item(
+            item_id,
+            state_dir=args.state_dir,
+            state_file=args.state_file,
+            now=args.now,
+        )
+        if args.json:
+            print(json.dumps({"resolved": resolved, "id": item_id}, sort_keys=True))
+        return 0
+    if (
+        not args.force
+        and severity not in URGENT_SEVERITIES
+        and is_routine_status_text(text)
+    ):
+        if args.json:
+            print(
+                json.dumps(
+                    {"suppressed": True, "reason": "routine_status"},
+                    sort_keys=True,
+                )
+            )
+        return 0
+    title = args.title or os.environ.get("ASSISTANT_NOTIFY_TITLE")
+    if not title:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        title = lines[0] if lines else item_id
+        if args.detail is None and len(lines) > 1:
+            detail = "\n".join(lines[1:])
+        else:
+            detail = ""
+    else:
+        detail = ""
+    detail = (
+        args.detail
+        if args.detail is not None
+        else (os.environ.get("ASSISTANT_NOTIFY_DETAIL") or detail)
+    )
+    category = (
+        args.category
+        or os.environ.get("ASSISTANT_NOTIFY_CATEGORY")
+        or "Updates"
+    )
+    url = args.url or os.environ.get("ASSISTANT_NOTIFY_URL") or ""
+    notify_flag = args.notify
+    if notify_flag is None:
+        env_push = os.environ.get("ASSISTANT_NOTIFY_PUSH")
+        if env_push is None:
+            env_push = os.environ.get("ASSISTANT_NOTIFY_ALERT")
+        if env_push is not None:
+            notify_flag = _parse_bool(env_push, severity in URGENT_SEVERITIES)
+        else:
+            notify_flag = severity in URGENT_SEVERITIES
+    expires_at = args.expires_at or os.environ.get("ASSISTANT_NOTIFY_EXPIRES_AT")
+    ttl = args.ttl
+    if ttl is None and expires_at is None:
+        env_ttl = (
+            os.environ.get("ASSISTANT_NOTIFY_TTL")
+            or os.environ.get("ASSISTANT_NOTIFY_TTL_SECONDS")
+            or "86400"
+        )
+        try:
+            ttl = float(env_ttl)
+        except ValueError:
+            ttl = 86400.0
+    item = {
+        "id": item_id,
+        "category": category,
+        "title": title[:MAX_TITLE_CHARS],
+        "detail": detail,
+        "url": url,
+        "severity": severity,
+        "source": source,
+        "expires_at": expires_at,
+        "notify": bool(notify_flag),
+    }
+    if args.dry_run:
+        print(json.dumps(item, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    saved = upsert_item(
+        item,
+        state_dir=args.state_dir,
+        state_file=args.state_file,
+        now=args.now,
+        ttl=ttl if expires_at is None else None,
+    )
+    if args.json:
+        print(json.dumps(saved, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    command = args.command
+    if command == "notify":
+        return _cli_notify(args)
+    if command in {"upsert", "add", "set"}:
+        data: dict[str, Any] = {"id": args.id}
+        for field in (
+            "category",
+            "title",
+            "detail",
+            "url",
+            "severity",
+            "source",
+            "expires_at",
+        ):
+            value = getattr(args, field, None)
+            if value is not None:
+                data[field] = value
+        if args.notify is not None:
+            data["notify"] = args.notify
+        saved = upsert_item(
+            data,
+            state_dir=args.state_dir,
+            state_file=args.state_file,
+            now=args.now,
+            ttl=args.ttl,
+        )
+        if args.json:
+            print(json.dumps(saved, ensure_ascii=False, sort_keys=True))
+        return 0
+    if command == "resolve":
+        removed = resolve_item(
+            args.id,
+            state_dir=args.state_dir,
+            state_file=args.state_file,
+            now=args.now,
+        )
+        if args.json:
+            print(json.dumps({"resolved": removed, "id": args.id}, sort_keys=True))
+        return 0
+    if command == "clear":
+        removed = clear_items(
+            source=args.source,
+            category=args.category,
+            prefix=args.prefix,
+            item_id=args.id,
+            state_dir=args.state_dir,
+            state_file=args.state_file,
+            now=args.now,
+        )
+        if args.json:
+            print(json.dumps({"cleared": removed}, sort_keys=True))
+        return 0
+    if command == "list":
+        items = active_items(
+            state_dir=args.state_dir,
+            state_file=args.state_file,
+            now=args.now,
+        )
+        if args.json:
+            print(json.dumps(items, ensure_ascii=False, sort_keys=True))
+        else:
+            for item in items:
+                print(
+                    f"[{item['severity']}] {item['category']} — "
+                    f"{item['title']} ({item['id']})"
+                )
+        return 0
+    if command == "render":
+        items = active_items(
+            state_dir=args.state_dir,
+            state_file=args.state_file,
+            now=args.now,
+        )
+        rendered = (
+            render_dashboard_text(items, now=args.now)
+            if args.plain
+            else render_dashboard_html(items, now=args.now)
+        )
+        print(rendered)
+        return 0
+    parser.error(f"unknown command: {command}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import attention  # noqa: E402
 from assistant_common import (  # noqa: E402
     STATE_DIR,
     TIMEZONE,
@@ -22,7 +23,6 @@ from assistant_common import (  # noqa: E402
     http_get_json,
     load_json,
     log,
-    notify,
     parse_datetime,
     utc_now,
 )
@@ -37,6 +37,8 @@ DEFAULT_LON = float(os.environ.get("AURORA_LON", "6.1495"))
 KP_THRESHOLD = float(os.environ.get("AURORA_KP_THRESHOLD", "4"))
 CLOUD_THRESHOLD = float(os.environ.get("AURORA_CLOUD_THRESHOLD", "40"))
 COOLDOWN_MINUTES = int(os.environ.get("AURORA_COOLDOWN_MINUTES", "180"))
+AURORA_ATTENTION_SOURCE = "aurora"
+AURORA_ATTENTION_ID = "aurora-window"
 
 
 def solar_altitude(latitude: float, longitude: float, when: datetime) -> float:
@@ -150,7 +152,7 @@ def run_once(
     *,
     now: datetime | None = None,
     fetch_json=http_get_json,
-    notify_fn=notify,
+    notify_fn=None,
     dry_run: bool = False,
     latitude: float = DEFAULT_LAT,
     longitude: float = DEFAULT_LON,
@@ -206,11 +208,44 @@ def run_once(
         if state["kp_forecast"]:
             text += f"\nForecast max `{float(state['kp_forecast']):.1f}` next 12h."
         text += "\n> Look north."
+        ttl = max(60, COOLDOWN_MINUTES * 60)
+        attention_item = {
+            "id": AURORA_ATTENTION_ID,
+            "category": "Updates",
+            "title": f"Aurora window — Kp {float(state['kp']):.1f}",
+            "detail": (
+                f"{float(state['cloud']):.0f}% cloud · dark now"
+                + (
+                    f" · forecast max {float(state['kp_forecast']):.1f} next 12h"
+                    if state["kp_forecast"]
+                    else ""
+                )
+            ),
+            "url": "",
+            "severity": "normal",
+            "source": AURORA_ATTENTION_SOURCE,
+            "notify": False,
+        }
         if dry_run:
             print(f"[dry-run aurora] {text}")
             ok = True
         else:
-            ok = notify_fn(text, priority="urgent")
+            store_ok = True
+            try:
+                attention.upsert_item(
+                    attention_item,
+                    state_dir=STATE_DIR,
+                    now=current,
+                    ttl=ttl,
+                )
+            except Exception as error:
+                log(f"aurora attention upsert failed: {error}")
+                store_ok = False
+            if notify_fn is not None:
+                callback_ok = bool(notify_fn(text, priority="urgent"))
+                ok = store_ok and callback_ok
+            else:
+                ok = store_ok
         state["alert"] = bool(ok)
         if ok:
             atomic_write_json(
@@ -220,6 +255,15 @@ def run_once(
         else:
             state["errors"].append("notification failed")
     else:
+        if not dry_run:
+            try:
+                attention.resolve_item(
+                    AURORA_ATTENTION_ID,
+                    state_dir=STATE_DIR,
+                    now=current,
+                )
+            except Exception as error:
+                log(f"aurora attention resolve failed: {error}")
         log(f"aurora: {reason}")
     atomic_write_json(STATE_DIR / "aurora.json", state)
     return state

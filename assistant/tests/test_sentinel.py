@@ -90,12 +90,13 @@ class SentinelTests(unittest.TestCase):
             baseline=False,
             thread_notifications=True,
         )
-        self.assertEqual(stats["notified"], 1)
-        self.assertIn("Done", self.sent[-1][0])
-        self.assertIn("All done and tested", self.sent[-1][0])
-        self.assertEqual(self.sent[-1][1]["priority"], "normal")
+        self.assertEqual(stats["notified"], 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("Done", self.sent[0][0])
 
     def test_metadata_update_does_not_renotify_completed_run(self):
+        self.threads[0]["status"] = "waiting"
+        self.threads[0]["updatedAt"] = "2026-01-01T10:00:00Z"
         stats = t3_sentinel.run_once(
             db=self.db,
             query_fn=self.query,
@@ -116,7 +117,7 @@ class SentinelTests(unittest.TestCase):
         )
         self.assertEqual(stats["notified"], 0)
 
-        # A genuinely new run is a new completion and should notify once.
+        # A genuinely new run is a new waiting state and should notify once.
         self.threads[0]["latestRunId"] = "run-2"
         stats = t3_sentinel.run_once(
             db=self.db,

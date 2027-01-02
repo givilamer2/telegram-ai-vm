@@ -1,0 +1,922 @@
+import contextlib
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import assistant_common  # noqa: E402
+import attention  # noqa: E402
+import aurora_check  # noqa: E402
+import calendar_alerts  # noqa: E402
+import gcp_credits  # noqa: E402
+import healthcheck  # noqa: E402
+import horizon_news  # noqa: E402
+import t3_sentinel  # noqa: E402
+import watch_run  # noqa: E402
+
+
+class AttentionStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_upsert_resolve_clear_reconcile_and_permissions(self):
+        saved = attention.upsert_item(
+            {
+                "id": "low",
+                "category": "quota",
+                "title": "GCP credits low",
+                "detail": "<b>low</b>",
+                "url": "https://example.com/console",
+                "severity": "high",
+                "source": "test",
+                "notify": True,
+            },
+            state_dir=self.root,
+            ttl=60,
+        )
+        self.assertEqual(saved["category"], "Quota / Health Warnings")
+        self.assertEqual(saved["severity"], "urgent")
+        self.assertTrue(saved["notify"])
+        state_path = self.root / "attention.json"
+        self.assertTrue(state_path.exists())
+        self.assertEqual(os.stat(state_path).st_mode & 0o777, 0o600)
+        lock_path = self.root / "attention.json.lock"
+        self.assertEqual(os.stat(lock_path).st_mode & 0o777, 0o600)
+        self.assertEqual(len(attention.active_items(state_dir=self.root)), 1)
+        self.assertTrue(
+            attention.resolve_item("low", state_dir=self.root)
+        )
+        self.assertFalse(
+            attention.resolve_item("low", state_dir=self.root)
+        )
+        self.assertEqual(attention.active_items(state_dir=self.root), [])
+
+        attention.reconcile_source(
+            "source-a",
+            [
+                {"id": "a1", "title": "A1", "severity": "normal"},
+                {"id": "a2", "title": "A2", "severity": "normal"},
+            ],
+            state_dir=self.root,
+        )
+        attention.upsert_item(
+            {"id": "b1", "title": "B1", "source": "source-b"},
+            state_dir=self.root,
+        )
+        stats = attention.reconcile_source(
+            "source-a",
+            [{"id": "a2", "title": "A2 changed", "severity": "normal"}],
+            state_dir=self.root,
+        )
+        self.assertEqual(stats["added"], 0)
+        self.assertEqual(stats["updated"], 1)
+        self.assertEqual(stats["removed"], 1)
+        remaining = {item["id"] for item in attention.active_items(state_dir=self.root)}
+        self.assertEqual(remaining, {"a2", "b1"})
+        self.assertEqual(
+            attention.clear_items(source="source-a", state_dir=self.root), 1
+        )
+        self.assertEqual(
+            [item["id"] for item in attention.active_items(state_dir=self.root)],
+            ["b1"],
+        )
+
+        t0 = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        attention.upsert_item(
+            {"id": "short", "title": "Short lived", "source": "ttl"},
+            state_dir=self.root,
+            now=t0,
+            ttl=10,
+        )
+        self.assertEqual(len(attention.active_items(state_dir=self.root, now=t0)), 2)
+        self.assertEqual(
+            attention.active_items(
+                state_dir=self.root, now=t0 + timedelta(seconds=11)
+            ),
+            [{"id": "b1", "category": "Updates", "title": "B1", "detail": "",
+              "url": "", "severity": "normal", "source": "source-b",
+              "updated_at": attention.active_items(
+                  state_dir=self.root, now=t0 + timedelta(seconds=11)
+              )[0]["updated_at"], "expires_at": None, "notify": False,
+              "created_at": attention.active_items(
+                  state_dir=self.root, now=t0 + timedelta(seconds=11)
+              )[0]["created_at"], "alerted_at": None,
+              "alerted_fingerprint": None}],
+        )
+
+    def test_fingerprint_dedupe_and_pending_alerts(self):
+        item = attention.upsert_item(
+            {
+                "id": "urgent",
+                "category": "Quota / Health Warnings",
+                "title": "GCP credits low",
+                "detail": "$40 left",
+                "severity": "urgent",
+                "notify": True,
+                "source": "test",
+            },
+            state_dir=self.root,
+        )
+        fingerprint = attention.item_fingerprint(item)
+        self.assertEqual(
+            len(attention.pending_alert_items(state_dir=self.root)), 1
+        )
+        attention.upsert_item(
+            {"id": "urgent", "detail": "$39 left"},
+            state_dir=self.root,
+            ttl=3600,
+        )
+        self.assertEqual(
+            attention.item_fingerprint(
+                attention.get_item("urgent", state_dir=self.root)
+            ),
+            fingerprint,
+        )
+        self.assertTrue(
+            attention.mark_alerted(
+                "urgent", fingerprint, state_dir=self.root
+            )
+        )
+        self.assertEqual(
+            attention.pending_alert_items(state_dir=self.root), []
+        )
+        attention.upsert_item(
+            {"id": "urgent", "detail": "$38 left"},
+            state_dir=self.root,
+        )
+        self.assertEqual(
+            attention.pending_alert_items(state_dir=self.root), []
+        )
+        attention.upsert_item(
+            {"id": "urgent", "title": "GCP credits very low"},
+            state_dir=self.root,
+        )
+        self.assertEqual(
+            len(attention.pending_alert_items(state_dir=self.root)), 1
+        )
+        normal = attention.upsert_item(
+            {
+                "id": "normal",
+                "title": "Watch match",
+                "severity": "normal",
+                "notify": False,
+            },
+            state_dir=self.root,
+        )
+        self.assertNotIn(
+            normal["id"],
+            [
+                entry["id"]
+                for entry in attention.pending_alert_items(
+                    state_dir=self.root
+                )
+            ],
+        )
+
+    def test_routine_status_detection(self):
+        for text in (
+            "All clear — nothing needs your attention.",
+            "All green",
+            "Status: OK",
+            "All systems healthy",
+            "Everything is healthy.",
+            "No action needed.",
+            "Nothing to report",
+            "All clear. Updated 2027-01-01 10:00 UTC",
+        ):
+            self.assertTrue(attention.is_routine_status_text(text), text)
+        for text in (
+            "Deploy failed: check logs",
+            "Can you approve the bounty?",
+            "All clear — deploy failed",
+            "All clear but I need input",
+            "",
+            "Status: integration tests failed",
+        ):
+            self.assertFalse(attention.is_routine_status_text(text), text)
+
+    def test_dashboard_rendering_escapes_groups_and_truncates(self):
+        items = [
+            {
+                "id": "updates",
+                "category": "Updates",
+                "title": "Aurora window",
+                "detail": "Kp 5",
+                "severity": "normal",
+            },
+            {
+                "id": "approve",
+                "category": "Approvals / Bounty",
+                "title": "Approval needed: <script>alert(1)</script> & co",
+                "detail": "<b>pay</b> $1500",
+                "url": "https://example.com/review?a=1&b=2",
+                "severity": "urgent",
+            },
+            {
+                "id": "login",
+                "category": "Logins / Human Gates",
+                "title": 'Sign "in"',
+                "detail": "Portal session expired",
+                "url": "javascript:alert(1)",
+                "severity": "critical",
+            },
+            {
+                "id": "blocker",
+                "category": "Decisions / Blockers",
+                "title": "Waiting on you: Build",
+                "detail": "Blocked",
+                "severity": "urgent",
+            },
+            {
+                "id": "quota",
+                "category": "Quota / Health Warnings",
+                "title": "GCP credits low",
+                "detail": "$40 left",
+                "severity": "urgent",
+            },
+            {
+                "id": "calendar",
+                "category": "Reminders / Calendar",
+                "title": "Dentist",
+                "detail": "in 10 min",
+                "severity": "urgent",
+            },
+        ]
+        now = datetime(2027, 1, 2, 3, 4, tzinfo=timezone.utc)
+        rendered = attention.render_dashboard_html(items, now=now)
+        self.assertIn("Needs your attention", rendered)
+        self.assertIn("6 items", rendered)
+        self.assertIn("Updated 2027-01-02 03:04 UTC", rendered)
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
+        self.assertIn("&lt;b&gt;pay&lt;/b&gt;", rendered)
+        self.assertIn("https://example.com/review?a=1&amp;b=2", rendered)
+        self.assertNotIn("javascript:", rendered)
+        order = [
+            rendered.index(category)
+            for category in attention.CATEGORY_ORDER
+            if category in rendered
+        ]
+        self.assertEqual(order, sorted(order))
+        self.assertLessEqual(attention.utf16_len(rendered), 4000)
+        plain = attention.render_dashboard_text(items, now=now)
+        self.assertIn("Approval needed", plain)
+        self.assertNotIn("<b>Needs your attention</b>", plain)
+        self.assertTrue(plain.startswith("Needs your attention"))
+
+        quiet = attention.render_dashboard_html([], now=now)
+        self.assertIn(attention.QUIET_MESSAGE, quiet)
+        self.assertIn("Updated 2027-01-02 03:04 UTC", quiet)
+        self.assertEqual(attention.render_dashboard_body([]), attention.QUIET_MESSAGE)
+
+        first_hash = attention.dashboard_content_hash(items)
+        second_hash = attention.dashboard_content_hash(list(reversed(items)))
+        self.assertEqual(first_hash, second_hash)
+
+        many = [
+            {
+                "id": f"item-{index}",
+                "category": "Updates",
+                "title": "😀" * 100 + f" title {index}",
+                "detail": "& < > " * 100,
+                "url": "https://example.com/" + "a" * 300,
+                "severity": "urgent",
+            }
+            for index in range(120)
+        ]
+        bounded = attention.render_dashboard_html(many, now=now)
+        self.assertLessEqual(attention.utf16_len(bounded), 4000)
+        self.assertIn("more item", bounded)
+        self.assertNotEqual(
+            attention.dashboard_content_hash(many),
+            attention.dashboard_content_hash(many, max_chars=1000),
+        )
+        small = attention.render_dashboard_html(
+            many, now=now, max_chars=1000
+        )
+        self.assertLessEqual(attention.utf16_len(small), 1000)
+        alert = attention.render_alert_html(
+            {
+                "id": "x",
+                "title": "Urgent <thing>",
+                "detail": "d" * 1200,
+                "severity": "urgent",
+                "url": "https://example.com/a",
+            }
+        )
+        self.assertLessEqual(attention.utf16_len(alert), 1000)
+        self.assertIn("Urgent", alert)
+
+    def test_tracker_collector_maps_approvals_and_human_gates(self):
+        board = {
+            "bugs": [
+                {
+                    "id": 7,
+                    "title": "XSS in login",
+                    "stage": "approve",
+                    "program": "HackerOne",
+                    "pay_usd": 1500,
+                    "chance": 80,
+                    "portal": "hackerone",
+                    "portal_url": "https://hackerone.com/reports/7",
+                },
+                {
+                    "id": 8,
+                    "title": "Other stage",
+                    "stage": "ready",
+                    "portal": "hackerone",
+                },
+            ],
+            "portals": [
+                {
+                    "id": "hackerone",
+                    "name": "HackerOne",
+                    "open": False,
+                    "url": "https://hackerone.com/",
+                    "reason": "Portal login expired",
+                },
+                {
+                    "id": "google",
+                    "name": "Google",
+                    "open": False,
+                    "url": "https://bugs.chromium.org/",
+                    "reason": "Verify your identity",
+                },
+                {
+                    "id": "other",
+                    "name": "Other",
+                    "open": False,
+                    "url": "https://other.example/",
+                    "reason": "No submission limits recorded for this program.",
+                },
+            ],
+        }
+        items = attention.tracker_attention_items(
+            board, public_url="https://tracker.example"
+        )
+        by_id = {item["id"]: item for item in items}
+        self.assertEqual(
+            set(by_id),
+            {
+                "bounty-approval-7",
+                "portal-login-hackerone",
+                "portal-verify-google",
+            },
+        )
+        self.assertEqual(
+            by_id["bounty-approval-7"]["category"],
+            "Approvals / Bounty",
+        )
+        self.assertTrue(by_id["bounty-approval-7"]["notify"])
+        self.assertEqual(
+            by_id["portal-login-hackerone"]["category"],
+            "Logins / Human Gates",
+        )
+        self.assertIn(
+            "Sign in to HackerOne",
+            by_id["portal-login-hackerone"]["title"],
+        )
+        self.assertEqual(
+            by_id["portal-verify-google"]["category"],
+            "Logins / Human Gates",
+        )
+
+        stats = attention.sync_tracker_attention(
+            "http://127.0.0.1:1/unused",
+            state_dir=self.root,
+            board=board,
+            now=datetime(2027, 1, 2, tzinfo=timezone.utc),
+        )
+        self.assertEqual(stats["added"], 3)
+        self.assertEqual(
+            len(attention.active_items(state_dir=self.root)), 3
+        )
+        updated = attention.sync_tracker_attention(
+            "http://127.0.0.1:1/unused",
+            state_dir=self.root,
+            board={"bugs": [], "portals": []},
+            now=datetime(2027, 1, 2, tzinfo=timezone.utc),
+        )
+        self.assertEqual(updated["removed"], 3)
+        self.assertEqual(attention.active_items(state_dir=self.root), [])
+
+    def test_cli_notify_and_clear_helpers(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = attention.main(
+                [
+                    "notify",
+                    "--state-dir",
+                    str(self.root),
+                    "--json",
+                    "All clear",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("suppressed", out.getvalue())
+        self.assertFalse((self.root / "attention.json").exists())
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = attention.main(
+                [
+                    "notify",
+                    "--state-dir",
+                    str(self.root),
+                    "--priority",
+                    "urgent",
+                    "--json",
+                    "Urgent action needed",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["severity"], "urgent")
+        self.assertTrue(payload["notify"])
+        self.assertIsNotNone(payload["expires_at"])
+        self.assertIn(
+            "Urgent action needed",
+            [item["title"] for item in attention.active_items(state_dir=self.root)],
+        )
+        self.assertEqual(
+            attention.main(
+                ["clear", "--state-dir", str(self.root), "--all"]
+            ),
+            0,
+        )
+        self.assertEqual(attention.active_items(state_dir=self.root), [])
+
+    def test_common_notify_uses_attention_store_and_suppresses_noise(self):
+        self.assertTrue(
+            assistant_common.notify(
+                "Deploy failed",
+                priority="urgent",
+                state_dir=self.root,
+            )
+        )
+        items = attention.active_items(state_dir=self.root)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "Deploy failed")
+        self.assertTrue(items[0]["notify"])
+        self.assertIsNotNone(items[0]["expires_at"])
+
+        self.assertTrue(
+            assistant_common.notify(
+                "All clear — nothing needs your attention.",
+                priority="normal",
+                state_dir=self.root,
+            )
+        )
+        self.assertEqual(len(attention.active_items(state_dir=self.root)), 1)
+
+
+class ProducerAttentionTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def patch_state(self, module):
+        old = module.STATE_DIR
+        module.STATE_DIR = self.root
+        self.addCleanup(setattr, module, "STATE_DIR", old)
+
+    def test_sentinel_reconciles_threads_and_outbox_items(self):
+        self.patch_state(t3_sentinel)
+        now = datetime(2027, 1, 2, 12, tzinfo=timezone.utc)
+        db = t3_sentinel.open_db(self.root / "sentinel.db")
+        self.addCleanup(db.close)
+        outbox = []
+        acked = []
+        threads = [
+            {
+                "threadId": "t-wait",
+                "title": "Waiting build",
+                "status": "waiting",
+                "blockedOnThreadWait": True,
+                "updatedAt": now.isoformat(),
+                "link": "https://app.t3.codes/threads/t-wait",
+            },
+            {
+                "threadId": "t-pending",
+                "title": "Question task",
+                "status": "running",
+                "pendingRequestCount": 2,
+                "updatedAt": now.isoformat(),
+            },
+            {
+                "threadId": "t-failed",
+                "title": "Recent failure",
+                "status": "failed",
+                "updatedAt": (now - timedelta(hours=1)).isoformat(),
+            },
+            {
+                "threadId": "t-old-failed",
+                "title": "Old failure",
+                "status": "failed",
+                "updatedAt": (now - timedelta(hours=48)).isoformat(),
+            },
+            {
+                "threadId": "t-done",
+                "title": "Done task",
+                "status": "completed",
+                "updatedAt": now.isoformat(),
+            },
+            {
+                "threadId": "t-interrupted",
+                "title": "Interrupted task",
+                "status": "interrupted",
+                "updatedAt": now.isoformat(),
+            },
+        ]
+
+        def query(verb):
+            if verb == "threads":
+                return list(threads)
+            if verb.startswith("thread "):
+                return {
+                    "thread": threads[0],
+                    "messages": [{"role": "assistant", "text": "Need input"}],
+                }
+            if verb == "outbox":
+                return list(outbox)
+            if verb.startswith("outbox-ack "):
+                acked.append(verb)
+                return {"ok": True}
+            raise AssertionError(verb)
+
+        outbox.extend(
+            [
+                {
+                    "name": "finding.json",
+                    "payload": {
+                        "kind": "bug_found",
+                        "bug_id": 7,
+                        "title": "XSS in login",
+                        "target": "HackerOne",
+                        "severity": "critical",
+                        "priority": "urgent",
+                        "status": "submitted",
+                        "evidence": "hackerone/submitted/0007-test/report.md",
+                        "submission_url": "https://hackerone.com/reports/7",
+                        "text": "Bug #7 XSS",
+                    },
+                },
+                {
+                    "name": "watch.json",
+                    "payload": {
+                        "title": "Watch result",
+                        "text": "Price dropped",
+                        "priority": "normal",
+                    },
+                },
+                {
+                    "name": "draft.json",
+                    "payload": {
+                        "kind": "bug_found",
+                        "status": "verified",
+                        "evidence": "hackerone/claimable/0008-x/report.md",
+                    },
+                },
+            ]
+        )
+        stats = t3_sentinel.run_once(
+            db=db, query_fn=query, now=now, baseline=False
+        )
+        self.assertEqual(stats["errors"], 0)
+        items = {
+            item["id"]: item
+            for item in attention.active_items(state_dir=self.root, now=now)
+        }
+        self.assertIn("thread-t-wait", items)
+        self.assertIn("thread-t-pending", items)
+        self.assertIn("thread-t-failed", items)
+        self.assertNotIn("thread-t-old-failed", items)
+        self.assertNotIn("thread-t-done", items)
+        self.assertNotIn("thread-t-interrupted", items)
+        self.assertEqual(
+            items["thread-t-wait"]["category"], "Decisions / Blockers"
+        )
+        self.assertTrue(items["thread-t-wait"]["notify"])
+        self.assertEqual(
+            items["outbox-bug-7"]["category"], "Approvals / Bounty"
+        )
+        self.assertTrue(items["outbox-bug-7"]["notify"])
+        self.assertEqual(
+            items["outbox-bug-7"]["url"],
+            "https://hackerone.com/reports/7",
+        )
+        self.assertIn("outbox-watch.json", items)
+        self.assertFalse(items["outbox-watch.json"]["notify"])
+        self.assertNotIn("outbox-draft.json", items)
+        self.assertEqual(
+            acked,
+            [
+                "outbox-ack finding.json",
+                "outbox-ack watch.json",
+                "outbox-ack draft.json",
+            ],
+        )
+
+        threads[:] = [threads[-2], threads[-1]]
+        outbox.clear()
+        t3_sentinel.run_once(
+            db=db, query_fn=query, now=now + timedelta(minutes=1), baseline=False
+        )
+        remaining_ids = {
+            item["id"]
+            for item in attention.active_items(
+                state_dir=self.root, now=now + timedelta(minutes=1)
+            )
+        }
+        self.assertNotIn("thread-t-wait", remaining_ids)
+        self.assertNotIn("thread-t-pending", remaining_ids)
+        self.assertNotIn("thread-t-failed", remaining_ids)
+
+    def test_gcp_attention_items_and_daily_suppression(self):
+        self.patch_state(gcp_credits)
+        now = datetime(2026, 12, 27, 8, tzinfo=timezone.utc)
+
+        def payload(total=40.0, currency="SGD", **overrides):
+            data = {
+                "ok": True,
+                "checked_at": now.isoformat(),
+                "currency": currency,
+                "total_remaining": total,
+                "credits": [],
+                "console_url": "https://console.cloud.google.com/billing/x/credits",
+            }
+            data.update(overrides)
+            return data
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GCP_CREDITS_DAILY_REPORT", None)
+            state = gcp_credits.run_once(
+                now=now,
+                fetch_fn=lambda: payload(total=40.0),
+                threshold=50.0,
+            )
+        self.assertFalse(state["report_sent"])
+        items = attention.active_items(state_dir=self.root)
+        self.assertEqual(len(items), 1)
+        low = items[0]
+        self.assertEqual(low["id"], "gcp-credits-low")
+        self.assertEqual(low["title"], "GCP credits low")
+        self.assertEqual(low["category"], "Quota / Health Warnings")
+        self.assertTrue(low["notify"])
+        self.assertIn("$40.00 SGD", low["detail"])
+        self.assertIn("console.cloud.google.com", low["url"])
+
+        gcp_credits.run_once(
+            now=now + timedelta(hours=1),
+            fetch_fn=lambda: payload(total=100.0),
+            threshold=50.0,
+        )
+        self.assertEqual(attention.active_items(state_dir=self.root), [])
+
+        targets = [
+            {"id": "primary", "label": "Primary", "url": "http://127.0.0.1:9320/credits"},
+            {"id": "secondary", "label": "Second account", "url": "http://127.0.0.1:9322/credits"},
+        ]
+
+        def fetch_target(target):
+            if target["id"] == "secondary":
+                raise RuntimeError(
+                    "Google session is not signed in; sign in on the gcp-credits Chrome profile"
+                )
+            return payload(total=120.0)
+
+        gcp_credits.run_once(
+            now=now + timedelta(hours=2),
+            fetch_fn=fetch_target,
+            targets=targets,
+            threshold=50.0,
+        )
+        items = attention.active_items(state_dir=self.root)
+        self.assertEqual(
+            [item["id"] for item in items],
+            ["gcp-credits-login-secondary"],
+        )
+        login = items[0]
+        self.assertEqual(login["category"], "Logins / Human Gates")
+        self.assertTrue(login["notify"])
+        self.assertIn("Second account", login["title"])
+
+        gcp_credits.run_once(
+            now=now + timedelta(hours=3),
+            fetch_fn=lambda target: payload(total=120.0),
+            targets=targets,
+            threshold=50.0,
+        )
+        self.assertEqual(attention.active_items(state_dir=self.root), [])
+
+    def test_calendar_watch_aurora_and_health_attention(self):
+        self.patch_state(calendar_alerts)
+        self.patch_state(watch_run)
+        self.patch_state(aurora_check)
+        self.patch_state(healthcheck)
+        now = datetime(2026, 12, 1, 8, 30, tzinfo=timezone.utc)
+        (self.root / "calendar.json").write_text(
+            json.dumps(
+                {
+                    "events": [
+                        {
+                            "uid": "e1",
+                            "summary": "Dentist",
+                            "start": (now + timedelta(minutes=10)).isoformat(),
+                            "all_day": False,
+                            "location": "Clinic",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        calendar_alerts.run_once(now=now)
+        items = attention.active_items(state_dir=self.root, now=now)
+        self.assertEqual(items[0]["category"], "Reminders / Calendar")
+        self.assertEqual(items[0]["title"], "Dentist")
+        self.assertTrue(items[0]["notify"])
+        self.assertIn("Clinic", items[0]["detail"])
+        self.assertIsNotNone(items[0]["expires_at"])
+        calendar_alerts.run_once(
+            now=now + timedelta(hours=2)
+        )
+        self.assertFalse(
+            any(
+                item["category"] == "Reminders / Calendar"
+                for item in attention.active_items(
+                    state_dir=self.root, now=now + timedelta(hours=2)
+                )
+            )
+        )
+
+        rss = """<?xml version="1.0"?>
+<rss version="2.0"><channel>
+<item><title>Big Deal on Camera</title><link>https://shop/camera</link>
+<guid>item-1</guid><description>A great discount</description></item>
+</channel></rss>
+"""
+        spec = {
+            "id": "rss-deal",
+            "source": {"type": "rss", "url": "https://example/rss"},
+            "condition": {"operator": "contains", "value": "deal"},
+            "cooldown_minutes": 30,
+            "message": "{title} {link}",
+        }
+        watch_run.run_once(
+            specs=[spec], fetch_fn=lambda url, headers=None: rss
+        )
+        watch_items = [
+            item
+            for item in attention.active_items(state_dir=self.root)
+            if item["category"] == "Updates"
+        ]
+        self.assertEqual(len(watch_items), 1)
+        self.assertTrue(watch_items[0]["id"].startswith("watch-rss-deal-"))
+        self.assertFalse(watch_items[0]["notify"])
+        self.assertIn("Big Deal", watch_items[0]["detail"])
+        self.assertIsNotNone(watch_items[0]["expires_at"])
+
+        def fetch_json(url):
+            if "met.no" in url:
+                return {
+                    "properties": {
+                        "timeseries": [
+                            {
+                                "data": {
+                                    "instant": {
+                                        "details": {"cloud_area_fraction": 10}
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            if "forecast" in url:
+                return [{"time_tag": now.isoformat(), "kp": 5}]
+            if "noaa-planetary-k-index.json" in url:
+                return [{"time_tag": "2026-11-30T21:00:00", "Kp": 5}]
+            return {}
+
+        aurora_now = datetime(2026, 11, 30, 22, tzinfo=timezone.utc)
+        aurora_check.run_once(now=aurora_now, fetch_json=fetch_json)
+        aurora_item = attention.get_item(
+            "aurora-window", state_dir=self.root, now=aurora_now
+        )
+        self.assertIsNotNone(aurora_item)
+        self.assertEqual(aurora_item["category"], "Updates")
+        self.assertFalse(aurora_item["notify"])
+        aurora_check.run_once(now=aurora_now, fetch_json=fetch_json)
+        self.assertIsNone(
+            attention.get_item(
+                "aurora-window", state_dir=self.root, now=aurora_now
+            )
+        )
+
+        failures = [
+            {"name": "state_dir", "ok": False, "detail": "not writable"}
+        ]
+        with mock.patch.object(healthcheck, "check", return_value=failures):
+            self.assertEqual(healthcheck.main(["--notify"]), 1)
+        health_item = attention.get_item(
+            "assistant-health", state_dir=self.root
+        )
+        self.assertIsNotNone(health_item)
+        self.assertEqual(
+            health_item["category"], "Quota / Health Warnings"
+        )
+        self.assertTrue(health_item["notify"])
+        with mock.patch.object(healthcheck, "check", return_value=[]):
+            self.assertEqual(healthcheck.main([]), 0)
+        self.assertIsNone(
+            attention.get_item("assistant-health", state_dir=self.root)
+        )
+
+    def test_horizon_news_suppressed_by_default_and_opt_in(self):
+        summary_dir = self.root / "summaries"
+        state_dir = self.root / "state"
+        summary_dir.mkdir()
+        digest = summary_dir / "horizon-2026-12-27-en.md"
+        digest.write_text(
+            "# Horizon Daily - 2026-12-27\n\n"
+            "### [OpenAI news](https://example.com/first) ⭐️ 9.0/10\n",
+            encoding="utf-8",
+        )
+        now = datetime(2026, 12, 27, 20, tzinfo=timezone.utc)
+        sent = []
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HORIZON_NEWS_TELEGRAM", None)
+            result = horizon_news.run_once(
+                summary_directory=summary_dir,
+                state_directory=state_dir,
+                now=now,
+                send_fn=lambda text, entities: sent.append(text)
+                or {"message_id": 1},
+            )
+        self.assertFalse(result["sent"])
+        self.assertEqual(result["reason"], "suppressed")
+        self.assertEqual(sent, [])
+        self.assertFalse((state_dir / horizon_news.STATE_FILE).exists())
+        with mock.patch.dict(
+            os.environ, {"HORIZON_NEWS_TELEGRAM": "1"}
+        ):
+            result = horizon_news.run_once(
+                summary_directory=summary_dir,
+                state_directory=state_dir,
+                now=now,
+                send_fn=lambda text, entities: sent.append(text)
+                or {"message_id": 2},
+            )
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(sent), 1)
+
+    def test_assistant_notify_shell_routes_to_attention_store(self):
+        script = (
+            Path(__file__).resolve().parents[1]
+            / "scripts"
+            / "assistant-notify"
+        )
+        env = dict(os.environ)
+        env["ATTENTION_STATE_FILE"] = str(self.root / "attention.json")
+        env["ASSISTANT_STATE_DIR"] = str(self.root)
+        env.pop("ASSISTANT_NOTIFY_MODE", None)
+        env.pop("ASSISTANT_NOTIFY_DIRECT", None)
+        result = subprocess.run(
+            [str(script)],
+            input="",
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 2)
+        result = subprocess.run(
+            [str(script), "Pay invoice tomorrow", "--priority", "urgent"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        items = attention.active_items(state_dir=self.root)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "Pay invoice tomorrow")
+        self.assertTrue(items[0]["notify"])
+
+
+if __name__ == "__main__":
+    unittest.main()

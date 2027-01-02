@@ -65,6 +65,15 @@ def site_url() -> str:
     ).rstrip("/")
 
 
+def telegram_delivery_enabled() -> bool:
+    return os.environ.get("HORIZON_NEWS_TELEGRAM", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def utf16_len(value: str) -> int:
     return len(value.encode("utf-16-le")) // 2
 
@@ -278,8 +287,8 @@ def run_once(
     if digest_date < current_date - timedelta(days=1):
         return {"sent": False, "reason": "stale", "date": date}
 
-    message = build_message(markdown_text, filename_date=date)
     if dry_run:
+        message = build_message(markdown_text, filename_date=date)
         return {
             "sent": False,
             "reason": "dry run",
@@ -288,7 +297,16 @@ def run_once(
             "text": message["text"],
             "entities": message["entities"],
         }
+    if not telegram_delivery_enabled():
+        _, digest_items = parse_digest(markdown_text, filename_date=date)
+        return {
+            "sent": False,
+            "reason": "suppressed",
+            "date": date,
+            "items": len(digest_items),
+        }
 
+    message = build_message(markdown_text, filename_date=date)
     sender = send_fn or (lambda text, entities: _send_telegram(text, entities))
     telegram_result = sender(message["text"], message["entities"]) or {}
     message_id = telegram_result.get("message_id") if isinstance(telegram_result, dict) else None
@@ -323,7 +341,13 @@ def main(argv: list[str] | None = None) -> int:
         digest_file=args.file,
     )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    return 0 if result.get("sent") or result.get("reason") in {"dry run", "already sent", "no digest", "stale"} else 1
+    return (
+        0
+        if result.get("sent")
+        or result.get("reason")
+        in {"dry run", "already sent", "no digest", "stale", "suppressed"}
+        else 1
+    )
 
 
 if __name__ == "__main__":

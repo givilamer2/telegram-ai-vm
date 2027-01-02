@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -45,7 +46,12 @@ class CommonTests(unittest.TestCase):
             old = common.NOTIFY_BIN
             common.NOTIFY_BIN = str(script)
             try:
-                self.assertTrue(common.notify("hello", priority="normal"))
+                with mock.patch.dict(
+                    os.environ, {"ASSISTANT_NOTIFY_MODE": "direct"}
+                ):
+                    self.assertTrue(
+                        common.notify("hello", priority="normal")
+                    )
             finally:
                 common.NOTIFY_BIN = old
             self.assertEqual(sent.read_text(encoding="utf-8"), "hello")

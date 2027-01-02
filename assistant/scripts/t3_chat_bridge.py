@@ -44,6 +44,7 @@ from typing import Any, Callable
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import attention  # noqa: E402
 from assistant_common import atomic_write_json, load_env_file  # noqa: E402
 
 
@@ -66,6 +67,10 @@ MAX_PAGE_ITEMS = 100
 MAX_CHARS_PER_ITEM = 20000
 MAX_SEEN_ITEM_IDS = 1000
 MAX_BRIDGE_IDS = 500
+MAX_TRACKED_SENT_MESSAGES = 200
+CLEAR_DELETE_WINDOW_SECONDS = 48 * 3600
+DEFAULT_DASHBOARD_POLL_INTERVAL = 5.0
+DEFAULT_TRACKER_TIMEOUT = 5.0
 DEFAULT_ACTIVE_CHANNEL = "t3"
 ACTIVE_CHANNELS = frozenset({"t3", "telegram"})
 NON_HUMAN_CREATION_SOURCES = frozenset({"mcp", "server", "provider"})
@@ -137,6 +142,7 @@ _EXT_TO_MIME = {
     ".txt": "text/plain",
 }
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+CLEAR_COMMAND_RE = re.compile(r"^/clear(?:@[A-Za-z0-9_]+)?$", re.IGNORECASE)
 MEDIA_KEYS = (
     "photo",
     "voice",
@@ -218,6 +224,25 @@ def _as_float(value: Any, default: float) -> float:
         return default
 
 
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def is_clear_command(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    return bool(CLEAR_COMMAND_RE.fullmatch(text.strip()))
+
+
 @dataclass(frozen=True)
 class BridgeConfig:
     telegram_token: str
@@ -235,6 +260,13 @@ class BridgeConfig:
     backoff_base: float = BACKOFF_BASE
     max_backoff: float = MAX_BACKOFF
     max_chars_per_item: int = MAX_CHARS_PER_ITEM
+    attention_file: Path | None = None
+    dashboard_enabled: bool = True
+    dashboard_pin: bool = True
+    dashboard_alerts: bool = True
+    dashboard_interval: float = DEFAULT_DASHBOARD_POLL_INTERVAL
+    tracker_url: str = ""
+    tracker_public_url: str = attention.DEFAULT_TRACKER_PUBLIC_URL
 
     @classmethod
     def from_env(cls) -> "BridgeConfig":
@@ -289,6 +321,12 @@ class BridgeConfig:
                 / "t3-chat-bridge.json"
             ),
         )
+        state_path = Path(state_file)
+        attention_file = get(
+            "T3_CHAT_BRIDGE_ATTENTION_FILE",
+            "ATTENTION_STATE_FILE",
+            default=str(state_path.parent / attention.STATE_FILE),
+        )
         health_file = get(
             "T3_CHAT_BRIDGE_HEALTH_FILE", default=DEFAULT_HEALTH_FILE
         )
@@ -319,13 +357,23 @@ class BridgeConfig:
                 STATUS_LOG_INTERVAL,
             ),
         )
+        dashboard_interval = max(
+            0.25,
+            _as_float(
+                get(
+                    "T3_CHAT_BRIDGE_DASHBOARD_INTERVAL",
+                    default=str(DEFAULT_DASHBOARD_POLL_INTERVAL),
+                ),
+                DEFAULT_DASHBOARD_POLL_INTERVAL,
+            ),
+        )
         return cls(
             telegram_token=telegram_token,
             owner_id=owner_id,
             mcp_url=mcp_url,
             mcp_token=mcp_token,
             thread_id=thread_id,
-            state_file=Path(state_file),
+            state_file=state_path,
             health_file=Path(health_file),
             telegram_api_base=get(
                 "TELEGRAM_API_BASE", default=DEFAULT_TELEGRAM_API_BASE
@@ -333,6 +381,26 @@ class BridgeConfig:
             poll_interval=poll_interval,
             long_poll_timeout=long_poll_timeout,
             status_log_interval=status_log_interval,
+            attention_file=Path(attention_file),
+            dashboard_enabled=_as_bool(
+                get("T3_CHAT_BRIDGE_DASHBOARD", default="1"), True
+            ),
+            dashboard_pin=_as_bool(
+                get("T3_CHAT_BRIDGE_DASHBOARD_PIN", default="1"), True
+            ),
+            dashboard_alerts=_as_bool(
+                get("T3_CHAT_BRIDGE_ATTENTION_ALERTS", default="1"), True
+            ),
+            dashboard_interval=dashboard_interval,
+            tracker_url=get(
+                "ATTENTION_TRACKER_URL",
+                "T3_CHAT_BRIDGE_TRACKER_URL",
+                default="",
+            ),
+            tracker_public_url=get(
+                "ATTENTION_TRACKER_PUBLIC_URL",
+                default=attention.DEFAULT_TRACKER_PUBLIC_URL,
+            ),
         )
 
 
@@ -355,6 +423,9 @@ class StateStore:
             "active_channel": DEFAULT_ACTIVE_CHANNEL,
             "bridge_message_ids": [],
             "bridge_run_ids": [],
+            "dashboard_message_id": None,
+            "dashboard_last_hash": None,
+            "sent_messages": [],
         }
 
     def _load(self) -> dict[str, Any]:
@@ -403,6 +474,41 @@ class StateStore:
             data["bridge_run_ids"] = [
                 item for item in bridge_run_ids if isinstance(item, str) and item
             ][-MAX_BRIDGE_IDS:]
+        dashboard_id = raw.get("dashboard_message_id")
+        if (
+            isinstance(dashboard_id, int)
+            and not isinstance(dashboard_id, bool)
+            and dashboard_id > 0
+        ):
+            data["dashboard_message_id"] = dashboard_id
+        dashboard_hash = raw.get("dashboard_last_hash")
+        if isinstance(dashboard_hash, str) and dashboard_hash:
+            data["dashboard_last_hash"] = dashboard_hash
+        sent_messages = raw.get("sent_messages")
+        if isinstance(sent_messages, list):
+            tracked: list[dict[str, Any]] = []
+            for entry in sent_messages:
+                if not isinstance(entry, dict):
+                    continue
+                message_id = entry.get("message_id")
+                sent_at = entry.get("sent_at")
+                if (
+                    not isinstance(message_id, int)
+                    or isinstance(message_id, bool)
+                    or message_id <= 0
+                ):
+                    continue
+                if not isinstance(sent_at, (int, float)) or isinstance(
+                    sent_at, bool
+                ):
+                    continue
+                tracked.append(
+                    {
+                        "message_id": message_id,
+                        "sent_at": float(sent_at),
+                    }
+                )
+            data["sent_messages"] = tracked[-MAX_TRACKED_SENT_MESSAGES:]
         return data
 
     def _save_locked(self) -> None:
@@ -529,6 +635,80 @@ class StateStore:
                 ]
                 seen.append(item_id)
                 self._data["seen_item_ids"] = seen[-MAX_SEEN_ITEM_IDS:]
+            self._save_locked()
+
+    def dashboard_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "message_id": self._data.get("dashboard_message_id"),
+                "last_hash": self._data.get("dashboard_last_hash"),
+            }
+
+    def set_dashboard_message(
+        self, message_id: int | None, content_hash: str | None
+    ) -> None:
+        with self._lock:
+            valid_id = (
+                message_id
+                if isinstance(message_id, int)
+                and not isinstance(message_id, bool)
+                and message_id > 0
+                else None
+            )
+            self._data["dashboard_message_id"] = valid_id
+            self._data["dashboard_last_hash"] = (
+                content_hash if isinstance(content_hash, str) and content_hash else None
+            )
+            self._save_locked()
+
+    def clear_dashboard(self) -> None:
+        self.set_dashboard_message(None, None)
+
+    def record_sent_messages(
+        self,
+        message_ids: Any,
+        *,
+        sent_at: float | None = None,
+    ) -> None:
+        if isinstance(message_ids, int) and not isinstance(message_ids, bool):
+            values = [message_ids]
+        else:
+            try:
+                values = list(message_ids or [])
+            except TypeError:
+                values = []
+        incoming = [
+            value
+            for value in values
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and value > 0
+        ]
+        if not incoming:
+            return
+        timestamp = time.time() if sent_at is None else float(sent_at)
+        with self._lock:
+            incoming_set = set(incoming)
+            entries = [
+                entry
+                for entry in self._data.get("sent_messages", [])
+                if isinstance(entry, dict)
+                and entry.get("message_id") not in incoming_set
+            ]
+            for message_id in incoming:
+                entries.append(
+                    {"message_id": message_id, "sent_at": timestamp}
+                )
+            self._data["sent_messages"] = entries[-MAX_TRACKED_SENT_MESSAGES:]
+            self._save_locked()
+
+    def sent_messages(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._data.get("sent_messages", []))
+
+    def clear_sent_messages(self) -> None:
+        with self._lock:
+            self._data["sent_messages"] = []
             self._save_locked()
 
 
@@ -1642,6 +1822,28 @@ def _is_html_parse_error(error: TelegramError) -> bool:
     return any(marker in desc for marker in _HTML_PARSE_ERROR_MARKERS)
 
 
+def _is_message_not_modified(error: TelegramError) -> bool:
+    if error.code != 400:
+        return False
+    return "message is not modified" in (error.description or "").lower()
+
+
+def _is_edit_target_missing(error: TelegramError) -> bool:
+    if error.code != 400:
+        return False
+    desc = (error.description or "").lower()
+    return any(
+        marker in desc
+        for marker in (
+            "message to edit not found",
+            "message can't be edited",
+            "message cannot be edited",
+            "message_id_invalid",
+            "message not found",
+        )
+    )
+
+
 class TelegramClient:
     def __init__(
         self,
@@ -1907,17 +2109,176 @@ class TelegramClient:
                 message_ids.append(result["message_id"])
         return message_ids
 
-    def _send_chunk(self, chat: str, html_text: str) -> Any:
+    def send_html_message(
+        self,
+        html_text: str,
+        *,
+        chat_id: str | None = None,
+        disable_notification: bool = False,
+        disable_web_page_preview: bool = True,
+    ) -> list[int]:
+        """Send already-rendered Telegram HTML without Markdown conversion."""
+        chat = str(chat_id or self.owner_id)
+        if not chat:
+            raise ValueError("chat_id is required")
+        if not html_text or not html_text.strip():
+            return []
+        message_ids: list[int] = []
+        for chunk_html in split_telegram_html(
+            html_text, TELEGRAM_HTML_MAX_CHARS
+        ):
+            result = self._send_chunk(
+                chat,
+                chunk_html,
+                disable_notification=disable_notification,
+                disable_web_page_preview=disable_web_page_preview,
+            )
+            if isinstance(result, dict) and isinstance(
+                result.get("message_id"), int
+            ) and not isinstance(result.get("message_id"), bool):
+                message_ids.append(result["message_id"])
+        return message_ids
+
+    send_html = send_html_message
+
+    def edit_message(
+        self,
+        message_id: int,
+        html_text: str,
+        *,
+        chat_id: str | None = None,
+        disable_web_page_preview: bool = True,
+    ) -> dict[str, Any]:
+        """Edit an existing Telegram message with HTML (plain fallback)."""
+        chat = str(chat_id or self.owner_id)
+        if not chat:
+            raise ValueError("chat_id is required")
+        if not isinstance(message_id, int) or isinstance(message_id, bool):
+            raise ValueError("message_id must be an integer")
+        if not html_text or not html_text.strip():
+            raise ValueError("html_text is required")
+        plain = False
+        attempts = 0
+        while True:
+            payload: dict[str, Any] = {
+                "chat_id": chat,
+                "message_id": message_id,
+                "text": html_to_plain_text(html_text) if plain else html_text,
+                "disable_web_page_preview": bool(disable_web_page_preview),
+            }
+            if not plain:
+                payload["parse_mode"] = "HTML"
+            try:
+                result = self._call("editMessageText", payload)
+                if isinstance(result, dict):
+                    return result
+                return {"message_id": message_id}
+            except TelegramError as error:
+                if not plain and _is_html_parse_error(error):
+                    plain = True
+                    log_event(
+                        "telegram_html_fallback",
+                        method="editMessageText",
+                        status_code=400,
+                        char_count=len(html_text),
+                    )
+                    continue
+                if _is_message_not_modified(error):
+                    return {
+                        "message_id": message_id,
+                        "not_modified": True,
+                    }
+                if error.transient and attempts < self.max_attempts - 1:
+                    self._sleep_before_retry(attempts, error)
+                    attempts += 1
+                    continue
+                raise
+
+    edit_message_text = edit_message
+
+    def delete_message(
+        self,
+        message_id: int,
+        *,
+        chat_id: str | None = None,
+    ) -> bool:
+        chat = str(chat_id or self.owner_id)
+        if not chat:
+            raise ValueError("chat_id is required")
+        if not isinstance(message_id, int) or isinstance(message_id, bool):
+            raise ValueError("message_id must be an integer")
+        attempts = 0
+        while True:
+            try:
+                result = self._call(
+                    "deleteMessage",
+                    {"chat_id": chat, "message_id": message_id},
+                )
+                if isinstance(result, bool):
+                    return result
+                return True
+            except TelegramError as error:
+                if error.transient and attempts < self.max_attempts - 1:
+                    self._sleep_before_retry(attempts, error)
+                    attempts += 1
+                    continue
+                raise
+
+    def pin_message(
+        self,
+        message_id: int,
+        *,
+        chat_id: str | None = None,
+        disable_notification: bool = True,
+    ) -> bool:
+        chat = str(chat_id or self.owner_id)
+        if not chat:
+            raise ValueError("chat_id is required")
+        if not isinstance(message_id, int) or isinstance(message_id, bool):
+            raise ValueError("message_id must be an integer")
+        attempts = 0
+        while True:
+            try:
+                result = self._call(
+                    "pinChatMessage",
+                    {
+                        "chat_id": chat,
+                        "message_id": message_id,
+                        "disable_notification": bool(disable_notification),
+                    },
+                )
+                if isinstance(result, bool):
+                    return result
+                return True
+            except TelegramError as error:
+                if error.transient and attempts < self.max_attempts - 1:
+                    self._sleep_before_retry(attempts, error)
+                    attempts += 1
+                    continue
+                raise
+
+    pin_chat_message = pin_message
+
+    def _send_chunk(
+        self,
+        chat: str,
+        html_text: str,
+        *,
+        disable_notification: bool = False,
+        disable_web_page_preview: bool = True,
+    ) -> Any:
         plain = False
         attempts = 0
         while True:
             payload: dict[str, Any] = {
                 "chat_id": chat,
                 "text": html_to_plain_text(html_text) if plain else html_text,
-                "disable_web_page_preview": True,
+                "disable_web_page_preview": bool(disable_web_page_preview),
             }
             if not plain:
                 payload["parse_mode"] = "HTML"
+            if disable_notification:
+                payload["disable_notification"] = True
             try:
                 return self._call("sendMessage", payload)
             except TelegramError as error:
@@ -2360,6 +2721,7 @@ class Bridge:
         mcp: MCPClient,
         *,
         clock: Callable[[], float] = time.monotonic,
+        time_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
         log_fn: Callable[..., None] = log_event,
     ):
@@ -2368,8 +2730,18 @@ class Bridge:
         self.telegram = telegram
         self.mcp = mcp
         self._clock = clock
+        self._now = time_fn
         self._sleep = sleep_fn
         self._log = log_fn
+        self._dashboard_lock = threading.RLock()
+        self._attention_path = (
+            Path(config.attention_file)
+            if config.attention_file is not None
+            else state.path.parent / attention.STATE_FILE
+        )
+        self._last_tracker_error: str | None = None
+        self._last_tracker_summary: tuple[int, int, int, int] | None = None
+        dashboard_state = state.dashboard_state()
         self._health_lock = threading.Lock()
         self._health: dict[str, Any] = {
             "status": "starting",
@@ -2379,6 +2751,8 @@ class Bridge:
             ),
             "outbound_cursor": state.outbound_cursor(config.thread_id),
             "telegram_offset": state.telegram_offset(),
+            "dashboard_enabled": bool(config.dashboard_enabled),
+            "dashboard_message_id": dashboard_state.get("message_id"),
         }
         configure_redaction(config.telegram_token, config.mcp_token)
 
@@ -2406,6 +2780,335 @@ class Bridge:
     def read_health(self) -> dict[str, Any]:
         with self._health_lock:
             return dict(self._health)
+
+    def _record_sent_ids(
+        self, message_ids: Any, *, sent_at: float | None = None
+    ) -> None:
+        self.state.record_sent_messages(
+            message_ids,
+            sent_at=self._now() if sent_at is None else sent_at,
+        )
+
+    # -- live attention dashboard ---------------------------------------
+
+    def _sync_tracker_if_configured(self, *, now: Any = None) -> None:
+        if not self.config.tracker_url:
+            return
+        try:
+            stats = attention.sync_tracker_attention(
+                self.config.tracker_url,
+                public_url=self.config.tracker_public_url,
+                state_file=self._attention_path,
+                now=now,
+                timeout=DEFAULT_TRACKER_TIMEOUT,
+            )
+        except Exception as error:
+            message = f"{type(error).__name__}: {str(error)[:160]}"
+            if message != self._last_tracker_error:
+                self._last_tracker_error = message
+                self._log("tracker_sync_error", error=message)
+            return
+        self._last_tracker_error = None
+        summary = (
+            _as_int(stats.get("added"), 0),
+            _as_int(stats.get("updated"), 0),
+            _as_int(stats.get("removed"), 0),
+            _as_int(stats.get("active_total"), 0),
+        )
+        if summary != self._last_tracker_summary:
+            self._last_tracker_summary = summary
+            self._log(
+                "tracker_synced",
+                added=summary[0],
+                updated=summary[1],
+                removed=summary[2],
+                active_total=summary[3],
+            )
+
+    def _create_dashboard_locked(
+        self,
+        html_text: str,
+        content_hash: str,
+        items: list[dict[str, Any]],
+        *,
+        event: str = "dashboard_created",
+        old_message_id: int | None = None,
+    ) -> str:
+        message_ids = self.telegram.send_html_message(
+            html_text,
+            chat_id=self.config.owner_id,
+            disable_notification=True,
+        )
+        if not message_ids:
+            raise TelegramError(
+                "sendMessage",
+                code=None,
+                description="dashboard send returned no message_id",
+            )
+        message_id = message_ids[0]
+        self._record_sent_ids(message_ids)
+        self.state.set_dashboard_message(message_id, content_hash)
+        pinned = False
+        if self.config.dashboard_pin:
+            try:
+                self.telegram.pin_message(
+                    message_id,
+                    chat_id=self.config.owner_id,
+                    disable_notification=True,
+                )
+                pinned = True
+            except Exception as error:
+                self._log(
+                    "dashboard_pin_error",
+                    message_id=message_id,
+                    status_code=getattr(error, "code", None),
+                    error=type(error).__name__,
+                )
+        fields: dict[str, Any] = {
+            "message_id": message_id,
+            "item_count": len(items),
+            "pinned": pinned,
+        }
+        if old_message_id is not None:
+            fields["old_message_id"] = old_message_id
+        self._log(event, **fields)
+        return "created" if event == "dashboard_created" else "recreated"
+
+    def _send_pending_alerts_locked(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        now: Any = None,
+    ) -> int:
+        pending = attention.pending_alert_items(
+            items,
+            state_file=self._attention_path,
+            now=now,
+        )
+        sent = 0
+        for item in pending:
+            item_id = item.get("id")
+            fingerprint = attention.item_fingerprint(item)
+            html_text = attention.render_alert_html(item)
+            try:
+                message_ids = self.telegram.send_html_message(
+                    html_text,
+                    chat_id=self.config.owner_id,
+                    disable_notification=False,
+                )
+            except TelegramError as error:
+                if error.permanent:
+                    if isinstance(item_id, str) and item_id:
+                        attention.mark_alerted(
+                            item_id,
+                            fingerprint,
+                            state_file=self._attention_path,
+                            now=now,
+                        )
+                    self._log(
+                        "attention_alert_error",
+                        item_id=item_id,
+                        severity=item.get("severity"),
+                        status_code=error.code,
+                        permanent=True,
+                    )
+                    continue
+                self._log(
+                    "attention_alert_retry",
+                    item_id=item_id,
+                    severity=item.get("severity"),
+                    status_code=error.code,
+                )
+                raise
+            if message_ids:
+                self._record_sent_ids(message_ids)
+            if isinstance(item_id, str) and item_id:
+                attention.mark_alerted(
+                    item_id,
+                    fingerprint,
+                    state_file=self._attention_path,
+                    now=now,
+                )
+            sent += 1
+            self._log(
+                "attention_alert_sent",
+                item_id=item_id,
+                category=attention.normalize_category(item.get("category")),
+                severity=item.get("severity"),
+                message_ids=message_ids,
+                url_present=bool(item.get("url")),
+            )
+        return sent
+
+    def sync_dashboard(
+        self,
+        *,
+        force: bool = False,
+        now: Any = None,
+        sync_tracker: bool = True,
+    ) -> str:
+        """Create/edit the single live dashboard and send pending alerts."""
+        if not self.config.dashboard_enabled:
+            return "disabled"
+        with self._dashboard_lock:
+            if sync_tracker:
+                self._sync_tracker_if_configured(now=now)
+            items = attention.active_items(
+                state_file=self._attention_path, now=now
+            )
+            content_hash = attention.dashboard_content_hash(items)
+            dashboard = self.state.dashboard_state()
+            message_id = dashboard.get("message_id")
+            last_hash = dashboard.get("last_hash")
+            action = "unchanged"
+            if force or message_id is None or last_hash != content_hash:
+                html_text = attention.render_dashboard_html(items, now=now)
+                if message_id is None:
+                    action = self._create_dashboard_locked(
+                        html_text, content_hash, items
+                    )
+                else:
+                    try:
+                        self.telegram.edit_message(
+                            message_id,
+                            html_text,
+                            chat_id=self.config.owner_id,
+                        )
+                    except TelegramError as error:
+                        if _is_message_not_modified(error):
+                            self.state.set_dashboard_message(
+                                message_id, content_hash
+                            )
+                        elif error.permanent and _is_edit_target_missing(error):
+                            old_message_id = message_id
+                            self.state.clear_dashboard()
+                            action = self._create_dashboard_locked(
+                                html_text,
+                                content_hash,
+                                items,
+                                event="dashboard_recreated",
+                                old_message_id=old_message_id,
+                            )
+                        else:
+                            raise
+                    else:
+                        self.state.set_dashboard_message(
+                            message_id, content_hash
+                        )
+                        action = "edited"
+                        self._log(
+                            "dashboard_edited",
+                            message_id=message_id,
+                            item_count=len(items),
+                        )
+            alerts_sent = (
+                self._send_pending_alerts_locked(items, now=now)
+                if self.config.dashboard_alerts
+                else 0
+            )
+            if action == "unchanged" and alerts_sent:
+                action = "alerted"
+            dashboard = self.state.dashboard_state()
+            self.write_health(
+                dashboard_ok=True,
+                dashboard_message_id=dashboard.get("message_id"),
+                dashboard_item_count=len(items),
+            )
+            return action
+
+    def _handle_clear(
+        self, update_id: int, message: dict[str, Any]
+    ) -> str:
+        """Delete recent tracked bot messages locally and reset the dashboard."""
+        started = self._clock()
+        with self._dashboard_lock:
+            now_epoch = self._now()
+            tracked = self.state.sent_messages()
+            tracked_ids: set[int] = set()
+            deleted = 0
+            skipped = 0
+            failed = 0
+            last_error_code: int | None = None
+            for entry in tracked:
+                message_id = entry.get("message_id")
+                if not isinstance(message_id, int) or isinstance(
+                    message_id, bool
+                ):
+                    continue
+                tracked_ids.add(message_id)
+                raw_sent_at = entry.get("sent_at")
+                sent_at = (
+                    float(raw_sent_at)
+                    if isinstance(raw_sent_at, (int, float))
+                    and not isinstance(raw_sent_at, bool)
+                    else 0.0
+                )
+                age = now_epoch - sent_at
+                if age < 0 or age > CLEAR_DELETE_WINDOW_SECONDS:
+                    skipped += 1
+                    continue
+                try:
+                    self.telegram.delete_message(
+                        message_id, chat_id=self.config.owner_id
+                    )
+                    deleted += 1
+                except TelegramError as error:
+                    failed += 1
+                    last_error_code = error.code
+            dashboard = self.state.dashboard_state()
+            old_dashboard_id = dashboard.get("message_id")
+            if (
+                isinstance(old_dashboard_id, int)
+                and not isinstance(old_dashboard_id, bool)
+                and old_dashboard_id not in tracked_ids
+            ):
+                try:
+                    self.telegram.delete_message(
+                        old_dashboard_id, chat_id=self.config.owner_id
+                    )
+                    deleted += 1
+                except TelegramError as error:
+                    failed += 1
+                    last_error_code = error.code
+            command_deleted = False
+            command_id = message.get("message_id")
+            if isinstance(command_id, int) and not isinstance(
+                command_id, bool
+            ):
+                try:
+                    self.telegram.delete_message(
+                        command_id, chat_id=self.config.owner_id
+                    )
+                    command_deleted = True
+                    deleted += 1
+                except TelegramError as error:
+                    last_error_code = error.code
+            self.state.set_telegram_offset(update_id + 1)
+            self.state.clear_dashboard()
+            self.state.clear_sent_messages()
+            self._log(
+                "clear_command",
+                update_id=update_id,
+                deleted=deleted,
+                skipped=skipped,
+                failed=failed,
+                command_deleted=command_deleted,
+                last_error_code=last_error_code,
+                latency_ms=round((self._clock() - started) * 1000),
+            )
+            if self.config.dashboard_enabled:
+                try:
+                    self.sync_dashboard(
+                        force=True, sync_tracker=False
+                    )
+                except Exception as error:
+                    self._log(
+                        "clear_dashboard_error",
+                        update_id=update_id,
+                        status_code=getattr(error, "code", None),
+                        error=type(error).__name__,
+                    )
+        return "cleared"
 
     # -- inbound --------------------------------------------------------
 
@@ -2463,6 +3166,8 @@ class Bridge:
             return "ignored"
         text = message.get("text")
         if isinstance(text, str) and text.strip():
+            if is_clear_command(text):
+                return self._handle_clear(update_id, message)
             return self._forward_inbound_text(update_id, text)
         media = extract_supported_media(message, update_id)
         if media is not None:
@@ -2485,8 +3190,11 @@ class Bridge:
         reply_text: str,
         started: float,
     ) -> str:
+        message_ids: list[int] = []
         try:
-            self.telegram.send_message(reply_text, chat_id=self.config.owner_id)
+            message_ids = self.telegram.send_message(
+                reply_text, chat_id=self.config.owner_id
+            )
         except TelegramError as error:
             if not error.permanent:
                 self._log(
@@ -2501,6 +3209,9 @@ class Bridge:
                     latency_ms=round((self._clock() - started) * 1000),
                 )
                 return "retry"
+        else:
+            if message_ids:
+                self._record_sent_ids(message_ids)
         self.state.set_telegram_offset(update_id + 1)
         self._log(
             "inbound_media_rejected",
@@ -2837,6 +3548,8 @@ class Bridge:
                 latency_ms=round((self._clock() - started) * 1000),
             )
             return "retry"
+        if ids:
+            self._record_sent_ids(ids)
         self.state.set_telegram_offset(update_id + 1)
         self._log(
             "media_notice_sent",
@@ -3140,6 +3853,20 @@ class Bridge:
                     )
                     progressed = True
                     continue
+                if attention.is_routine_status_text(text):
+                    cursor = position
+                    self.state.advance_outbound(
+                        thread_id, cursor, item_id
+                    )
+                    progressed = True
+                    self._log(
+                        "outbound_suppressed",
+                        reason="routine_status",
+                        active_channel=active_channel,
+                        item_id=item_id,
+                        position=position,
+                    )
+                    continue
                 try:
                     ids = self.telegram.send_message(
                         text, chat_id=self.config.owner_id
@@ -3172,6 +3899,8 @@ class Bridge:
                         ),
                     )
                     raise
+                if ids:
+                    self._record_sent_ids(ids)
                 cursor = position
                 self.state.advance_outbound(thread_id, cursor, item_id)
                 progressed = True
@@ -3280,6 +4009,53 @@ class Bridge:
                 continue
             self._sleep_or_stop(stop_event, self.config.poll_interval)
 
+    def run_dashboard(self, stop_event: threading.Event) -> None:
+        if not self.config.dashboard_enabled:
+            return
+        backoff = self.config.backoff_base
+        last_log: float | None = None
+        while not stop_event.is_set():
+            try:
+                action = self.sync_dashboard()
+                now = self._clock()
+                backoff = self.config.backoff_base
+                if (
+                    last_log is None
+                    or action != "unchanged"
+                    or now - last_log >= self.config.status_log_interval
+                ):
+                    health = self.read_health()
+                    self._log(
+                        "dashboard_poll_ok",
+                        action=action,
+                        item_count=health.get("dashboard_item_count", 0),
+                    )
+                    last_log = now
+            except TelegramError as error:
+                self.write_health(dashboard_ok=False)
+                self._log(
+                    "dashboard_poll_error",
+                    kind="telegram",
+                    status_code=error.code,
+                    error=(error.description or "")[:160],
+                )
+                self._sleep_or_stop(stop_event, backoff)
+                backoff = min(backoff * 2, self.config.max_backoff)
+                continue
+            except Exception as error:
+                self.write_health(dashboard_ok=False)
+                self._log(
+                    "dashboard_poll_error",
+                    kind="unexpected",
+                    error=type(error).__name__,
+                )
+                self._sleep_or_stop(stop_event, backoff)
+                backoff = min(backoff * 2, self.config.max_backoff)
+                continue
+            self._sleep_or_stop(
+                stop_event, self.config.dashboard_interval
+            )
+
 
 def startup_telegram_checks(
     telegram: TelegramClient,
@@ -3382,6 +4158,8 @@ def main(argv: list[str] | None = None) -> int:
         health_file=str(config.health_file),
         poll_interval=config.poll_interval,
         long_poll_timeout=config.long_poll_timeout,
+        dashboard_enabled=config.dashboard_enabled,
+        dashboard_interval=config.dashboard_interval,
     )
     bridge.write_health(
         status="starting",
@@ -3432,8 +4210,20 @@ def main(argv: list[str] | None = None) -> int:
         name="t3-outbound",
         daemon=True,
     )
+    dashboard = (
+        threading.Thread(
+            target=bridge.run_dashboard,
+            args=(stop_event,),
+            name="attention-dashboard",
+            daemon=True,
+        )
+        if config.dashboard_enabled
+        else None
+    )
     inbound.start()
     outbound.start()
+    if dashboard is not None:
+        dashboard.start()
     try:
         while not stop_event.wait(1.0):
             pass
@@ -3441,6 +4231,8 @@ def main(argv: list[str] | None = None) -> int:
         stop_event.set()
         inbound.join(timeout=5)
         outbound.join(timeout=5)
+        if dashboard is not None:
+            dashboard.join(timeout=5)
         state.save()
         log_event(
             "shutdown",

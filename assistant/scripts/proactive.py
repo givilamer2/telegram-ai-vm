@@ -19,6 +19,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import aurora_check  # noqa: E402
+import attention  # noqa: E402
 import calendar_alerts  # noqa: E402
 import calendar_sync  # noqa: E402
 import completed_issues  # noqa: E402
@@ -30,6 +31,7 @@ import watch_run  # noqa: E402
 from assistant_common import STATE_DIR, atomic_write_json, log, utc_now  # noqa: E402
 
 JOB_STATUS_FILE = "job-status.json"
+PROACTIVE_ATTENTION_SOURCE = "proactive:jobs"
 
 JOBS = [
     ("sentinel", 60),
@@ -124,6 +126,30 @@ def record_job_status(
         )
     except OSError as exc:
         log(f"cannot write job status for {name}: {exc}")
+    if not name:
+        return
+    try:
+        item_id = f"proactive-job-{name}"
+        if error is None:
+            attention.resolve_item(item_id, state_dir=STATE_DIR, now=stamp)
+        else:
+            attention.upsert_item(
+                {
+                    "id": item_id,
+                    "category": "Quota / Health Warnings",
+                    "title": f"Proactive job failed: {name}",
+                    "detail": str(error)[:400],
+                    "url": "",
+                    "severity": "warning",
+                    "source": PROACTIVE_ATTENTION_SOURCE,
+                    "notify": False,
+                },
+                state_dir=STATE_DIR,
+                now=stamp,
+                ttl=24 * 3600,
+            )
+    except Exception as attention_error:
+        log(f"cannot update job attention for {name}: {attention_error}")
 
 
 def main(argv: list[str] | None = None) -> int:

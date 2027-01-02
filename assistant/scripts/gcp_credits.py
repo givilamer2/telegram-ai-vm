@@ -24,13 +24,13 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import attention  # noqa: E402
 from assistant_common import (  # noqa: E402
     STATE_DIR,
     TIMEZONE,
     atomic_write_json,
     load_json,
     log,
-    notify,
     parse_datetime,
     utc_now,
 )
@@ -56,6 +56,131 @@ CREDITS_URL = os.environ.get(
 CREDITS_TIMEOUT_SECONDS = float(
     os.environ.get("GCP_CREDITS_TIMEOUT_SECONDS", "120")
 )
+GCP_LOW_ATTENTION_SOURCE = "gcp_credits:low"
+GCP_LOGIN_ATTENTION_SOURCE = "gcp_credits:login"
+GCP_LOW_ATTENTION_ID = "gcp-credits-low"
+LOGIN_ERROR_RE = re.compile(
+    r"sign[ -]?in|signed[ -]?out|session|log[ -]?in|auth|expired|cookie|profile|credential",
+    re.IGNORECASE,
+)
+
+
+def _login_attention_items(accounts: list[dict]) -> list[dict]:
+    items: list[dict] = []
+    for index, account in enumerate(accounts):
+        if not isinstance(account, dict):
+            continue
+        error = str(account.get("error") or "").strip()
+        if not error or not LOGIN_ERROR_RE.search(error):
+            continue
+        account_id = str(
+            account.get("id") or f"account-{index + 1}"
+        ).strip() or f"account-{index + 1}"
+        label = _account_label(account, index)
+        link = str(account.get("console_url") or "").strip()
+        items.append(
+            {
+                "id": f"gcp-credits-login-{account_id}",
+                "category": "Logins / Human Gates",
+                "title": f"GCP credits sign-in needed: {label}",
+                "detail": error,
+                "url": link if link.startswith(("http://", "https://")) else "",
+                "severity": "urgent",
+                "source": GCP_LOGIN_ATTENTION_SOURCE,
+                "notify": True,
+            }
+        )
+    return items
+
+
+def _low_attention_item(payload: dict, threshold: float) -> dict:
+    views = _account_views(payload)
+    mixed = _is_mixed_currency(payload, views)
+    if mixed:
+        totals = payload.get("totals_by_currency")
+        if not isinstance(totals, dict):
+            totals = _totals_by_currency_from_views(views)
+        summary = "Remaining: " + " + ".join(
+            format_money(float(value), currency)
+            for currency, value in sorted(totals.items())
+        )
+    else:
+        total = float(payload.get("total_remaining") or 0)
+        currency = str(payload.get("currency") or "")
+        summary = (
+            f"{format_money(total, currency)} left, below the "
+            f"${threshold:g} threshold"
+        )
+    account_parts: list[str] = []
+    if len(views) > 1 or mixed:
+        for index, account in enumerate(views):
+            if account.get("error") or account.get("total_remaining") is None:
+                continue
+            try:
+                account_total = float(account.get("total_remaining") or 0)
+            except (TypeError, ValueError):
+                continue
+            account_parts.append(
+                f"{_account_label(account, index)}: "
+                f"{format_money(account_total, str(account.get('currency') or ''))}"
+            )
+    detail = summary
+    if account_parts:
+        detail += " · " + " · ".join(account_parts)
+    url = str(payload.get("console_url") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        url = next(
+            (
+                str(account.get("console_url") or "").strip()
+                for account in views
+                if str(account.get("console_url") or "").strip().startswith(
+                    ("http://", "https://")
+                )
+            ),
+            "",
+        )
+    return {
+        "id": GCP_LOW_ATTENTION_ID,
+        "category": "Quota / Health Warnings",
+        "title": "GCP credits low",
+        "detail": detail,
+        "url": url,
+        "severity": "urgent",
+        "source": GCP_LOW_ATTENTION_SOURCE,
+        "notify": True,
+    }
+
+
+def _reconcile_attention(
+    *,
+    low_item: dict | None,
+    login_items: list[dict],
+    now: datetime,
+    reconcile_low: bool = True,
+) -> bool:
+    ok = True
+    if reconcile_low:
+        try:
+            attention.reconcile_source(
+                GCP_LOW_ATTENTION_SOURCE,
+                [low_item] if low_item is not None else [],
+                state_dir=STATE_DIR,
+                now=now,
+            )
+        except Exception as error:
+            log(f"gcp-credits attention low reconcile failed: {error}")
+            ok = False
+    try:
+        attention.reconcile_source(
+            GCP_LOGIN_ATTENTION_SOURCE,
+            login_items,
+            state_dir=STATE_DIR,
+            now=now,
+        )
+    except Exception as error:
+        log(f"gcp-credits attention login reconcile failed: {error}")
+        ok = False
+    return ok
 
 
 def _console_url(billing_account: str, project: str = "") -> str:
@@ -704,7 +829,7 @@ def run_once(
     *,
     now: datetime | None = None,
     fetch_fn=None,
-    notify_fn=notify,
+    notify_fn=None,
     dry_run: bool = False,
     threshold: float | None = None,
     cooldown_minutes: int | None = None,
@@ -801,6 +926,13 @@ def run_once(
         state["errors"] = combined["errors"] or ["credit check failed"]
         log(f"gcp-credits: check failed: {'; '.join(state['errors'])}")
         if not dry_run:
+            _reconcile_attention(
+                low_item=None,
+                login_items=_login_attention_items(accounts),
+                now=current,
+                reconcile_low=False,
+            )
+        if not dry_run:
             atomic_write_json(path, state)
         return state
 
@@ -834,6 +966,13 @@ def run_once(
         )
         log(f"gcp-credits: {state['reason']}: {'; '.join(combined['errors'])}")
         if not dry_run:
+            _reconcile_attention(
+                low_item=None,
+                login_items=_login_attention_items(accounts),
+                now=current,
+                reconcile_low=False,
+            )
+        if not dry_run:
             atomic_write_json(path, state)
         return state
 
@@ -855,6 +994,15 @@ def run_once(
         "accounts": accounts,
         "console_url": combined["console_url"] or CONSOLE_URL,
     }
+    low_item = _low_attention_item(alert_payload, threshold) if below else None
+    store_ok = True
+    if not dry_run:
+        store_ok = _reconcile_attention(
+            low_item=low_item,
+            login_items=_login_attention_items(accounts),
+            now=current,
+            reconcile_low=True,
+        )
     if mixed:
         samples = record_mixed_history_sample(
             load_history(), current, combined["totals_by_currency"]
@@ -889,8 +1037,10 @@ def run_once(
         if dry_run:
             print(f"[dry-run gcp-credits] {text}")
             ok = True
+        elif notify_fn is not None:
+            ok = bool(notify_fn(text, priority="urgent")) and store_ok
         else:
-            ok = notify_fn(text, priority="urgent")
+            ok = store_ok
         state["alert"] = bool(ok)
         if ok:
             state["last_alert_at"] = current.isoformat()
@@ -902,41 +1052,76 @@ def run_once(
         log(f"gcp-credits: {reason}")
     local_now = current.astimezone(TIMEZONE)
     local_date = local_now.date().isoformat()
+    report_enabled = os.environ.get(
+        "GCP_CREDITS_DAILY_REPORT", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}
     if (
         local_now.hour >= REPORT_HOUR
         and state.get("last_report_date") != local_date
     ):
-        baseline = baseline_sample(samples, current)
-        if baseline is None:
-            log("gcp-credits: daily report waiting for 24h history")
+        if not report_enabled:
+            log("gcp-credits: daily report suppressed (dashboard-only)")
+            state["report_suppressed"] = True
         else:
-            baseline_total = (
-                baseline.get("totals_by_currency")
-                if mixed
-                else float(baseline["total"])
-            )
-            report_text = build_daily_report(
-                alert_payload, threshold, current, baseline_total
-            )
-            if dry_run:
-                print(f"[dry-run gcp-report] {report_text}")
-                report_ok = True
+            baseline = baseline_sample(samples, current)
+            if baseline is None:
+                log("gcp-credits: daily report waiting for 24h history")
             else:
-                report_ok = notify_fn(report_text, priority="normal")
-            state["report_sent"] = bool(report_ok)
-            if report_ok:
-                state["last_report_date"] = local_date
-                state["last_report_at"] = current.isoformat()
-                if mixed:
-                    state["last_report_drain"] = None
-                    state["last_report_totals_by_currency"] = (
-                        combined["totals_by_currency"]
-                    )
+                baseline_total = (
+                    baseline.get("totals_by_currency")
+                    if mixed
+                    else float(baseline["total"])
+                )
+                report_text = build_daily_report(
+                    alert_payload, threshold, current, baseline_total
+                )
+                if dry_run:
+                    print(f"[dry-run gcp-report] {report_text}")
+                    report_ok = True
+                elif notify_fn is not None:
+                    report_ok = bool(
+                        notify_fn(report_text, priority="normal")
+                    ) and store_ok
                 else:
-                    state["last_report_drain"] = float(baseline_total) - float(total)
-                state["last_report_text"] = report_text
-            else:
-                state["errors"].append("daily report notification failed")
+                    try:
+                        attention.upsert_item(
+                            {
+                                "id": f"gcp-credits-daily-{local_date}",
+                                "category": "Updates",
+                                "title": (
+                                    "GCP credits daily report — "
+                                    f"{local_now.day} {local_now.strftime('%b %Y')}"
+                                ),
+                                "detail": report_text,
+                                "url": str(
+                                    alert_payload.get("console_url") or ""
+                                ),
+                                "severity": "normal",
+                                "source": "gcp_credits:report",
+                                "notify": False,
+                            },
+                            state_dir=STATE_DIR,
+                            now=current,
+                            ttl=2 * 24 * 3600,
+                        )
+                        report_ok = store_ok
+                    except Exception as error:
+                        log(f"gcp-credits report attention upsert failed: {error}")
+                        report_ok = False
+                state["report_sent"] = bool(report_ok)
+                if report_ok:
+                    state["last_report_date"] = local_date
+                    state["last_report_at"] = current.isoformat()
+                    if mixed:
+                        state["last_report_drain"] = None
+                        state["last_report_totals_by_currency"] = (
+                            combined["totals_by_currency"]
+                        )
+                    else:
+                        state["last_report_drain"] = float(baseline_total) - float(total)
+                    state["last_report_text"] = report_text
+                else:
+                    state["errors"].append("daily report notification failed")
     if not dry_run:
         atomic_write_json(path, state)
     return state

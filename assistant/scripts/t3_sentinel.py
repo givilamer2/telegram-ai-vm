@@ -23,7 +23,15 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from assistant_common import STATE_DIR, atomic_write_json, log, notify, sqlite_connect  # noqa: E402
+import attention  # noqa: E402
+from assistant_common import (  # noqa: E402
+    STATE_DIR,
+    atomic_write_json,
+    log,
+    parse_datetime,
+    sqlite_connect,
+    utc_now,
+)
 
 DEFAULT_QUERY = (
     "ssh -i /var/lib/telegram-assistant/.ssh/t3_query "
@@ -43,6 +51,9 @@ THREAD_STATUSES = {
     "rolled_back",
 }
 URGENT_STATUSES = {"waiting", "failed", "interrupted", "rolled_back"}
+THREAD_ATTENTION_SOURCE = "t3_sentinel:threads"
+OUTBOX_ATTENTION_SOURCE = "t3_sentinel:outbox"
+FAILED_THREAD_TTL_SECONDS = 24 * 3600
 
 
 def query_command() -> list[str]:
@@ -190,18 +201,100 @@ def thread_notifications_enabled() -> bool:
     }
 
 
+def _safe_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _thread_recently_failed(thread: dict, now: datetime) -> bool:
+    stamp = parse_datetime(thread.get("updatedAt"))
+    if stamp is None:
+        return False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    age = (now.astimezone(timezone.utc) - stamp.astimezone(timezone.utc)).total_seconds()
+    return 0 <= age <= FAILED_THREAD_TTL_SECONDS
+
+
+def _thread_attention(thread: dict, now: datetime) -> tuple[bool, int]:
+    status = str(thread.get("status") or "")
+    pending = _safe_int(thread.get("pendingRequestCount"))
+    blocked = bool(thread.get("blockedOnThreadWait"))
+    if pending > 0 or blocked or status == "waiting":
+        return True, pending
+    if status == "failed" and _thread_recently_failed(thread, now):
+        return True, pending
+    return False, pending
+
+
+def thread_attention_items(
+    threads: list, *, now: datetime | None = None
+) -> list[dict]:
+    current = now or utc_now()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    items: list[dict] = []
+    for thread in threads:
+        if not isinstance(thread, dict) or not thread.get("threadId"):
+            continue
+        status = str(thread.get("status") or "")
+        if status not in THREAD_STATUSES:
+            continue
+        needed, pending = _thread_attention(thread, current)
+        if not needed:
+            continue
+        thread_id = str(thread["threadId"])
+        title = clean_text(str(thread.get("title") or "your task"), 120)
+        blocked = bool(thread.get("blockedOnThreadWait"))
+        if pending > 0:
+            headline = f"Input needed ({pending} question{'s' if pending != 1 else ''})"
+            detail = f"{title} · {pending} pending question{'s' if pending != 1 else ''}"
+        elif blocked or status == "waiting":
+            headline = "Waiting on you"
+            detail = f"{title} · thread is blocked waiting for your input"
+        else:
+            headline = "Task failed"
+            detail = f"{title} · latest run failed"
+        link = str(thread.get("link") or "").strip()
+        items.append(
+            {
+                "id": f"thread-{thread_id}",
+                "category": "Decisions / Blockers",
+                "title": f"{headline}: {title}",
+                "detail": detail,
+                "url": link if link.startswith(("http://", "https://")) else "",
+                "severity": "urgent",
+                "source": THREAD_ATTENTION_SOURCE,
+                "notify": True,
+            }
+        )
+    return items
+
+
 def run_once(
     *,
     db: sqlite3.Connection,
-    notify_fn=notify,
+    notify_fn=None,
     query_fn=query,
     baseline: bool | None = None,
     dry_run: bool = False,
     thread_notifications: bool | None = None,
+    now: datetime | None = None,
 ) -> dict:
     if thread_notifications is None:
         thread_notifications = thread_notifications_enabled()
-    stats = {"seen": 0, "notified": 0, "baselined": 0, "errors": 0}
+    current = now or utc_now()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    stats = {
+        "seen": 0,
+        "notified": 0,
+        "baselined": 0,
+        "errors": 0,
+        "attention_items": 0,
+    }
     threads = []
     threads_loaded = False
     try:
@@ -213,28 +306,47 @@ def run_once(
         log(f"threads query failed: {error}")
         stats["errors"] += 1
         threads = []
+    valid_threads: list[dict] = []
+    if threads_loaded:
+        valid_threads = [
+            thread
+            for thread in threads
+            if isinstance(thread, dict)
+            and thread.get("threadId")
+            and str(thread.get("status") or "") in THREAD_STATUSES
+        ]
+        stats["seen"] = len(valid_threads)
+        thread_items = thread_attention_items(valid_threads, now=current)
+        stats["attention_items"] = len(thread_items)
+        if not dry_run:
+            try:
+                attention.reconcile_source(
+                    THREAD_ATTENTION_SOURCE,
+                    thread_items,
+                    state_dir=STATE_DIR,
+                    now=current,
+                )
+            except Exception as error:
+                log(f"thread attention reconcile failed: {error}")
+                stats["errors"] += 1
     if thread_notifications:
         existing_count = db.execute("SELECT COUNT(*) FROM threads").fetchone()[0]
         if baseline is None:
             baseline = existing_count == 0
 
-        for thread in threads:
-            if not isinstance(thread, dict) or not thread.get("threadId"):
-                continue
+        for thread in valid_threads:
             thread_id = str(thread["threadId"])
             status = str(thread.get("status") or "")
-            if status not in THREAD_STATUSES:
-                continue
-            stats["seen"] += 1
             updated = str(thread.get("updatedAt") or "")
             blocked = bool(thread.get("blockedOnThreadWait"))
-            pending = int(thread.get("pendingRequestCount") or 0)
+            pending = _safe_int(thread.get("pendingRequestCount"))
             key = key_for(thread, pending)
             row = db.execute(
                 "SELECT notified_key FROM threads WHERE thread_id = ?", (thread_id,)
             ).fetchone()
+            needs_attention, _ = _thread_attention(thread, current)
 
-            if baseline and not (blocked or pending > 0 or status in URGENT_STATUSES):
+            if baseline and not needs_attention:
                 db.execute(
                     """
                     INSERT INTO threads
@@ -252,18 +364,15 @@ def run_once(
             if row and row["notified_key"] == key:
                 continue
 
-            should_notify = (
-                blocked
-                or pending > 0
-                or status in URGENT_STATUSES
-                or status == "completed"
-            )
-            priority = "urgent" if (blocked or pending > 0 or status in URGENT_STATUSES) else "normal"
+            should_notify = needs_attention
+            priority = "urgent" if needs_attention else "normal"
             if should_notify:
                 detail = thread_summary(thread_id, query_fn)
                 text = format_thread(thread, detail, pending)
                 if dry_run:
                     print(f"[dry-run sentinel:{priority}] {text}")
+                    ok = True
+                elif notify_fn is None:
                     ok = True
                 else:
                     ok = notify_fn(text, priority=priority)
@@ -309,14 +418,6 @@ def run_once(
     # Keep a compact snapshot for the morning brief and status questions even
     # when thread notifications are off; the public dashboard reads it.
     if threads_loaded:
-        if not thread_notifications:
-            stats["seen"] = sum(
-                1
-                for thread in threads
-                if isinstance(thread, dict)
-                and thread.get("threadId")
-                and str(thread.get("status") or "") in THREAD_STATUSES
-            )
         atomic_write_json(
             STATE_DIR / "t3.json",
             {
@@ -326,7 +427,8 @@ def run_once(
             },
         )
 
-    # Outbox items are results from T3-built tools. Ack only after a send.
+    # Outbox items are results from T3-built tools. Ack only after the item is
+    # recorded in the attention dashboard (and any explicit legacy callback ok).
     try:
         items = query_fn("outbox")
     except RuntimeError as error:
@@ -352,6 +454,9 @@ def run_once(
                     except RuntimeError as error:
                         log(f"outbox ack failed for {item['name']}: {error}")
                     continue
+            title = ""
+            url = ""
+            priority = "normal"
             if isinstance(payload, dict):
                 text = str(payload.get("text") or payload.get("message") or "").strip()
                 title = str(payload.get("title") or "").strip()
@@ -363,14 +468,92 @@ def run_once(
                     text = f"{text}\n{url}" if text else url
             else:
                 text = str(payload or "").strip()
-                priority = "normal"
             if not text:
                 continue
+            item_id = f"outbox-{item['name']}"
+            item_category = "Updates"
+            item_title = title
+            item_detail = ""
+            item_url = url
+            ttl = 24 * 3600
+            is_bug = (
+                isinstance(payload, dict)
+                and payload.get("kind") == "bug_found"
+            )
+            if is_bug:
+                bug_id = payload.get("bug_id")
+                bug_key = (
+                    str(bug_id)
+                    if isinstance(bug_id, int)
+                    and not isinstance(bug_id, bool)
+                    and bug_id > 0
+                    else str(item["name"])
+                )
+                item_id = f"outbox-bug-{bug_key}"
+                item_category = "Approvals / Bounty"
+                bug_title = str(payload.get("title") or "").strip()
+                if not bug_title:
+                    bug_title = next(
+                        (
+                            line.strip()
+                            for line in text.splitlines()
+                            if line.strip()
+                        ),
+                        "Bug finding",
+                    )
+                item_title = f"Bug #{bug_key}: {bug_title}" if bug_key != str(item["name"]) else bug_title
+                detail_parts = [
+                    str(payload.get("severity") or "").strip().upper(),
+                    str(payload.get("target") or "").strip(),
+                    str(payload.get("submission_url") or "").strip(),
+                ]
+                item_detail = " · ".join(part for part in detail_parts if part)
+                item_url = str(payload.get("submission_url") or payload.get("link") or url).strip()
+                ttl = 7 * 24 * 3600
+            else:
+                lines = [line.strip() for line in (title or text).splitlines() if line.strip()]
+                if not item_title:
+                    item_title = lines[0] if lines else item_id
+                if isinstance(payload, dict) and payload.get("detail"):
+                    item_detail = str(payload.get("detail") or "").strip()
+                elif title:
+                    item_detail = text.split("\n", 1)[1].strip() if "\n" in text else ""
+                else:
+                    item_detail = "\n".join(lines[1:])
+            severity = attention.normalize_severity(priority)
+            if isinstance(payload, dict) and payload.get("severity"):
+                severity = attention.normalize_severity(
+                    priority if priority != "normal" else payload.get("severity")
+                )
+            attention_item = {
+                "id": item_id,
+                "category": item_category,
+                "title": item_title,
+                "detail": item_detail,
+                "url": item_url,
+                "severity": severity,
+                "source": OUTBOX_ATTENTION_SOURCE,
+                "notify": severity in attention.URGENT_SEVERITIES,
+            }
             if dry_run:
                 print(f"[dry-run outbox:{priority}] {text}")
                 ok = True
             else:
-                ok = notify_fn(text, priority=priority)
+                store_ok = False
+                try:
+                    attention.upsert_item(
+                        attention_item,
+                        state_dir=STATE_DIR,
+                        now=current,
+                        ttl=ttl,
+                    )
+                    store_ok = True
+                except Exception as error:
+                    log(f"outbox attention upsert failed for {item['name']}: {error}")
+                callback_ok = True
+                if notify_fn is not None:
+                    callback_ok = bool(notify_fn(text, priority=priority))
+                ok = store_ok and callback_ok
             if ok:
                 try:
                     query_fn(f"outbox-ack {item['name']}")

@@ -1,8 +1,10 @@
+import os
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -176,6 +178,9 @@ class GcpCreditsTests(unittest.TestCase):
         )
         self.assertIn("[Open billing credits](https://console.cloud.google.com/", text)
 
+    @mock.patch.dict(
+        os.environ, {"GCP_CREDITS_DAILY_REPORT": "1"}
+    )
     def test_daily_report_uses_24h_baseline_once_per_day(self):
         t0 = datetime(2026, 12, 25, 8, tzinfo=timezone.utc)  # 09:00 Oslo
         state = gcp_credits.run_once(
@@ -237,6 +242,9 @@ class GcpCreditsTests(unittest.TestCase):
         self.assertIn("Credits increased: **$15.00 SGD**", text)
         self.assertNotIn("Below the $50 alert threshold", text)
 
+    @mock.patch.dict(
+        os.environ, {"GCP_CREDITS_DAILY_REPORT": "1"}
+    )
     def test_daily_report_not_sent_before_report_hour(self):
         t0 = datetime(2026, 12, 25, 7, tzinfo=timezone.utc)  # 08:00 Oslo
         gcp_credits.atomic_write_json(
